@@ -901,3 +901,11 @@ The second increment must certify nominal layouts before migrating their
 views. Bytecode Any remains erased: read-loan extraction is guarded by the
 VM while lifetime and escape checks remain in the verifier. This is not
 closure of A4.1a, P0.7, M5 or the legacy slice representation.
+
+### A4.1a.2a — Nominal owned layout foundation (candidate)
+
+Concrete non-generic, acyclic struct layouts with recursively owned fields
+are retained in TIR and bytecode (format 14, semantic revision 23). Nominal
+read extraction validates actual field sets and shapes before copying. Generic
+identity and user enum lowering remain separate gates; legacy slices and
+structural borrow provenance are not closed by this increment.

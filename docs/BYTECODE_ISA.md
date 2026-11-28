@@ -359,3 +359,23 @@ proof for bytecode `Any`. It does not scan the owner when creating a loan;
 provenance, owner invalidation and aggregate/ABI escape checks remain
 independent of the dynamic guard. The extracted value owns its own value
 semantics; a nested array can share its own COW buffer, not the outer view.
+
+### Certified owned struct layouts (A4.1a.2a)
+
+Format 14 adds a canonical owned-layout table after the function table.
+The table is encoded as a u32 layout count, followed by each layout's name,
+field count (u32), and field name/shape pairs, sorted by name. Shape tags
+0–6 are Unit, Bool, Int64, UInt64, UInt8, Float64 and String; 7 is Array
+(one shape), 8 Tuple (u32 length and shapes), 9 Option (one shape), 10 Result
+(two shapes), 11 Struct (layout name). Strings use the existing u32 byte
+length and UTF-8 encoding. Unknown tags, duplicate names/fields, unresolved
+nominal references, recursive layouts and nesting of 64 or more are rejected
+by decoding or verification. The metadata does not encode an ownership flag.
+
+The verifier checks certified MakeStruct field sets and visible primitive
+stack types. Any still erases aggregate shapes; before cloning a nominal
+read element the VM checks its concrete field set and recursively checks the
+field values against the serialized layout. The shape check does not establish
+that a forged Any value has the nominal type expected by source code. It does
+ensure that a successfully extracted value has no hidden slice, handle or
+callable under the certified layout. No opcode changes. Semantic revision 23.

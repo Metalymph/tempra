@@ -1128,3 +1128,34 @@ fn a4_1a_option_element_materializes_without_loan() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(9));
 }
+
+#[test]
+fn a4_1a2_struct_view_copy_survives_owner_replacement() {
+    let source = r#"
+        struct Point { x: Int, y: Int }
+        fn main() -> Int {
+            var data = [Point { x: 10, y: 20 }, Point { x: 30, y: 40 }]
+            let view = data[0..2]
+            let sub = view[1..2]
+            let copied = sub[0]
+            data = [Point { x: 1, y: 2 }]
+            copied.x + copied.y + data[0].x
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(71));
+}
+
+#[test]
+fn a4_1a2_nested_owned_struct_read_element() {
+    let source = r#"
+        struct Point { x: Int }
+        struct Record { label: String, points: Array(Point) }
+        fn main() -> Int {
+            let data = [Record { label: "owned", points: [Point { x: 42 }] }]
+            let view = data[0..1]
+            let record = view[0]
+            record.points[0].x
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

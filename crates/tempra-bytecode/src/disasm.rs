@@ -12,6 +12,12 @@ pub fn disassemble_module(module: &BytecodeModule) -> String {
         out.push_str(&format!("  #{}: {}\n", i, c));
     }
 
+    if !module.owned_struct_layouts.is_empty() {
+        out.push_str("\nOwned struct layouts:\n");
+        for (name, fields) in &module.owned_struct_layouts {
+            out.push_str(&format!("  {name}: {fields:?}\n"));
+        }
+    }
     out.push_str("\nFunctions:\n");
     for (i, _) in module.functions.iter().enumerate() {
         if let Ok(s) = disassemble_function(module, FunctionId(i as u32)) {

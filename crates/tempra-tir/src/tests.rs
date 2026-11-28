@@ -1924,3 +1924,92 @@ fn a4_1a_tir_keeps_exclusive_non_scalar_reborrow_unsupported() {
     let errors = verify_module(&module.module).unwrap_err();
     assert!(format!("{errors:?}").contains("frame read loan escapes"));
 }
+
+#[test]
+fn a4_1a2_tir_certifies_concrete_owned_structs() {
+    let mut module = a4_1a_owned_read_fixture(TirType::Struct("Record".into()), true, false);
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    module.owned_struct_layouts.insert(
+        "Record".into(),
+        [
+            ("label".into(), TirType::String),
+            (
+                "points".into(),
+                TirType::Array(Box::new(TirType::Struct("Point".into()))),
+            ),
+        ]
+        .into(),
+    );
+    verify_module(&module).unwrap();
+    module.owned_struct_layouts.remove("Point");
+    assert!(format!("{:?}", verify_module(&module).unwrap_err())
+        .contains("invalid certified owned struct layout"));
+}
+
+#[test]
+fn a4_1a2_tir_rejects_borrowed_and_recursive_layouts() {
+    for field in [
+        TirType::Option(Box::new(TirType::Slice(Box::new(TirType::Int64)))),
+        TirType::Array(Box::new(TirType::Struct("Record".into()))),
+        TirType::Function(vec![], Box::new(TirType::Unit)),
+    ] {
+        let mut module = a4_1a_owned_read_fixture(TirType::Struct("Record".into()), false, false);
+        module
+            .owned_struct_layouts
+            .insert("Record".into(), [("field".into(), field)].into());
+        assert!(format!("{:?}", verify_module(&module).unwrap_err())
+            .contains("invalid certified owned struct layout"));
+    }
+}
+
+#[test]
+fn a4_1a2_tir_rejects_forged_certified_constructors() {
+    for fields in [
+        vec![],
+        vec![
+            ("x".to_string(), TirValueId(0)),
+            ("x".to_string(), TirValueId(0)),
+        ],
+        vec![("y".to_string(), TirValueId(0))],
+        vec![("x".to_string(), TirValueId(0))],
+    ] {
+        let mut module = ModuleBuilder::new();
+        module
+            .module
+            .owned_struct_layouts
+            .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+        let mut f = module.new_function("forge", TirType::Struct("Point".into()));
+        let block = f.new_block();
+        f.set_current_block(block);
+        let value = f.build_const(TirConst::String("wrong".into())).unwrap();
+        assert_eq!(value, TirValueId(0));
+        let result = f.build_make_struct("Point".into(), fields).unwrap();
+        f.build_ret(Some(result)).unwrap();
+        module.add_function(f.build());
+        assert!(format!("{:?}", verify_module(&module.module).unwrap_err())
+            .contains("certified struct"));
+    }
+}
+
+#[test]
+fn a4_1a2_tir_rejects_wrong_certified_field_update() {
+    let mut module = ModuleBuilder::new();
+    module
+        .module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    let mut f = module.new_function("forge", TirType::Struct("Point".into()));
+    let point = f.add_param(TirType::Struct("Point".into()));
+    let block = f.new_block();
+    f.set_current_block(block);
+    let value = f.build_const(TirConst::String("wrong".into())).unwrap();
+    let result = f
+        .build_set(point, TirKey::Field("x".into()), value)
+        .unwrap();
+    f.build_ret(Some(result)).unwrap();
+    module.add_function(f.build());
+    assert!(format!("{:?}", verify_module(&module.module).unwrap_err())
+        .contains("certified struct update"));
+}

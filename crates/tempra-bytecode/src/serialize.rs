@@ -4,6 +4,7 @@ use crate::function::{
     BytecodeFunction, BytecodeSignature, BytecodeType, FunctionId, LocalId, SignatureId,
 };
 use crate::opcode::{BytecodeInstr, InstrOffset};
+use crate::owned_layout::{OwnedReadShape, MAX_OWNED_LAYOUT_DEPTH};
 use crate::verify::verify_module;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -63,7 +64,7 @@ impl From<crate::verify::BytecodeVerifyError> for BytecodeSerializeError {
 
 const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
-const FORMAT_VERSION: u32 = 13;
+const FORMAT_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -206,7 +207,58 @@ pub fn encode_artifact(
         }
     }
 
+    // Concrete owned layouts, in canonical name/field order.
+    write_u32(&mut buf, artifact.module.owned_struct_layouts.len() as u32)?;
+    for (name, fields) in &artifact.module.owned_struct_layouts {
+        write_string(&mut buf, name)?;
+        write_u32(&mut buf, fields.len() as u32)?;
+        for (field, shape) in fields {
+            write_string(&mut buf, field)?;
+            write_owned_shape(&mut buf, shape, 0)?;
+        }
+    }
     Ok(buf)
+}
+
+fn write_owned_shape(w: &mut impl Write, shape: &OwnedReadShape, depth: usize) -> io::Result<()> {
+    use OwnedReadShape::*;
+    if depth >= MAX_OWNED_LAYOUT_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "owned layout nesting exceeds limit",
+        ));
+    }
+    let tag = match shape {
+        Unit => 0,
+        Bool => 1,
+        Int64 => 2,
+        UInt64 => 3,
+        UInt8 => 4,
+        Float64 => 5,
+        String => 6,
+        Array(_) => 7,
+        Tuple(_) => 8,
+        Option(_) => 9,
+        Result(_, _) => 10,
+        Struct(_) => 11,
+    };
+    w.write_all(&[tag])?;
+    match shape {
+        Array(inner) | Option(inner) => write_owned_shape(w, inner, depth + 1)?,
+        Tuple(elements) => {
+            write_u32(w, elements.len() as u32)?;
+            for element in elements {
+                write_owned_shape(w, element, depth + 1)?;
+            }
+        }
+        Result(ok, err) => {
+            write_owned_shape(w, ok, depth + 1)?;
+            write_owned_shape(w, err, depth + 1)?;
+        }
+        Struct(name) => write_string(w, name)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
@@ -532,6 +584,26 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
         module.functions.push(f);
     }
 
+    let layout_count = read_u32(&mut cursor)?;
+    for _ in 0..layout_count {
+        let name = read_layout_name(&mut cursor)?;
+        let mut fields = std::collections::BTreeMap::new();
+        for _ in 0..read_u32(&mut cursor)? {
+            let field = read_layout_name(&mut cursor)?;
+            let shape = read_owned_shape(&mut cursor, 0)?;
+            if fields.insert(field, shape).is_some() {
+                return Err(BytecodeSerializeError::Message(
+                    "duplicate owned layout field".into(),
+                ));
+            }
+        }
+        if module.owned_struct_layouts.insert(name, fields).is_some() {
+            return Err(BytecodeSerializeError::Message(
+                "duplicate owned layout name".into(),
+            ));
+        }
+    }
+
     // Check trailing bytes
     if cursor.position() < bytes.len() as u64 {
         return Err(BytecodeSerializeError::TrailingBytes);
@@ -571,6 +643,56 @@ fn read_string(r: &mut impl Read) -> Result<String, BytecodeSerializeError> {
     let mut b = vec![0u8; len as usize];
     r.read_exact(&mut b)?;
     Ok(String::from_utf8(b)?)
+}
+
+// Read incrementally rather than allocating an untrusted length in advance.
+fn read_layout_name(r: &mut impl Read) -> Result<String, BytecodeSerializeError> {
+    let len = read_u32(r)?;
+    let mut bytes = Vec::new();
+    for _ in 0..len {
+        let mut byte = [0];
+        r.read_exact(&mut byte)?;
+        bytes.push(byte[0]);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+fn read_owned_shape(
+    r: &mut impl Read,
+    depth: usize,
+) -> Result<OwnedReadShape, BytecodeSerializeError> {
+    use OwnedReadShape as Shape;
+    if depth >= MAX_OWNED_LAYOUT_DEPTH {
+        return Err(BytecodeSerializeError::Message(
+            "owned layout nesting exceeds limit".into(),
+        ));
+    }
+    let mut tag = [0];
+    r.read_exact(&mut tag)?;
+    Ok(match tag[0] {
+        0 => Shape::Unit,
+        1 => Shape::Bool,
+        2 => Shape::Int64,
+        3 => Shape::UInt64,
+        4 => Shape::UInt8,
+        5 => Shape::Float64,
+        6 => Shape::String,
+        7 => Shape::Array(Box::new(read_owned_shape(r, depth + 1)?)),
+        8 => {
+            let mut elements = Vec::new();
+            for _ in 0..read_u32(r)? {
+                elements.push(read_owned_shape(r, depth + 1)?);
+            }
+            Shape::Tuple(elements)
+        }
+        9 => Shape::Option(Box::new(read_owned_shape(r, depth + 1)?)),
+        10 => Shape::Result(
+            Box::new(read_owned_shape(r, depth + 1)?),
+            Box::new(read_owned_shape(r, depth + 1)?),
+        ),
+        11 => Shape::Struct(read_layout_name(r)?),
+        _ => return Err(BytecodeSerializeError::InvalidTag),
+    })
 }
 
 fn read_type(r: &mut impl Read) -> Result<BytecodeType, BytecodeSerializeError> {

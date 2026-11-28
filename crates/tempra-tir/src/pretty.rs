@@ -2,6 +2,17 @@ use crate::ir::*;
 
 pub fn format_tir_module(module: &TirModule) -> String {
     let mut out = String::new();
+    for (name, fields) in &module.owned_struct_layouts {
+        out.push_str(&format!(
+            "owned struct {} {{ {} }}\n",
+            name,
+            fields
+                .iter()
+                .map(|(field, ty)| format!("{}: {}", field, format_type(ty)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     for func in &module.functions {
         out.push_str(&format_tir_function(func));
         out.push('\n');

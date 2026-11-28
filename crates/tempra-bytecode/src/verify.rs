@@ -97,6 +97,11 @@ fn verify_callable_type(
 }
 
 pub fn verify_module(module: &BytecodeModule) -> Result<(), BytecodeVerifyError> {
+    if !crate::owned_layout::validate_owned_layouts(&module.owned_struct_layouts) {
+        return Err(BytecodeVerifyError::Message(
+            "invalid certified owned struct layout".into(),
+        ));
+    }
     for signature in &module.signatures {
         if signature.params.contains(&BytecodeType::ExclusiveSlice)
             || signature.ret == BytecodeType::ExclusiveSlice
@@ -706,9 +711,71 @@ pub fn verify_function_direct(
                     }
                     state.stack.push(BytecodeType::ReadSlice);
                 }
-                BytecodeInstr::MakeStruct(_, _, count) => {
-                    for _ in 0..count {
-                        state.pop_ty()?;
+                BytecodeInstr::MakeStruct(name_id, fields_id, count) => {
+                    use crate::constant::BytecodeConstant;
+                    use crate::owned_layout::OwnedReadShape as Shape;
+                    let name = match module.constants.get(name_id.0 as usize) {
+                        Some(BytecodeConstant::String(name)) => name,
+                        _ => {
+                            return Err(BytecodeVerifyError::Message(
+                                "invalid struct name constant".into(),
+                            ))
+                        }
+                    };
+                    if let Some(layout) = module.owned_struct_layouts.get(name) {
+                        let fields = match module.constants.get(fields_id.0 as usize) {
+                            Some(BytecodeConstant::FieldList(fields)) => fields,
+                            _ => {
+                                return Err(BytecodeVerifyError::Message(
+                                    "invalid certified struct field list".into(),
+                                ))
+                            }
+                        };
+                        let unique: HashSet<_> = fields.iter().map(String::as_str).collect();
+                        if fields.len() != usize::from(count)
+                            || fields.len() != layout.len()
+                            || unique.len() != layout.len()
+                            || !layout.keys().all(|field| unique.contains(field.as_str()))
+                        {
+                            return Err(BytecodeVerifyError::Message(
+                                "certified struct construction must match its complete layout"
+                                    .into(),
+                            ));
+                        }
+                        for field in fields.iter().rev() {
+                            let expected = match &layout[field] {
+                                Shape::Unit => BytecodeType::Unit,
+                                Shape::Bool => BytecodeType::Bool,
+                                Shape::Int64 => BytecodeType::Int64,
+                                Shape::UInt64 => BytecodeType::UInt64,
+                                Shape::UInt8 => BytecodeType::UInt8,
+                                Shape::Float64 => BytecodeType::Float64,
+                                Shape::String => BytecodeType::String,
+                                _ => BytecodeType::Any,
+                            };
+                            let found = state.pop_ty()?;
+                            // Erased fields are checked against the full shape
+                            // at the VM extraction boundary. Known mismatches
+                            // and direct borrowed/callable values are rejected.
+                            if matches!(
+                                found,
+                                BytecodeType::ReadSlice
+                                    | BytecodeType::ExclusiveSlice
+                                    | BytecodeType::Callable(_)
+                            ) || (expected != BytecodeType::Any
+                                && found != BytecodeType::Any
+                                && expected != found)
+                            {
+                                return Err(BytecodeVerifyError::StackTypeMismatch {
+                                    expected,
+                                    found,
+                                });
+                            }
+                        }
+                    } else {
+                        for _ in 0..count {
+                            state.pop_ty()?;
+                        }
                     }
                     state.stack.push(BytecodeType::Any);
                 }

@@ -389,3 +389,36 @@ fn a4_1a_string_view_is_non_allocating_but_element_copy_may_allocate() {
     assert!(errors.iter().any(|e| e.capability == Capability::Alloc
         && e.witness.origin.source == DirectCapabilitySource::DynamicIndexGet));
 }
+
+#[test]
+fn a4_1a2_struct_view_observation_does_not_allocate_but_copy_may() {
+    let compilation = compile(
+        r#"
+        struct Point { x: Int }
+        @deny(alloc)
+        fn count(data: Array(Point)) -> Int {
+            let view = data[0..1]
+            view.len()
+        }
+        fn main() -> Int { count([Point { x: 42 }]) }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        tempra_vm::run_function(compilation.bytecode(), "main", vec![]).unwrap(),
+        tempra_vm::VmValue::Int64(1)
+    );
+    let errors = violations(
+        r#"
+        struct Point { x: Int }
+        @deny(alloc)
+        fn read(data: Slice(Point)) -> Int {
+            let point = data[0]
+            point.x
+        }
+        fn main() -> Int { 0 }
+    "#,
+    );
+    assert!(errors.iter().any(|e| e.capability == Capability::Alloc
+        && e.witness.origin.source == DirectCapabilitySource::DynamicIndexGet));
+}

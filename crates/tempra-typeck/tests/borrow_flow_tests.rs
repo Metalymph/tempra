@@ -1558,3 +1558,91 @@ fn a4_1a_owned_element_view_keeps_owner_live_until_indexing() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1a2_owned_struct_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Point { x: Int, y: Int }
+
+        fn main() -> Int {
+            var data = [Point { x: 10, y: 20 }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Point { x: 1, y: 2 }]
+            copied.x + copied.y
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2_nested_owned_struct_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Point { x: Int }
+        struct Record {
+            label: String,
+            points: Array(Point)
+        }
+
+        fn main() -> Int {
+            var data = [
+                Record {
+                    label: "old",
+                    points: [Point { x: 42 }]
+                }
+            ]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [
+                Record {
+                    label: "new",
+                    points: [Point { x: 0 }]
+                }
+            ]
+            copied.points[0].x
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2_owned_struct_view_still_protects_live_owner() {
+    rejected(
+        r#"
+        struct Point { x: Int }
+
+        fn main() -> Int {
+            var data = [Point { x: 10 }]
+            let view = data[0..1]
+            data = [Point { x: 20 }]
+            view[0].x
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2_nested_borrowed_struct_preserves_provenance() {
+    rejected(
+        r#"
+        struct Window { data: Slice(Int) }
+        struct Record { window: Window }
+
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let records = [
+                Record {
+                    window: Window { data: data[0..2] }
+                }
+            ]
+            let copied = records[0]
+            data = [4, 5, 6]
+            copied.window.data[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}

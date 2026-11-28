@@ -1834,3 +1834,65 @@ fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
         ));
     }
 }
+
+#[test]
+fn a4_1a2_vm_checks_concrete_struct_layout_before_copy() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_struct_layouts.insert(
+        "Record".into(),
+        [
+            ("label".into(), Shape::String),
+            (
+                "points".into(),
+                Shape::Array(Box::new(Shape::Struct("Point".into()))),
+            ),
+        ]
+        .into(),
+    );
+    let point = |name: &str, value: VmValue| VmValue::Struct {
+        name: name.into(),
+        fields: vec![("x".into(), value)],
+    };
+    let record = |points: Vec<VmValue>| VmValue::Struct {
+        name: "Record".into(),
+        fields: vec![
+            ("points".into(), VmValue::Array(std::rc::Rc::new(points))),
+            ("label".into(), VmValue::String("owned".into())),
+        ],
+    };
+    let value = record(vec![point("Point", VmValue::Int64(42))]);
+    let buffer = std::rc::Rc::new(vec![value.clone()]);
+    assert_eq!(
+        run_function(&module, "observe", vec![VmValue::Array(buffer.clone())]).unwrap(),
+        value
+    );
+    assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
+    let legacy = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(1)]),
+        start: 0,
+        end: 1,
+    };
+    for value in [
+        point("Unknown", VmValue::Int64(1)),
+        point("Point", VmValue::String("wrong".into())),
+        record(vec![point("Point", legacy)]),
+        record(vec![point("Unknown", VmValue::Int64(1))]),
+        VmValue::Struct {
+            name: "Point".into(),
+            fields: vec![],
+        },
+        VmValue::Struct {
+            name: "Point".into(),
+            fields: vec![("y".into(), VmValue::Int64(1))],
+        },
+    ] {
+        assert!(
+            matches!(run_function(&module, "observe", vec![VmValue::Array(std::rc::Rc::new(vec![value]))]), Err(VmError::Message(message)) if message.contains("not an explicitly owned value"))
+        );
+    }
+}

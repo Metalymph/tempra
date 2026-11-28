@@ -65,6 +65,66 @@ pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
     }
 }
 
+/// Collect only concrete non-generic layouts; erased generic identities are
+/// not sufficient to certify ownership. Failure leaves the module unchanged.
+fn collect_owned_struct_layouts(
+    ty: &TirType,
+    ctx: &TypeContext,
+    layouts: &mut OwnedStructLayouts,
+    active: &mut std::collections::HashSet<String>,
+    checked: &mut HashMap<String, usize>,
+    depth: usize,
+) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    match ty {
+        TirType::Struct(name) => {
+            if name.is_empty() || name.starts_with('$') || !active.insert(name.clone()) {
+                return false;
+            }
+            if checked.get(name).is_some_and(|previous| *previous >= depth) {
+                active.remove(name);
+                return true;
+            }
+            let valid = (|| {
+                let info = ctx.structs.get(name)?;
+                if !info.generic_params.is_empty() {
+                    return None;
+                }
+                let mut fields = std::collections::BTreeMap::new();
+                for (field, info) in &info.fields {
+                    let ty = map_type(&info.ty).ok()?;
+                    if !collect_owned_struct_layouts(&ty, ctx, layouts, active, checked, depth + 1)
+                    {
+                        return None;
+                    }
+                    fields.insert(field.clone(), ty);
+                }
+                layouts.insert(name.clone(), fields);
+                Some(())
+            })()
+            .is_some();
+            active.remove(name);
+            if valid {
+                checked.insert(name.clone(), depth);
+            }
+            valid
+        }
+        TirType::Array(inner) | TirType::Option(inner) => {
+            collect_owned_struct_layouts(inner, ctx, layouts, active, checked, depth + 1)
+        }
+        TirType::Tuple(elements) => elements
+            .iter()
+            .all(|ty| collect_owned_struct_layouts(ty, ctx, layouts, active, checked, depth + 1)),
+        TirType::Result(ok, err) => {
+            collect_owned_struct_layouts(ok, ctx, layouts, active, checked, depth + 1)
+                && collect_owned_struct_layouts(err, ctx, layouts, active, checked, depth + 1)
+        }
+        _ => ty.is_owned_read_element(),
+    }
+}
+
 pub fn unmap_type(tir_ty: &TirType) -> Result<Type, TirLowerError> {
     match tir_ty {
         TirType::Unit => Ok(Type::Unit),
@@ -3469,9 +3529,34 @@ impl<'a> LowerContext<'a> {
                 // A temporary SSA copy of the array is not the borrowed owner.
                 let direct_owner = match s.object.as_ref() {
                     HirExpression::Name(_, name) => {
-                        self.locals.get(name).and_then(|(slot, ty, _)| match ty {
-                            TirType::Array(inner) if inner.is_owned_read_element() => Some(*slot),
+                        let candidate = self.locals.get(name).and_then(|(slot, ty, _)| match ty {
+                            TirType::Array(inner) => Some((*slot, inner.clone())),
                             _ => None,
+                        });
+                        candidate.and_then(|(slot, inner)| {
+                            if inner.is_owned_read_element() {
+                                return Some(slot);
+                            }
+                            let mut layouts = OwnedStructLayouts::new();
+                            if !collect_owned_struct_layouts(
+                                &inner,
+                                self.type_ctx,
+                                &mut layouts,
+                                &mut Default::default(),
+                                &mut Default::default(),
+                                0,
+                            ) || !inner.is_owned_read_element_with_layouts(&layouts)
+                            {
+                                return None;
+                            }
+                            let registered = &mut self.module_builder.module.owned_struct_layouts;
+                            if layouts.iter().any(|(name, fields)| {
+                                registered.get(name).is_some_and(|old| old != fields)
+                            }) {
+                                return None;
+                            }
+                            registered.extend(layouts);
+                            Some(slot)
                         })
                     }
                     _ => None,

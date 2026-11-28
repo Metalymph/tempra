@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-22");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-23");
 
 struct CacheGuard {
     path: PathBuf,
@@ -773,5 +773,39 @@ fn a4_1a_owned_string_slice_roundtrips_as_frame_loan() {
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::String("second".into())
+    );
+}
+
+#[test]
+fn a4_1a2_nominal_layout_survives_verified_artifact_roundtrip() {
+    let source = r#"
+        struct Point { x: Int }
+        fn main() -> Int {
+            let data = [Point { x: 42 }]
+            let view = data[0..1]
+            view[0].x
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    assert!(compilation.tir().owned_struct_layouts.contains_key("Point"));
+    assert!(compilation
+        .bytecode()
+        .owned_struct_layouts
+        .contains_key("Point"));
+    assert!(compilation
+        .bytecode()
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_struct_layouts,
+        compilation.bytecode().owned_struct_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
     );
 }

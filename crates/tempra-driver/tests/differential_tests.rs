@@ -1455,3 +1455,17 @@ fn vm_parity_a4_1a_owned_string_subview() {
         VmValue::String("second".into())
     );
 }
+
+#[test]
+fn vm_parity_a4_1a2_owned_struct_view() {
+    let source = r#"
+        struct Point { x: Int }
+        fn main() -> Int {
+            let data = [Point { x: 42 }]
+            let view = data[0..1]
+            view[0].x
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(42));
+}

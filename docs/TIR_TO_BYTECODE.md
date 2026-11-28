@@ -270,3 +270,19 @@ a view is still not an Alloc effect. The VM guards concrete extracted values
 because the erased bytecode Any type does not certify element shape.
 Nominal layout certification, static/temporary/projected views, structural
 borrow provenance and legacy slice removal remain subsequent gates.
+
+### A4.1a.2a — Concrete non-generic struct read elements
+
+The TIR module carries canonical complete owned struct field layouts for
+non-owning array reads. Lowering derives them from the checked type context,
+not from a partial set of constructors. The verifier checks layout closure,
+rejects borrowed/unknown/recursive shapes, and verifies certified constructors
+and field updates. Bytecode format 14 retains a separate closed shape table;
+Any remains the ordinary aggregate stack type. Runtime extraction checks the
+actual nominal fields and recursively validates payloads before cloning.
+
+This increment excludes erased generic struct identities, user-defined enum
+layouts, recursive nominal types, and layouts containing slices or callables.
+Exclusive array/slice ABI stays scalar-only. Uncertified source shapes retain
+the existing legacy slicing path until its dedicated removal gate. The
+previous conservative GetIndex Alloc classification already covers structs.

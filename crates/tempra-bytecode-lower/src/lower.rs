@@ -11,6 +11,13 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
         .map_err(|errors| BytecodeLowerError::TirVerification(format!("{:?}", errors)))?;
 
     let mut bc_module = BytecodeModule::new();
+    for (name, fields) in &module.owned_struct_layouts {
+        let fields = fields
+            .iter()
+            .map(|(field, ty)| Ok((field.clone(), map_owned_shape(ty)?)))
+            .collect::<Result<_, BytecodeLowerError>>()?;
+        bc_module.owned_struct_layouts.insert(name.clone(), fields);
+    }
     let mut ordered_functions: Vec<_> = module.functions.iter().collect();
     ordered_functions.sort_by_key(|function| function.id.0);
 
@@ -95,6 +102,39 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
     }
 
     Ok(bc_module)
+}
+
+fn map_owned_shape(
+    ty: &TirType,
+) -> Result<tempra_bytecode::owned_layout::OwnedReadShape, BytecodeLowerError> {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    Ok(match ty {
+        TirType::Unit => Shape::Unit,
+        TirType::Bool => Shape::Bool,
+        TirType::Int64 => Shape::Int64,
+        TirType::UInt64 => Shape::UInt64,
+        TirType::UInt8 => Shape::UInt8,
+        TirType::Float64 => Shape::Float64,
+        TirType::String => Shape::String,
+        TirType::Array(inner) => Shape::Array(Box::new(map_owned_shape(inner)?)),
+        TirType::Tuple(elements) => Shape::Tuple(
+            elements
+                .iter()
+                .map(map_owned_shape)
+                .collect::<Result<_, _>>()?,
+        ),
+        TirType::Option(inner) => Shape::Option(Box::new(map_owned_shape(inner)?)),
+        TirType::Result(ok, err) => Shape::Result(
+            Box::new(map_owned_shape(ok)?),
+            Box::new(map_owned_shape(err)?),
+        ),
+        TirType::Struct(name) => Shape::Struct(name.clone()),
+        _ => {
+            return Err(BytecodeLowerError::UnsupportedType(
+                "uncertified owned read shape".into(),
+            ))
+        }
+    })
 }
 
 fn lower_function(

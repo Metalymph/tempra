@@ -202,19 +202,70 @@ impl<'a> Analyzer<'a> {
 
     // Projections of definitely owned values do not retain a loan. Missing
     // type facts are intentionally conservative, not proof of ownership.
-    fn plain_type(ty: &Type) -> bool {
-        match ty {
-            Type::Unit | Type::Bool | Type::String | Type::Never => true,
-            Type::Array(t) | Type::Option(t) => Self::plain_type(t),
-            Type::Tuple(ts) => ts.iter().all(Self::plain_type),
-            Type::Result(a, b) => Self::plain_type(a) && Self::plain_type(b),
-            _ => ty.is_numeric(),
+    fn plain_type(&self, ty: &Type) -> bool {
+        fn check(
+            ctx: &TypeContext,
+            ty: &Type,
+            active: &mut BTreeSet<String>,
+            checked: &mut HashMap<String, usize>,
+            depth: usize,
+        ) -> bool {
+            if depth >= 64 {
+                return false;
+            }
+
+            match ty {
+                Type::Unit | Type::Bool | Type::String | Type::Never => true,
+                Type::Array(inner) | Type::Option(inner) => {
+                    check(ctx, inner, active, checked, depth + 1)
+                }
+                Type::Tuple(elements) => elements
+                    .iter()
+                    .all(|element| check(ctx, element, active, checked, depth + 1)),
+                Type::Result(ok, err) => {
+                    check(ctx, ok, active, checked, depth + 1)
+                        && check(ctx, err, active, checked, depth + 1)
+                }
+                Type::Struct(name, args) => {
+                    if !args.is_empty()
+                        || name.is_empty()
+                        || name.starts_with('$')
+                        || !active.insert(name.clone())
+                    {
+                        return false;
+                    }
+
+                    if checked.get(name).is_some_and(|previous| *previous >= depth) {
+                        active.remove(name);
+                        return true;
+                    }
+
+                    let owned = ctx.structs.get(name).is_some_and(|info| {
+                        info.generic_params.is_empty()
+                            && info
+                                .fields
+                                .values()
+                                .all(|field| check(ctx, &field.ty, active, checked, depth + 1))
+                    });
+
+                    active.remove(name);
+
+                    if owned {
+                        checked.insert(name.clone(), depth);
+                    }
+
+                    owned
+                }
+                _ => ty.is_numeric(),
+            }
         }
+
+        check(self.ctx, ty, &mut BTreeSet::new(), &mut HashMap::new(), 0)
     }
 
     fn projection_loan(&mut self, object: &HirExpression, span: Span) -> Option<Loan> {
         let ty = self.ctx.facts.expr_types.get(&span).cloned();
-        if ty.as_ref().is_some_and(Self::plain_type) {
+        if ty.as_ref().is_some_and(|ty| self.plain_type(ty)) {
             return None;
         }
         let mut loan = self.loan_of(object)?;
@@ -266,7 +317,7 @@ impl<'a> Analyzer<'a> {
                     .facts
                     .expr_types
                     .get(span)
-                    .is_some_and(Self::plain_type)
+                    .is_some_and(|ty| self.plain_type(ty))
                 {
                     return None;
                 }
@@ -296,7 +347,7 @@ impl<'a> Analyzer<'a> {
                     .facts
                     .expr_types
                     .get(&slice.span)
-                    .is_some_and(Self::plain_type)
+                    .is_some_and(|ty| self.plain_type(ty))
                 {
                     return None;
                 }
@@ -1180,7 +1231,7 @@ impl<'a> Analyzer<'a> {
             .expr_types
             .get(&iterable.span())
             .is_some_and(|ty| match ty {
-                Type::Array(item) | Type::Slice(item) => !Self::plain_type(item),
+                Type::Array(item) | Type::Slice(item) => !self.plain_type(item),
                 _ => true,
             });
         let item_loan = if borrowed_item { iterable_loan } else { None };

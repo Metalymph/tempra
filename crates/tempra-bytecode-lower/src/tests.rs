@@ -365,6 +365,7 @@ fn calling_function(id: usize, name: &str, target: usize) -> TirFunction {
 #[test]
 fn call_mapping_is_independent_of_physical_tir_order() {
     let module = TirModule {
+        owned_struct_layouts: Default::default(),
         functions: vec![
             calling_function(0, "main", 1),
             returning_i64_function(2, "wrong", 0),
@@ -394,6 +395,7 @@ fn call_mapping_is_independent_of_physical_tir_order() {
 #[test]
 fn duplicate_tir_function_id_is_rejected() {
     let module = TirModule {
+        owned_struct_layouts: Default::default(),
         functions: vec![
             returning_i64_function(1, "first", 1),
             returning_i64_function(1, "second", 2),
@@ -411,6 +413,7 @@ fn duplicate_tir_function_id_is_rejected() {
 #[test]
 fn missing_tir_function_mapping_is_rejected_before_emission() {
     let module = TirModule {
+        owned_struct_layouts: Default::default(),
         functions: vec![calling_function(3, "caller", 99)],
     };
 
@@ -431,6 +434,7 @@ fn lower_numeric_binary(
     instruction: fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
 ) -> tempra_bytecode::bytecode::BytecodeModule {
     let module = TirModule {
+        owned_struct_layouts: Default::default(),
         functions: vec![TirFunction {
             id: TirFunctionId(0),
             name: "numeric".into(),
@@ -592,6 +596,7 @@ fn numeric_bytecode_opcodes_are_selected_from_verified_operand_types() {
 #[test]
 fn invalid_numeric_tir_is_rejected_before_bytecode_emission() {
     let module = TirModule {
+        owned_struct_layouts: Default::default(),
         functions: vec![TirFunction {
             id: TirFunctionId(0),
             name: "invalid_add".into(),
@@ -632,6 +637,7 @@ fn conflicting_struct_field_types_are_rejected_before_bytecode_emission() {
     // against Float64, which is the last construction's type. Before the fix
     // the verifier retained Float64, accepted the module, and emitted AddF64.
     let module = TirModule {
+        owned_struct_layouts: Default::default(),
         functions: vec![
             TirFunction {
                 id: TirFunctionId(0),

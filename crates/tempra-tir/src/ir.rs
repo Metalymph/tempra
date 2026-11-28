@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TirValueId(pub usize);
@@ -51,6 +51,61 @@ impl TirType {
             Self::Result(ok, err) => ok.is_owned_read_element() && err.is_owned_read_element(),
             _ => false,
         }
+    }
+}
+
+/// Canonical, concrete field layouts for certified non-generic structs.
+/// Layouts contain only owned shapes; recursive nominal cycles are excluded.
+pub type OwnedStructLayouts = BTreeMap<String, BTreeMap<String, TirType>>;
+
+impl TirType {
+    /// Certify a read element against concrete nominal layouts. Unknown,
+    /// recursive and borrowed layouts are rejected conservatively.
+    pub fn is_owned_read_element_with_layouts(&self, layouts: &OwnedStructLayouts) -> bool {
+        fn check(
+            ty: &TirType,
+            layouts: &OwnedStructLayouts,
+            active: &mut HashSet<String>,
+            checked: &mut HashMap<String, usize>,
+            depth: usize,
+        ) -> bool {
+            if depth >= 64 {
+                return false;
+            }
+            match ty {
+                TirType::Struct(name) => {
+                    if name.is_empty() || name.starts_with('$') || !active.insert(name.clone()) {
+                        return false;
+                    }
+                    if checked.get(name).is_some_and(|previous| *previous >= depth) {
+                        active.remove(name);
+                        return true;
+                    }
+                    let valid = layouts.get(name).is_some_and(|fields| {
+                        fields.iter().all(|(field, ty)| {
+                            !field.is_empty() && check(ty, layouts, active, checked, depth + 1)
+                        })
+                    });
+                    active.remove(name);
+                    if valid {
+                        checked.insert(name.clone(), depth);
+                    }
+                    valid
+                }
+                TirType::Array(inner) | TirType::Option(inner) => {
+                    check(inner, layouts, active, checked, depth + 1)
+                }
+                TirType::Tuple(elements) => elements
+                    .iter()
+                    .all(|ty| check(ty, layouts, active, checked, depth + 1)),
+                TirType::Result(ok, err) => {
+                    check(ok, layouts, active, checked, depth + 1)
+                        && check(err, layouts, active, checked, depth + 1)
+                }
+                _ => ty.is_owned_read_element(),
+            }
+        }
+        check(self, layouts, &mut HashSet::new(), &mut HashMap::new(), 0)
     }
 }
 
@@ -180,5 +235,7 @@ pub struct TirFunction {
 
 #[derive(Debug, Clone, Default)]
 pub struct TirModule {
+    /// Concrete owned struct layouts required by non-owning read elements.
+    pub owned_struct_layouts: OwnedStructLayouts,
     pub functions: Vec<TirFunction>,
 }

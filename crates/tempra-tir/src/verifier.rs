@@ -34,10 +34,29 @@ pub fn verify_module_with_types(module: &TirModule) -> Result<VerifiedTypes, Vec
         functions.insert(func.id, func);
     }
 
-    // Struct field types are not carried explicitly by TIR. Infer them from
-    // typed constructions and propagate until stable so field access in a
-    // different function (for example an `extend` method) is still typed.
-    let mut struct_fields: StructFieldTypes = HashMap::new();
+    // Certified owned layouts provide complete declared field types. Other
+    // nominal structs retain legacy inference from typed constructions.
+    let layouts = &module.owned_struct_layouts;
+    if layouts
+        .keys()
+        .any(|name| !TirType::Struct(name.clone()).is_owned_read_element_with_layouts(layouts))
+    {
+        return Err(vec![VerifierError::GenericError(
+            "invalid certified owned struct layout".into(),
+        )]);
+    }
+    let mut struct_fields: StructFieldTypes = layouts
+        .iter()
+        .map(|(name, fields)| {
+            (
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field, ty)| (field.clone(), ty.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
     let max_passes = 128;
     for pass in 0..max_passes {
         let known_fields = struct_fields.clone();
@@ -46,7 +65,7 @@ pub fn verify_module_with_types(module: &TirModule) -> Result<VerifiedTypes, Vec
         let mut function_types = HashMap::new();
 
         for func in &module.functions {
-            match verify_function_inner(func, &functions, &known_fields, &mut discovered) {
+            match verify_function_inner(func, &functions, &known_fields, &mut discovered, layouts) {
                 Ok(value_types) => {
                     let known_types = value_types
                         .into_iter()
@@ -84,7 +103,14 @@ pub fn verify_function(
     functions: &HashMap<TirFunctionId, &TirFunction>,
 ) -> Result<(), Vec<VerifierError>> {
     let mut discovered = HashMap::new();
-    verify_function_inner(func, functions, &HashMap::new(), &mut discovered).map(|_| ())
+    verify_function_inner(
+        func,
+        functions,
+        &HashMap::new(),
+        &mut discovered,
+        &OwnedStructLayouts::new(),
+    )
+    .map(|_| ())
 }
 
 type StructFieldTypes = HashMap<String, HashMap<String, TirType>>;
@@ -139,6 +165,7 @@ fn verify_function_inner(
     functions: &HashMap<TirFunctionId, &TirFunction>,
     struct_fields: &StructFieldTypes,
     discovered_struct_fields: &mut StructFieldTypes,
+    owned_struct_layouts: &OwnedStructLayouts,
 ) -> Result<HashMap<TirValueId, Option<TirType>>, Vec<VerifierError>> {
     let mut errors = Vec::new();
 
@@ -193,6 +220,29 @@ fn verify_function_inner(
                 }
                 TirInstr::MakeStruct(res, name, fields) => {
                     let internal = name.starts_with('$');
+                    if let Some(layout) = owned_struct_layouts.get(name) {
+                        let names: HashSet<_> =
+                            fields.iter().map(|(field, _)| field.as_str()).collect();
+                        if fields.len() != layout.len()
+                            || names.len() != layout.len()
+                            || !layout.keys().all(|name| names.contains(name.as_str()))
+                        {
+                            errors.push(VerifierError::GenericError(
+                                "certified struct construction must match its complete layout"
+                                    .into(),
+                            ));
+                        }
+                        for (field, value) in fields {
+                            if value_types.get(value).and_then(|ty| ty.as_ref())
+                                != layout.get(field)
+                                || !layout.contains_key(field)
+                            {
+                                errors.push(VerifierError::GenericError(
+                                    "certified struct field type mismatch".into(),
+                                ));
+                            }
+                        }
+                    }
                     // Start from the current pass's accumulated layout so a
                     // later construction cannot discard fields discovered by
                     // an earlier construction in the same pass. `discovered`
@@ -256,7 +306,22 @@ fn verify_function_inner(
                     let target_ty = value_types.get(target).and_then(|ty| ty.as_ref());
                     value_types.insert(*res, resolve_get_type(target_ty, key, struct_fields));
                 }
-                TirInstr::Set(res, target, _key, val) => {
+                TirInstr::Set(res, target, key, val) => {
+                    if let Some(Some(TirType::Struct(name))) = value_types.get(target) {
+                        if let Some(layout) = owned_struct_layouts.get(name) {
+                            let expected = match key {
+                                TirKey::Field(field) => layout.get(field),
+                                _ => None,
+                            };
+                            if expected.is_none()
+                                || expected != value_types.get(val).and_then(|ty| ty.as_ref())
+                            {
+                                errors.push(VerifierError::GenericError(
+                                    "certified struct update must preserve its field type".into(),
+                                ));
+                            }
+                        }
+                    }
                     if !value_types.contains_key(target) {
                         errors.push(VerifierError::UndeclaredValue(*target));
                     }
@@ -331,7 +396,11 @@ fn verify_function_inner(
                 }
                 TirInstr::BorrowReadArray(res, slot) => {
                     let element = match slot_types.get(slot) {
-                        Some(TirType::Array(inner)) if inner.is_owned_read_element() => {
+                        Some(TirType::Array(inner))
+                            if inner.is_owned_read_element()
+                                || inner
+                                    .is_owned_read_element_with_layouts(owned_struct_layouts) =>
+                        {
                             Some(inner.clone())
                         }
                         _ => None,

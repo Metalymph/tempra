@@ -7,6 +7,7 @@ use tempra_bytecode::bytecode::BytecodeModule;
 use tempra_bytecode::constant::BytecodeConstant;
 use tempra_bytecode::function::{BytecodeSignature, BytecodeType, FunctionId, SignatureId};
 use tempra_bytecode::opcode::BytecodeInstr;
+use tempra_bytecode::owned_layout::{OwnedReadShape, OwnedStructLayouts, MAX_OWNED_LAYOUT_DEPTH};
 use tempra_bytecode::verify::{local_value_is_live, verify_module};
 
 pub struct Frame {
@@ -1279,7 +1280,10 @@ impl<'a> Interpreter<'a> {
                                 && (self
                                     .exclusive_sources
                                     .contains(&(handle.owner_frame, handle.local_id.0))
-                                    || !is_owned_read_element(value))
+                                    || !is_owned_read_element(
+                                        value,
+                                        &self.module.owned_struct_layouts,
+                                    ))
                             {
                                 return Err(VmError::Message(
                                     "frame read loan element is not an explicitly owned value"
@@ -1985,24 +1989,96 @@ fn is_slice_scalar(value: &VmValue) -> bool {
     )
 }
 
-/// Check the actual value at a read-loan extraction boundary. Bytecode Any
-/// does not certify an element's shape, including host-provided values.
-/// No slice (legacy or frame-bound), borrowed local, callable or unknown
-/// nominal layout may be laundered into a plain value by GetIndex.
-fn is_owned_read_element(value: &VmValue) -> bool {
+/// Check the actual value before copying it out of a frame loan. Erased Any
+/// values are untrusted: nominal elements require a complete certified layout.
+fn is_owned_read_element(value: &VmValue, layouts: &OwnedStructLayouts) -> bool {
     match value {
         VmValue::Unit | VmValue::String(_) => true,
-        VmValue::Array(values) => values.iter().all(is_owned_read_element),
-        VmValue::Tuple(values) => values.iter().all(is_owned_read_element),
+        VmValue::Array(values) => values.iter().all(|v| is_owned_read_element(v, layouts)),
+        VmValue::Tuple(values) => values.iter().all(|v| is_owned_read_element(v, layouts)),
         VmValue::Enum(name, variant, values) => {
             let valid_variant = match (name.as_str(), variant.as_str()) {
                 ("Option", "None") => values.is_empty(),
                 ("Option", "Some") | ("Result", "Ok" | "Err") => values.len() == 1,
                 _ => false,
             };
-            valid_variant && values.iter().all(is_owned_read_element)
+            valid_variant && values.iter().all(|v| is_owned_read_element(v, layouts))
         }
+        VmValue::Struct { name, fields } => matches_owned_struct(name, fields, layouts, 0),
         _ => is_slice_scalar(value),
+    }
+}
+
+fn matches_owned_struct(
+    name: &str,
+    fields: &[(String, VmValue)],
+    layouts: &OwnedStructLayouts,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_OWNED_LAYOUT_DEPTH {
+        return false;
+    }
+    let Some(layout) = layouts.get(name) else {
+        return false;
+    };
+    if fields.len() != layout.len() {
+        return false;
+    }
+    layout.iter().all(|(field, shape)| {
+        let mut matching = fields.iter().filter(|(name, _)| name == field);
+        let Some((_, value)) = matching.next() else {
+            return false;
+        };
+        matching.next().is_none() && matches_owned_shape(value, shape, layouts, depth + 1)
+    })
+}
+
+fn matches_owned_shape(
+    value: &VmValue,
+    shape: &OwnedReadShape,
+    layouts: &OwnedStructLayouts,
+    depth: usize,
+) -> bool {
+    use OwnedReadShape as Shape;
+    if depth >= MAX_OWNED_LAYOUT_DEPTH {
+        return false;
+    }
+    match (value, shape) {
+        (VmValue::Unit, Shape::Unit)
+        | (VmValue::Bool(_), Shape::Bool)
+        | (VmValue::Int64(_), Shape::Int64)
+        | (VmValue::UInt64(_), Shape::UInt64)
+        | (VmValue::UInt8(_), Shape::UInt8)
+        | (VmValue::Float64(_), Shape::Float64)
+        | (VmValue::String(_), Shape::String) => true,
+        (VmValue::Array(values), Shape::Array(inner)) => values
+            .iter()
+            .all(|v| matches_owned_shape(v, inner, layouts, depth + 1)),
+        (VmValue::Tuple(values), Shape::Tuple(elements)) => {
+            values.len() == elements.len()
+                && values
+                    .iter()
+                    .zip(elements)
+                    .all(|(v, ty)| matches_owned_shape(v, ty, layouts, depth + 1))
+        }
+        (VmValue::Enum(name, variant, values), Shape::Option(inner)) if name == "Option" => {
+            match (variant.as_str(), values.as_slice()) {
+                ("None", []) => true,
+                ("Some", [value]) => matches_owned_shape(value, inner, layouts, depth + 1),
+                _ => false,
+            }
+        }
+        (VmValue::Enum(name, variant, values), Shape::Result(ok, err)) if name == "Result" => {
+            match (variant.as_str(), values.as_slice()) {
+                ("Ok", [value]) => matches_owned_shape(value, ok, layouts, depth + 1),
+                ("Err", [value]) => matches_owned_shape(value, err, layouts, depth + 1),
+                _ => false,
+            }
+        }
+        (VmValue::Struct { name, fields }, Shape::Struct(expected)) if name == expected => {
+            matches_owned_struct(name, fields, layouts, depth)
+        }
+        _ => false,
     }
 }
 

@@ -132,7 +132,10 @@ fn resource_parameters(fact: &SpecializedOperationFact) -> Vec<EffectParameter> 
 }
 
 fn module(functions: Vec<TirFunction>) -> TirModule {
-    TirModule { functions }
+    TirModule {
+        functions,
+        owned_struct_layouts: Default::default(),
+    }
 }
 
 fn capabilities(items: &[Capability]) -> CapabilitySet {

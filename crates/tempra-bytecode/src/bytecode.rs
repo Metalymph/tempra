@@ -6,6 +6,8 @@ pub struct BytecodeModule {
     pub constants: Vec<BytecodeConstant>,
     pub functions: Vec<BytecodeFunction>,
     pub signatures: Vec<BytecodeSignature>,
+    /// Certified concrete struct shapes for erased read-element extraction.
+    pub owned_struct_layouts: crate::owned_layout::OwnedStructLayouts,
 }
 
 impl Default for BytecodeModule {
@@ -21,6 +23,7 @@ impl BytecodeModule {
             constants: Vec::new(),
             functions: Vec::new(),
             signatures: Vec::new(),
+            owned_struct_layouts: Default::default(),
         }
     }
 

@@ -350,3 +350,42 @@ fn a3_2b2_cursor_removes_iterator_alloc_without_hiding_result_alloc() {
     );
     assert!(errors.iter().any(|e| e.capability == Capability::Alloc));
 }
+
+#[test]
+fn a4_1a_string_view_is_non_allocating_but_element_copy_may_allocate() {
+    let compilation = compile(
+        r#"
+        @deny(alloc)
+        fn count(data: Array(String)) -> Int {
+            let view = data[0..1]
+            view.len()
+        }
+        fn main() -> Int { count(["text"]) }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        tempra_vm::run_function(compilation.bytecode(), "main", vec![]).unwrap(),
+        tempra_vm::VmValue::Int64(1)
+    );
+    let count = compilation
+        .tir()
+        .functions
+        .iter()
+        .find(|f| f.name == "count")
+        .unwrap();
+    assert!(count
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .any(|i| { matches!(i, tempra_tir::ir::TirInstr::BorrowReadArray(_, _)) }));
+    let errors = violations(
+        r#"
+        @deny(alloc)
+        fn read(data: Slice(String)) -> String { data[0] }
+        fn main() -> Int { 0 }
+    "#,
+    );
+    assert!(errors.iter().any(|e| e.capability == Capability::Alloc
+        && e.witness.origin.source == DirectCapabilitySource::DynamicIndexGet));
+}

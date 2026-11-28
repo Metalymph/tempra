@@ -164,7 +164,7 @@ impl FunctionBuilder {
         Ok(id)
     }
 
-    /// Acquire a read-only view of a scalar array's original owner or verified inout place.
+    /// Acquire a read-only view of an array's original owner or verified inout place.
     pub fn build_borrow_read_array(
         &mut self,
         slot: TirSlotId,

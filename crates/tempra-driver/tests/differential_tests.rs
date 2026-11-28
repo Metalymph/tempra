@@ -1438,3 +1438,20 @@ fn a3_2b2_cursor_fold_matches_hir_explicit_loop() {
     assert_eq!(hir, NormalizedValue::Int(234));
     assert_eq!(vm, hir);
 }
+
+#[test]
+fn vm_parity_a4_1a_owned_string_subview() {
+    let source = r#"
+        fn main() -> String {
+            let data = ["first", "second", "third"]
+            let view = data[0..3]
+            let sub = view[1..2]
+            sub[0]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::String("second".into())
+    );
+}

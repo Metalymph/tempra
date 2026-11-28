@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-21");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-22");
 
 struct CacheGuard {
     path: PathBuf,
@@ -745,5 +745,33 @@ fn a3_2b2_f01_source_emits_bound_array_read_loan() {
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::Int64(30)
+    );
+}
+
+#[test]
+fn a4_1a_owned_string_slice_roundtrips_as_frame_loan() {
+    let source = r#"
+        fn main() -> String {
+            let data = ["first", "second"]
+            let view = data[1..2]
+            view[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let main = compilation
+        .bytecode()
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .unwrap();
+    assert!(main.code.iter().any(|i| matches!(
+        i,
+        tempra_bytecode::opcode::BytecodeInstr::BorrowReadArray(_)
+    )));
+    let encoded = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("second".into())
     );
 }

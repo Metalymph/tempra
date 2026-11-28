@@ -33,6 +33,27 @@ pub enum TirType {
     Function(Vec<TirType>, Box<TirType>),
 }
 
+impl TirType {
+    /// Whether a value has a fully explicit, owned, duplicable shape for
+    /// read-loan element extraction. Nominal layouts, callables and views
+    /// require separate ownership contracts and are deliberately excluded.
+    pub fn is_owned_read_element(&self) -> bool {
+        match self {
+            Self::Unit
+            | Self::Bool
+            | Self::Int64
+            | Self::UInt64
+            | Self::UInt8
+            | Self::Float64
+            | Self::String => true,
+            Self::Array(inner) | Self::Option(inner) => inner.is_owned_read_element(),
+            Self::Tuple(elements) => elements.iter().all(Self::is_owned_read_element),
+            Self::Result(ok, err) => ok.is_owned_read_element() && err.is_owned_read_element(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TirConst {
     Unit,
@@ -83,9 +104,9 @@ pub enum TirInstr {
     InoutSliceLen(TirValueId, usize),
     /// Read-only subview of an incoming exclusive slice; bounds relative to it.
     ReadInoutSlice(TirValueId, usize, TirValueId, TirValueId),
-    /// Non-owning read view of an initialized scalar array place, including a
-    /// verified BindInout alias. Bounds are applied separately with Slice,
-    /// preserving operand evaluation order.
+    /// Non-owning read view of an initialized array of explicitly owned elements,
+    /// including a verified scalar-array BindInout alias. Bounds are applied
+    /// separately with Slice, preserving operand evaluation order.
     BorrowReadArray(TirValueId, TirSlotId),
     Store(TirSlotId, TirValueId),
 

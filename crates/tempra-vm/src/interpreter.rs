@@ -1271,12 +1271,22 @@ impl<'a> Interpreter<'a> {
                             if index >= end - start {
                                 return Err(VmError::IndexOutOfBounds(index));
                             }
-                            let value = buffer[start + index].clone();
-                            if !is_slice_scalar(&value) {
+                            let value = &buffer[start + index];
+                            // Keep the original scalar fast path. Non-scalar
+                            // values require an owned-shape check, and exclusive
+                            // owners remain restricted to scalar elements.
+                            if !is_slice_scalar(value)
+                                && (self
+                                    .exclusive_sources
+                                    .contains(&(handle.owner_frame, handle.local_id.0))
+                                    || !is_owned_read_element(value))
+                            {
                                 return Err(VmError::Message(
-                                    "frame read loan element must be scalar".into(),
+                                    "frame read loan element is not an explicitly owned value"
+                                        .into(),
                                 ));
                             }
+                            let value = value.clone();
                             self.push(value)?;
                         }
                         VmValue::Tuple(elements) => {
@@ -1973,6 +1983,27 @@ fn is_slice_scalar(value: &VmValue) -> bool {
             | VmValue::Float64(_)
             | VmValue::Bool(_)
     )
+}
+
+/// Check the actual value at a read-loan extraction boundary. Bytecode Any
+/// does not certify an element's shape, including host-provided values.
+/// No slice (legacy or frame-bound), borrowed local, callable or unknown
+/// nominal layout may be laundered into a plain value by GetIndex.
+fn is_owned_read_element(value: &VmValue) -> bool {
+    match value {
+        VmValue::Unit | VmValue::String(_) => true,
+        VmValue::Array(values) => values.iter().all(is_owned_read_element),
+        VmValue::Tuple(values) => values.iter().all(is_owned_read_element),
+        VmValue::Enum(name, variant, values) => {
+            let valid_variant = match (name.as_str(), variant.as_str()) {
+                ("Option", "None") => values.is_empty(),
+                ("Option", "Some") | ("Result", "Ok" | "Err") => values.len() == 1,
+                _ => false,
+            };
+            valid_variant && values.iter().all(is_owned_read_element)
+        }
+        _ => is_slice_scalar(value),
+    }
 }
 
 /// Detect a frame loan in a value at an ABI/aggregate boundary.

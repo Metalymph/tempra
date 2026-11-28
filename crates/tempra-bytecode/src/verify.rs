@@ -1059,6 +1059,10 @@ fn verify_frame_read_loans(
                 }
             }
             BytecodeInstr::GetIndex => {
+                // Indexing a frame view returns a plain, owned value. The VM
+                // checks the concrete element recursively before copying it;
+                // Any is not a proof of shape. Keep all aggregate/ABI loan
+                // restrictions in this verifier independent of that check.
                 if !args[1].read.is_empty() {
                     return Err(unsupported());
                 }

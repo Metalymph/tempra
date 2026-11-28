@@ -1837,3 +1837,90 @@ fn a3_2b2_f01_tir_rejects_exclusive_subview_before_last_use() {
     let errors = verify_module(&module.module).unwrap_err();
     assert!(format!("{errors:?}").contains("frame read loan is live"));
 }
+
+fn a4_1a_owned_read_fixture(element: TirType, extract: bool, conflict: bool) -> TirModule {
+    let mut module = ModuleBuilder::new();
+    let ret = if extract {
+        element.clone()
+    } else {
+        TirType::Int64
+    };
+    let mut function = module.new_function("observe", ret);
+    let ty = TirType::Array(Box::new(element));
+    let arg = function.add_param(ty.clone());
+    let block = function.new_block();
+    function.set_current_block(block);
+    let slot = function.build_slot(ty, Some("data")).unwrap();
+    function.build_store(slot, arg).unwrap();
+    let view = function.build_borrow_read_array(slot).unwrap();
+    if conflict {
+        function.build_store(slot, arg).unwrap();
+    }
+    let result = if extract {
+        let zero = function.build_const(TirConst::Int64(0)).unwrap();
+        function.build_get_index(view, zero).unwrap()
+    } else {
+        function.build_len(view).unwrap()
+    };
+    if !conflict {
+        function.build_store(slot, arg).unwrap();
+    }
+    function.build_ret(Some(result)).unwrap();
+    module.add_function(function.build());
+    module.module
+}
+
+#[test]
+fn a4_1a_tir_accepts_explicit_owned_shapes() {
+    for ty in [
+        TirType::String,
+        TirType::Array(Box::new(TirType::String)),
+        TirType::Tuple(vec![TirType::Int64, TirType::String]),
+        TirType::Option(Box::new(TirType::String)),
+        TirType::Result(Box::new(TirType::Int64), Box::new(TirType::String)),
+    ] {
+        verify_module(&a4_1a_owned_read_fixture(ty, true, false)).unwrap();
+    }
+}
+
+#[test]
+fn a4_1a_tir_rejects_uncertified_element_shapes() {
+    let slice = TirType::Slice(Box::new(TirType::Int64));
+    for ty in [
+        slice.clone(),
+        TirType::Array(Box::new(slice.clone())),
+        TirType::Tuple(vec![TirType::Int64, slice.clone()]),
+        TirType::Option(Box::new(slice.clone())),
+        TirType::Result(Box::new(TirType::Int64), Box::new(slice)),
+        TirType::Struct("Point".into()),
+        TirType::Enum("Choice".into()),
+        TirType::Function(vec![], Box::new(TirType::Int64)),
+    ] {
+        let errors = verify_module(&a4_1a_owned_read_fixture(ty, false, false)).unwrap_err();
+        assert!(format!("{errors:?}").contains("explicitly owned elements"));
+    }
+}
+
+#[test]
+fn a4_1a_tir_owned_element_does_not_weaken_owner_liveness() {
+    let errors = verify_module(&a4_1a_owned_read_fixture(TirType::String, true, true)).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan is live"));
+}
+
+#[test]
+fn a4_1a_tir_keeps_exclusive_non_scalar_reborrow_unsupported() {
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("observe", TirType::Int64);
+    let ty = TirType::Array(Box::new(TirType::String));
+    function.add_inout_param(ty.clone());
+    let block = function.new_block();
+    function.set_current_block(block);
+    let slot = function.build_slot(ty, Some("data")).unwrap();
+    function.build_bind_inout(slot, 0).unwrap();
+    let view = function.build_borrow_read_array(slot).unwrap();
+    let len = function.build_len(view).unwrap();
+    function.build_ret(Some(len)).unwrap();
+    module.add_function(function.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan escapes"));
+}

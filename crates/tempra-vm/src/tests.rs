@@ -1772,3 +1772,65 @@ fn a3_2b2_f01_vm_rejects_non_array_exclusive_owner() {
         Err(VmError::ExpectedArrayOrSlice)
     ));
 }
+
+#[test]
+fn a4_1a_vm_materializes_only_explicit_owned_values() {
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    for value in [
+        VmValue::String("owned".into()),
+        VmValue::Array(std::rc::Rc::new(vec![VmValue::String("nested".into())])),
+        VmValue::Tuple(vec![VmValue::Int64(7), VmValue::String("tuple".into())]),
+        VmValue::Enum(
+            "Option".into(),
+            "Some".into(),
+            vec![VmValue::String("some".into())],
+        ),
+        VmValue::Enum("Option".into(), "None".into(), vec![]),
+        VmValue::Enum("Result".into(), "Ok".into(), vec![VmValue::Int64(7)]),
+        VmValue::Enum(
+            "Result".into(),
+            "Err".into(),
+            vec![VmValue::String("error".into())],
+        ),
+    ] {
+        let data = VmValue::Array(std::rc::Rc::new(vec![value.clone()]));
+        assert_eq!(run_function(&module, "observe", vec![data]).unwrap(), value);
+    }
+}
+
+#[test]
+fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
+    use crate::value::VmBorrow;
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    let legacy_slice = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(7)]),
+        start: 0,
+        end: 1,
+    };
+    let handle = VmValue::BorrowedLocal(VmBorrow {
+        owner_frame: 99,
+        local_id: LocalId(0),
+        mutable: false,
+        range: None,
+    });
+    for value in [
+        legacy_slice.clone(),
+        VmValue::Array(std::rc::Rc::new(vec![legacy_slice.clone()])),
+        VmValue::Tuple(vec![VmValue::Int64(7), legacy_slice.clone()]),
+        VmValue::Enum("Option".into(), "Some".into(), vec![legacy_slice]),
+        VmValue::Tuple(vec![handle]),
+        VmValue::Struct {
+            name: "Uncertified".into(),
+            fields: vec![],
+        },
+        VmValue::Enum("Option".into(), "Some".into(), vec![]),
+    ] {
+        let data = VmValue::Array(std::rc::Rc::new(vec![value]));
+        assert!(matches!(
+            run_function(&module, "observe", vec![data]),
+            Err(VmError::Message(message)) if message.contains("not an explicitly owned value")
+        ));
+    }
+}

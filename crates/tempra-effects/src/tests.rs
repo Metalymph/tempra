@@ -208,7 +208,7 @@ fn discovers_every_initial_tir_capability_mapping() {
     let analysis = analyze(&module(vec![function(0, "all_direct", instructions)])).unwrap();
     let origins = analysis.direct_origins();
 
-    assert_eq!(origins.len(), 10);
+    assert_eq!(origins.len(), 11);
     let expected = [
         (Capability::Alloc, DirectCapabilitySource::StringConstant),
         (Capability::Alloc, DirectCapabilitySource::Make),
@@ -216,6 +216,7 @@ fn discovers_every_initial_tir_capability_mapping() {
         (Capability::Panic, DirectCapabilitySource::Division),
         (Capability::Panic, DirectCapabilitySource::Unwrap),
         (Capability::Panic, DirectCapabilitySource::ConstantIndexGet),
+        (Capability::Alloc, DirectCapabilitySource::DynamicIndexGet),
         (Capability::Panic, DirectCapabilitySource::DynamicIndexGet),
         (Capability::Panic, DirectCapabilitySource::Slice),
         (Capability::Alloc, DirectCapabilitySource::Bytes),
@@ -224,7 +225,10 @@ fn discovers_every_initial_tir_capability_mapping() {
     for (index, (capability, source)) in expected.into_iter().enumerate() {
         assert_eq!(origins[index].capability, capability);
         assert_eq!(origins[index].source, source);
-        assert_eq!(origins[index].location.instruction_index, index);
+        assert_eq!(
+            origins[index].location.instruction_index,
+            if index > 6 { index - 1 } else { index }
+        );
     }
 
     let summary = analysis.summary(TirFunctionId(0)).unwrap();

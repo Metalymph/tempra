@@ -2003,3 +2003,46 @@ fn a3_2b2_f01_bytecode_rejects_exclusive_subview_before_last_use() {
     let error = crate::verify::verify_module(&module).unwrap_err();
     assert!(error.to_string().contains("frame read loan is live"));
 }
+
+#[test]
+fn a4_1a_bytecode_non_scalar_owner_liveness_is_unchanged() {
+    let mut module = a3_2b2_read_array_fixture();
+    let text = module.add_constant(BytecodeConstant::String("owned".into()));
+    module.functions[0].code[0] = BytecodeInstr::ConstString(text);
+    module.functions[0].code[8] = BytecodeInstr::ConstString(text);
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[0].code.splice(
+        11..11,
+        [
+            BytecodeInstr::LoadLocal(LocalId(1)),
+            BytecodeInstr::Len,
+            BytecodeInstr::Pop,
+        ],
+    );
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan is live"));
+}
+
+#[test]
+fn a4_1a_bytecode_owned_index_does_not_authorize_opaque_view_escape() {
+    let mut module = a3_2b2_read_array_fixture();
+    let text = module.add_constant(BytecodeConstant::String("owned".into()));
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let f = &mut module.functions[0];
+    f.ret = BytecodeType::Any;
+    f.max_stack = 2;
+    f.code = vec![
+        BytecodeInstr::ConstString(text),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::GetIndex,
+        BytecodeInstr::MakeTuple(1),
+        BytecodeInstr::Return,
+    ];
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[0].code.drain(4..6);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan escapes"));
+}

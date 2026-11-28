@@ -3470,18 +3470,7 @@ impl<'a> LowerContext<'a> {
                 let direct_owner = match s.object.as_ref() {
                     HirExpression::Name(_, name) => {
                         self.locals.get(name).and_then(|(slot, ty, _)| match ty {
-                            TirType::Array(inner)
-                                if matches!(
-                                    inner.as_ref(),
-                                    TirType::Int64
-                                        | TirType::UInt64
-                                        | TirType::UInt8
-                                        | TirType::Float64
-                                        | TirType::Bool
-                                ) =>
-                            {
-                                Some(*slot)
-                            }
+                            TirType::Array(inner) if inner.is_owned_read_element() => Some(*slot),
                             _ => None,
                         })
                     }

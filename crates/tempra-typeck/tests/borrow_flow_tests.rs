@@ -1528,3 +1528,33 @@ fn a3_2b2_f01_rejects_exclusive_subview_before_last_use() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1a_owned_element_copy_does_not_extend_the_source_loan() {
+    accepted(
+        r#"
+        fn main() -> String {
+            var data = ["old", "other"]
+            let view = data[0..2]
+            let value = view[0]
+            data = ["new"]
+            value
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a_owned_element_view_keeps_owner_live_until_indexing() {
+    rejected(
+        r#"
+        fn main() -> String {
+            var data = ["old", "other"]
+            let view = data[0..2]
+            data = ["new"]
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}

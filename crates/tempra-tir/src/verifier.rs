@@ -331,14 +331,14 @@ fn verify_function_inner(
                 }
                 TirInstr::BorrowReadArray(res, slot) => {
                     let element = match slot_types.get(slot) {
-                        Some(TirType::Array(inner)) if is_slice_scalar(inner) => {
+                        Some(TirType::Array(inner)) if inner.is_owned_read_element() => {
                             Some(inner.clone())
                         }
                         _ => None,
                     };
                     if element.is_none() {
                         errors.push(VerifierError::GenericError(
-                            "read array borrow requires a scalar array place".into(),
+                            "read array borrow requires an array place with explicitly owned elements".into(),
                         ));
                     }
                     value_types.insert(*res, element.map(TirType::Slice));
@@ -1284,6 +1284,15 @@ fn verify_tir_frame_read_loans(
         }
         changed
     }
+    let bound_slots: HashSet<_> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instr| match instr {
+            TirInstr::BindInout(slot, _) => Some(*slot),
+            _ => None,
+        })
+        .collect();
     let mut initial = State::default();
     for (index, (value, ty)) in func.params.iter().enumerate() {
         if matches!(ty, TirType::Slice(_))
@@ -1385,6 +1394,11 @@ fn verify_tir_frame_read_loans(
                 }
                 TirInstr::BorrowReadArray(_, slot) => {
                     if !state.initialized.contains(slot) {
+                        return Err(unsupported());
+                    }
+                    if bound_slots.contains(slot)
+                        && !matches!(slot_types.get(slot), Some(TirType::Array(inner)) if is_slice_scalar(inner))
+                    {
                         return Err(unsupported());
                     }
                     let owner = TirSliceSource::Owner(*slot);

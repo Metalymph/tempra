@@ -256,3 +256,17 @@ aggregate, new opcode, or ownership promotion is required. Results are still
 materialized as specified. Explicit `iter()` / `next()` and other legacy slice
 creation paths are not migrated by this change. Aggregate and indirect/native ABI support
 for frame loans remains conservative and is not certified by this gate.
+
+### A4.1a.1 — Explicit owned read elements
+
+The lowering and TIR verifier share `TirType::is_owned_read_element` for the
+non-exclusive local-array path. String, Unit, scalar values, nested arrays,
+tuples, Option and Result are admitted recursively; Slice, callable and
+nominal layouts are not. The existing scalar-only exclusive ABI is not
+expanded. `GetIndex` materializes an owned element, and may allocate for
+String or aggregate copies. The effect analysis classifies unknown dynamic
+index types conservatively and propagates Slice/GetIndex type facts. Creating
+a view is still not an Alloc effect. The VM guards concrete extracted values
+because the erased bytecode Any type does not certify element shape.
+Nominal layout certification, static/temporary/projected views, structural
+borrow provenance and legacy slice removal remain subsequent gates.

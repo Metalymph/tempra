@@ -341,3 +341,21 @@ Typed incoming `ReadSlice` parameters are checked as potential frame loans.
 This gate does not migrate temporary, static, projected or non-scalar array
 views or string bytes. Opaque aggregate storage of frame loans is rejected
 until a structural provenance contract exists.
+
+### A4.1a.1 — Read loans for explicit owned element shapes
+
+Format 13 and opcode 64 are unchanged; compiler semantic revision advances to
+22. `BorrowReadArray` now supports local arrays whose TIR element type is
+recursively composed of scalars, Unit, String, Array, Tuple, Option and
+Result. Nominal structs/enums, callables and all Slice element types remain
+outside this increment. The exclusive array/slice ABI remains scalar-only.
+
+`GetIndex` on a frame read loan validates the actual selected element before
+cloning it: nested legacy slices, frame loans, exclusive handles, callables
+and uncertified nominal layouts are rejected, even inside arrays, tuples or
+builtin enum payloads. This is a dynamic shape check, not a static shape
+proof for bytecode `Any`. It does not scan the owner when creating a loan;
+`Len` and subview creation do not inspect element values. Symbolic loan
+provenance, owner invalidation and aggregate/ABI escape checks remain
+independent of the dynamic guard. The extracted value owns its own value
+semantics; a nested array can share its own COW buffer, not the outer view.

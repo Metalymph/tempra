@@ -1063,3 +1063,68 @@ fn a3_2b2_f01_nested_array_forwarding_and_slice_mutation() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(124));
 }
+
+#[test]
+fn a4_1a_string_subview_materializes_before_owner_replacement() {
+    let source = r#"
+        fn main() -> String {
+            var data = ["first", "second", "third"]
+            let view = data[0..3]
+            let sub = view[1..2]
+            let copied = sub[0]
+            data = ["replacement"]
+            copied
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("second".into())
+    );
+}
+
+#[test]
+fn a4_1a_nested_array_extraction_is_an_owned_value() {
+    let source = r#"
+        fn main() -> Int {
+            var data = [[10, 20], [30, 40]]
+            let view = data[0..2]
+            let copied = view[1]
+            data = [[7, 8]]
+            copied[0] + data[0][0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(37));
+}
+
+#[test]
+fn a4_1a_tuple_element_materializes_without_loan() {
+    let source = r#"
+        fn main() -> (Int, String) {
+            let data = [(1, "first"), (2, "second")]
+            let view = data[1..2]
+            view[0]
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::Tuple(vec![VmValue::Int64(2), VmValue::String("second".into()),])
+    );
+}
+
+#[test]
+fn a4_1a_option_element_materializes_without_loan() {
+    let source = r#"
+        fn main() -> Int {
+            let one: Int? = Some(7)
+            let two: Int? = Some(9)
+            let data = [one, two]
+            let view = data[1..2]
+            let result = view[0]
+            match result {
+                Some(v) => v,
+                None => 0,
+            }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(9));
+}

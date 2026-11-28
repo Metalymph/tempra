@@ -892,3 +892,12 @@ The Native AOT direction (custom backend + LLVM) remains planned, but the
 complete Script environment takes implementation priority. This ordering
 supersedes earlier sequencing where it conflicts, without changing the
 normative Memory & Ownership v0.4 contracts.
+
+### Ownership conformance A4.1a.1 (candidate)
+
+First increment of A4.1a: non-owning local array views of explicitly owned
+structural element types. The scalar-only exclusive ABI remains unchanged.
+The second increment must certify nominal layouts before migrating their
+views. Bytecode Any remains erased: read-loan extraction is guarded by the
+VM while lifetime and escape checks remain in the verifier. This is not
+closure of A4.1a, P0.7, M5 or the legacy slice representation.

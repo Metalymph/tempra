@@ -61,7 +61,7 @@ pub enum DirectCapabilitySource {
     Unwrap,
     /// A constant-index `Get` operation.
     ConstantIndexGet,
-    /// A dynamic-index `GetIndex` operation.
+    /// A dynamic-index `GetIndex` operation, including possible element-copy allocation.
     DynamicIndexGet,
     /// Exclusive slice element write: bounds check and possible COW allocation.
     ExclusiveSliceWrite,
@@ -1164,7 +1164,32 @@ fn classify_instruction(
             )
         }
         TirInstr::Div(_, _, _) => (Capability::Panic, DirectCapabilitySource::Division),
-        TirInstr::GetIndex(_, _, _) | TirInstr::InoutSliceGet(_, _, _) => {
+        TirInstr::GetIndex(_, object, _) => {
+            // GetIndex materializes a value. A String/tuple/enum/struct clone may
+            // allocate; an array clone only retains its Rc. Missing type facts
+            // are not proof of allocation-free execution.
+            let non_allocating = match value_types.get(object) {
+                Some(TirType::Array(inner) | TirType::Slice(inner)) => matches!(
+                    inner.as_ref(),
+                    TirType::Unit
+                        | TirType::Bool
+                        | TirType::Int64
+                        | TirType::UInt64
+                        | TirType::UInt8
+                        | TirType::Float64
+                        | TirType::Array(_)
+                        | TirType::Slice(_)
+                ),
+                Some(TirType::String) => true,
+                _ => false,
+            };
+            let mut capabilities = CapabilitySet::singleton(Capability::Panic);
+            if !non_allocating {
+                capabilities.insert(Capability::Alloc);
+            }
+            return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
+        }
+        TirInstr::InoutSliceGet(_, _, _) => {
             (Capability::Panic, DirectCapabilitySource::DynamicIndexGet)
         }
         TirInstr::BorrowSliceInout(_, _, _, _) | TirInstr::ReadInoutSlice(_, _, _, _) => {
@@ -1261,6 +1286,20 @@ fn record_instruction_type(
         | TirInstr::Size(result, _)
         | TirInstr::InoutSliceLen(result, _) => Some((*result, TirType::Int64)),
         TirInstr::Bytes(result, _) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
+        TirInstr::Slice(result, object, _, _) => match value_types.get(object) {
+            Some(TirType::Array(inner) | TirType::Slice(inner)) => {
+                Some((*result, TirType::Slice(inner.clone())))
+            }
+            Some(TirType::String) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
+            _ => None,
+        },
+        TirInstr::GetIndex(result, object, _) => match value_types.get(object) {
+            Some(TirType::Array(inner) | TirType::Slice(inner)) => {
+                Some((*result, (**inner).clone()))
+            }
+            Some(TirType::String) => Some((*result, TirType::UInt8)),
+            _ => None,
+        },
         TirInstr::ArrayPush(result, array, _) => {
             value_types.get(array).cloned().map(|ty| (*result, ty))
         }
@@ -1284,8 +1323,6 @@ fn record_instruction_type(
         | TirInstr::Unwrap(_, _, _, _)
         | TirInstr::BindInout(_, _)
         | TirInstr::Store(_, _)
-        | TirInstr::GetIndex(_, _, _)
-        | TirInstr::Slice(_, _, _, _)
         | TirInstr::BorrowSliceInout(_, _, _, _)
         | TirInstr::InoutSliceSet(_, _, _) => None,
     };

@@ -1159,3 +1159,40 @@ fn a4_1a2_nested_owned_struct_read_element() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1a2b_distinct_generic_instances_and_owned_copy() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        fn number(b: Box(Int)) -> Int { b.value }
+        fn main() -> String {
+            var numbers = [Box(Int) { value: 42 }]
+            let labels = [Box(String) { value: "ok" }]
+            let view = numbers[0..1]
+            let label_view = labels[0..1]
+            let copied = view[0]
+            numbers = [Box(Int) { value: 0 }]
+            if number(copied) == 42 { return label_view[0].value }
+            return "bad"
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("ok".into())
+    );
+}
+
+#[test]
+fn a4_1a2b_nested_same_base_generic_layouts() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Box(Int)) { value: Box(Int) { value: 42 } }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Box(Box(Int)) { value: Box(Int) { value: 0 } }]
+            copied.value.value
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

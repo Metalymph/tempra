@@ -286,3 +286,35 @@ layouts, recursive nominal types, and layouts containing slices or callables.
 Exclusive array/slice ABI stays scalar-only. Uncertified source shapes retain
 the existing legacy slicing path until its dedicated removal gate. The
 previous conservative GetIndex Alloc classification already covers structs.
+
+### A4.1a.2b — Concrete generic struct identities (candidate)
+
+Explicit concrete struct applications preserve their ordered semantic type
+arguments in `TirType::Struct` and `MakeStruct` names. A reserved `@nominal:`
+key uses tagged type trees, length-prefixed nominal names and argument counts;
+it is reversible, deterministic, and distinct from source identifiers. The
+key preserves source numeric identities even when their runtime scalar types
+coincide. Non-generic and internal iterator names are unchanged. The codec
+rejects unresolved arguments and bounds depth (64) and key size (64 KiB).
+
+Concrete fields are substituted using declared generic parameter IDs. The
+same read-only field-instantiation helper is used by borrow flow and layout
+collection. Owned certification and recursion checks are per concrete
+instance, not per generic base name. Borrowed fields, unresolved projections,
+recursive layout graphs and unsupported shapes remain uncertified. Generic
+callable specialization naming and generic receiver dispatch are unchanged.
+This increment does not implement user-defined enum lowering or structural
+borrow provenance. Bytecode keeps nominal keys opaque and checks their
+concrete layouts, not the source type-argument encoding. `Any` is not a proof
+of exact nominal identity. No bytecode format or opcode change is needed.
+
+F01 bounds generic layout certification with a cumulative 4096-unit type-node
+work budget per proof. Concrete arguments are borrowed by the substitution
+map; repeated argument trees are charged before each deep clone. Borrow flow
+and TIR layout collection each share their budget across recursive visits.
+Field instantiation outside a proof receives a fresh per-call budget. The
+existing depth, concrete-cycle and nominal-key limits still apply. Exhaustion
+is not an ownership proof: source provenance is retained and lowering does not
+publish the uncertified layout. Existing uncertified slicing paths remain
+until their separate removal gate. This is a local certification bound, not
+a global resource limit for all compiler phases.

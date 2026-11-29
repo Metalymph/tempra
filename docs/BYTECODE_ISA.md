@@ -379,3 +379,13 @@ field values against the serialized layout. The shape check does not establish
 that a forged Any value has the nominal type expected by source code. It does
 ensure that a successfully extracted value has no hidden slice, handle or
 callable under the certified layout. No opcode changes. Semantic revision 23.
+
+#### Concrete generic nominal keys (A4.1a.2b)
+
+The existing nominal name and certified layout fields can carry reserved
+`@nominal:` keys for concrete generic struct instances. These keys are opaque
+identities to bytecode consumers; runtime validation checks the complete
+layout associated with the actual key. The encoding does not itself certify
+ownership. Format 14 and opcode count 65 are unchanged; semantic revision 24
+invalidates previous compiler cache artifacts. General static nominal identity
+checking for erased `Any` values remains out of scope.

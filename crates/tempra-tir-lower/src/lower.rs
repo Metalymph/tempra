@@ -1,11 +1,12 @@
 use crate::error::TirLowerError;
+use crate::nominal::{struct_key, struct_type};
 use std::collections::HashMap;
 use tempra_hir::Type;
 use tempra_hir::*;
 use tempra_span::Span;
 use tempra_tir::builder::{FunctionBuilder, ModuleBuilder};
 use tempra_tir::ir::*;
-use tempra_typeck::context::TypeContext;
+use tempra_typeck::context::{TypeContext, TypeExpansionBudget};
 
 pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
     match ty {
@@ -42,7 +43,9 @@ pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
         Type::Tuple(elems) => Ok(TirType::Tuple(
             elems.iter().map(map_type).collect::<Result<Vec<_>, _>>()?,
         )),
-        Type::Struct(name, _) => Ok(TirType::Struct(name.clone())),
+        Type::Struct(name, args) => struct_key(name, args).map(TirType::Struct).ok_or_else(|| {
+            TirLowerError::UnsupportedType(format!("non-concrete struct identity: {ty}"))
+        }),
         Type::Command => Err(TirLowerError::UnsupportedType("Command".to_string())),
         Type::CommandResult => Err(TirLowerError::UnsupportedType("CommandResult".to_string())),
         Type::Regex => Err(TirLowerError::UnsupportedType("Regex".to_string())),
@@ -65,17 +68,18 @@ pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
     }
 }
 
-/// Collect only concrete non-generic layouts; erased generic identities are
-/// not sufficient to certify ownership. Failure leaves the module unchanged.
+/// Collect concrete layouts keyed by their complete nominal identity.
+/// Failure leaves the caller's module unchanged.
 fn collect_owned_struct_layouts(
     ty: &TirType,
     ctx: &TypeContext,
     layouts: &mut OwnedStructLayouts,
     active: &mut std::collections::HashSet<String>,
     checked: &mut HashMap<String, usize>,
+    budget: &mut TypeExpansionBudget,
     depth: usize,
 ) -> bool {
-    if depth >= 64 {
+    if depth >= 64 || budget.charge_node().is_none() {
         return false;
     }
     match ty {
@@ -88,18 +92,26 @@ fn collect_owned_struct_layouts(
                 return true;
             }
             let valid = (|| {
-                let info = ctx.structs.get(name)?;
-                if !info.generic_params.is_empty() {
+                let Type::Struct(base, args) = struct_type(name)? else {
                     return None;
-                }
+                };
+                let concrete_fields =
+                    ctx.concrete_struct_fields_with_budget(&base, &args, budget)?;
                 let mut fields = std::collections::BTreeMap::new();
-                for (field, info) in &info.fields {
-                    let ty = map_type(&info.ty).ok()?;
-                    if !collect_owned_struct_layouts(&ty, ctx, layouts, active, checked, depth + 1)
-                    {
+                for (field, field_ty) in concrete_fields {
+                    let ty = map_type(&field_ty).ok()?;
+                    if !collect_owned_struct_layouts(
+                        &ty,
+                        ctx,
+                        layouts,
+                        active,
+                        checked,
+                        budget,
+                        depth + 1,
+                    ) {
                         return None;
                     }
-                    fields.insert(field.clone(), ty);
+                    fields.insert(field, ty);
                 }
                 layouts.insert(name.clone(), fields);
                 Some(())
@@ -112,14 +124,22 @@ fn collect_owned_struct_layouts(
             valid
         }
         TirType::Array(inner) | TirType::Option(inner) => {
-            collect_owned_struct_layouts(inner, ctx, layouts, active, checked, depth + 1)
+            collect_owned_struct_layouts(inner, ctx, layouts, active, checked, budget, depth + 1)
         }
-        TirType::Tuple(elements) => elements
-            .iter()
-            .all(|ty| collect_owned_struct_layouts(ty, ctx, layouts, active, checked, depth + 1)),
+        TirType::Tuple(elements) => elements.iter().all(|ty| {
+            collect_owned_struct_layouts(ty, ctx, layouts, active, checked, budget, depth + 1)
+        }),
         TirType::Result(ok, err) => {
-            collect_owned_struct_layouts(ok, ctx, layouts, active, checked, depth + 1)
-                && collect_owned_struct_layouts(err, ctx, layouts, active, checked, depth + 1)
+            collect_owned_struct_layouts(ok, ctx, layouts, active, checked, budget, depth + 1)
+                && collect_owned_struct_layouts(
+                    err,
+                    ctx,
+                    layouts,
+                    active,
+                    checked,
+                    budget,
+                    depth + 1,
+                )
         }
         _ => ty.is_owned_read_element(),
     }
@@ -149,7 +169,9 @@ pub fn unmap_type(tir_ty: &TirType) -> Result<Type, TirLowerError> {
                 .map(unmap_type)
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        TirType::Struct(name) => Ok(Type::Struct(name.clone(), vec![])),
+        TirType::Struct(name) => struct_type(name).ok_or_else(|| {
+            TirLowerError::UnsupportedType(format!("invalid nominal identity: {name}"))
+        }),
         TirType::Function(params, ret) => Ok(Type::Function(
             params
                 .iter()
@@ -308,6 +330,15 @@ fn resolve_hir_type(
                     let ok_ty = resolve_hir_type(&args[0], _type_ctx, self_ty, generic_subs)?;
                     let err_ty = resolve_hir_type(&args[1], _type_ctx, self_ty, generic_subs)?;
                     return Ok(Type::Result(Box::new(ok_ty), Box::new(err_ty)));
+                }
+                if let Some(info) = _type_ctx.structs.get(name) {
+                    if info.generic_params.len() == args.len() && !args.is_empty() {
+                        let args = args
+                            .iter()
+                            .map(|arg| resolve_hir_type(arg, _type_ctx, self_ty, generic_subs))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(Type::Struct(name.clone(), args));
+                    }
                 }
             }
             Err(TirLowerError::UnsupportedType(format!(
@@ -606,10 +637,16 @@ impl<'a> LowerContext<'a> {
                 }
 
                 // If it's a struct field access
-                if let Type::Struct(name, _) = &obj_ty {
-                    if let Some(info) = self.type_ctx.structs.get(name) {
-                        if let Some(field_info) = info.fields.get(&m.field) {
-                            return Ok(field_info.ty.clone());
+                if let Type::Struct(name, args) = &obj_ty {
+                    if args.is_empty() {
+                        if let Some(info) = self.type_ctx.structs.get(name) {
+                            if let Some(field_info) = info.fields.get(&m.field) {
+                                return Ok(field_info.ty.clone());
+                            }
+                        }
+                    } else if let Some(fields) = self.type_ctx.concrete_struct_fields(name, args) {
+                        if let Some(ty) = fields.get(&m.field) {
+                            return Ok(ty.clone());
                         }
                     }
                 }
@@ -3455,23 +3492,34 @@ impl<'a> LowerContext<'a> {
                 Ok(ok_val)
             }
             HirExpression::StructLiteral(s) => {
+                let semantic_ty = self.infer_expr_type(expr)?;
+                let TirType::Struct(struct_name) = map_type(&semantic_ty)? else {
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "StructLiteral with non-struct type".into(),
+                        s.span,
+                    ));
+                };
+                let concrete_fields = match &semantic_ty {
+                    Type::Struct(name, args) if !args.is_empty() => {
+                        self.type_ctx.concrete_struct_fields(name, args)
+                    }
+                    _ => None,
+                };
                 let mut field_vals = Vec::new();
                 for (name, expr) in &s.fields {
-                    let val = self.lower_expression(expr)?;
+                    let val = if let Some(ty) =
+                        concrete_fields.as_ref().and_then(|fields| fields.get(name))
+                    {
+                        let expected = map_type(ty)?;
+                        self.lower_expression_with_expected_type(expr, &expected)?
+                    } else {
+                        self.lower_expression(expr)?
+                    };
                     field_vals.push((name.clone(), val));
                 }
-                let struct_name = match &s.ty {
-                    tempra_hir::hir::HirType::Named(_, n) => n.clone(),
-                    _ => {
-                        return Err(TirLowerError::UnsupportedExpr(
-                            "StructLiteral with non-struct type".into(),
-                            s.span,
-                        ))
-                    }
-                };
                 self.builder
                     .build_make_struct(struct_name, field_vals)
-                    .map_err(|e| e.into())
+                    .map_err(Into::into)
             }
             HirExpression::IsPattern(i) => self.lower_is_pattern(i),
             HirExpression::Array(_, elements) => {
@@ -3544,6 +3592,7 @@ impl<'a> LowerContext<'a> {
                                 &mut layouts,
                                 &mut Default::default(),
                                 &mut Default::default(),
+                                &mut TypeExpansionBudget::default(),
                                 0,
                             ) || !inner.is_owned_read_element_with_layouts(&layouts)
                             {
@@ -4453,4 +4502,93 @@ fn lower_function_inner(
     ctx.builder.prune_unreachable_blocks();
 
     Ok(ctx.builder.build())
+}
+
+#[cfg(test)]
+mod generic_expansion_tests {
+    use super::*;
+    use tempra_ast::Visibility;
+    use tempra_typeck::context::{GenericParam, StructFieldInfo, StructInfo};
+
+    fn parameter() -> Type {
+        Type::GenericParam {
+            id: GenericParamId(701),
+            name: "T".into(),
+            constraint: None,
+        }
+    }
+
+    fn instance(name: &str, arg: Type) -> Type {
+        Type::Struct(name.into(), vec![arg])
+    }
+
+    fn register(ctx: &mut TypeContext, name: &str, field: Type) {
+        ctx.structs.insert(
+            name.into(),
+            StructInfo {
+                visibility: Visibility::Private,
+                generic_params: vec![GenericParam {
+                    id: GenericParamId(701),
+                    name: "T".into(),
+                    constraint: None,
+                }],
+                fields: HashMap::from([(
+                    "value".into(),
+                    StructFieldInfo {
+                        visibility: Visibility::Private,
+                        ty: field,
+                        is_mutable: false,
+                        has_default: false,
+                    },
+                )]),
+                field_order: vec!["value".into()],
+            },
+        );
+    }
+
+    #[test]
+    fn a4_1a2b_f01_lowering_bounds_expanding_layout_collection() {
+        let mut ctx = TypeContext::new();
+        register(
+            &mut ctx,
+            "Grow",
+            Type::Array(Box::new(instance(
+                "Grow",
+                Type::Tuple(vec![parameter(), parameter()]),
+            ))),
+        );
+        let ty = map_type(&instance("Grow", Type::Int)).unwrap();
+        let mut layouts = OwnedStructLayouts::new();
+        let mut budget = TypeExpansionBudget::default();
+        assert!(!collect_owned_struct_layouts(
+            &ty,
+            &ctx,
+            &mut layouts,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut budget,
+            0
+        ));
+        assert!(budget.charge_node().is_none());
+        assert!(layouts.is_empty());
+    }
+
+    #[test]
+    fn a4_1a2b_f01_lowering_preserves_nested_finite_specializations() {
+        let mut ctx = TypeContext::new();
+        register(&mut ctx, "Box", parameter());
+        let ty = map_type(&instance("Box", instance("Box", Type::Int))).unwrap();
+        let mut layouts = OwnedStructLayouts::new();
+        assert!(collect_owned_struct_layouts(
+            &ty,
+            &ctx,
+            &mut layouts,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut TypeExpansionBudget::default(),
+            0
+        ));
+        assert_eq!(layouts.len(), 2);
+        assert!(ty.is_owned_read_element_with_layouts(&layouts));
+    }
 }

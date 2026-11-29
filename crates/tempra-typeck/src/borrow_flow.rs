@@ -7,7 +7,7 @@
 //!
 //! No runtime repair, copy insertion or implicit lifetime extension occurs.
 
-use crate::context::{FunctionSignature, TypeContext};
+use crate::context::{FunctionSignature, TypeContext, TypeExpansionBudget};
 use crate::error::TypeError;
 use crate::facts::BorrowFact;
 use crate::types::Type;
@@ -206,61 +206,67 @@ impl<'a> Analyzer<'a> {
         fn check(
             ctx: &TypeContext,
             ty: &Type,
-            active: &mut BTreeSet<String>,
-            checked: &mut HashMap<String, usize>,
+            active: &mut std::collections::HashSet<Type>,
+            checked: &mut HashMap<Type, usize>,
+            budget: &mut TypeExpansionBudget,
             depth: usize,
         ) -> bool {
-            if depth >= 64 {
+            if depth >= 64 || budget.charge_node().is_none() {
                 return false;
             }
 
             match ty {
                 Type::Unit | Type::Bool | Type::String | Type::Never => true,
                 Type::Array(inner) | Type::Option(inner) => {
-                    check(ctx, inner, active, checked, depth + 1)
+                    check(ctx, inner, active, checked, budget, depth + 1)
                 }
                 Type::Tuple(elements) => elements
                     .iter()
-                    .all(|element| check(ctx, element, active, checked, depth + 1)),
+                    .all(|element| check(ctx, element, active, checked, budget, depth + 1)),
                 Type::Result(ok, err) => {
-                    check(ctx, ok, active, checked, depth + 1)
-                        && check(ctx, err, active, checked, depth + 1)
+                    check(ctx, ok, active, checked, budget, depth + 1)
+                        && check(ctx, err, active, checked, budget, depth + 1)
                 }
                 Type::Struct(name, args) => {
-                    if !args.is_empty()
-                        || name.is_empty()
+                    if name.is_empty()
                         || name.starts_with('$')
-                        || !active.insert(name.clone())
+                        || budget.charge_type(ty).is_none()
+                        || !active.insert(ty.clone())
                     {
                         return false;
                     }
-
-                    if checked.get(name).is_some_and(|previous| *previous >= depth) {
-                        active.remove(name);
+                    if checked.get(ty).is_some_and(|previous| *previous >= depth) {
+                        active.remove(ty);
                         return true;
                     }
-
-                    let owned = ctx.structs.get(name).is_some_and(|info| {
-                        info.generic_params.is_empty()
-                            && info
-                                .fields
+                    let owned = ctx
+                        .concrete_struct_fields_with_budget(name, args, budget)
+                        .is_some_and(|fields| {
+                            fields
                                 .values()
-                                .all(|field| check(ctx, &field.ty, active, checked, depth + 1))
-                    });
-
-                    active.remove(name);
-
+                                .all(|field| check(ctx, field, active, checked, budget, depth + 1))
+                        });
+                    active.remove(ty);
                     if owned {
-                        checked.insert(name.clone(), depth);
+                        if budget.charge_type(ty).is_none() {
+                            return false;
+                        }
+                        checked.insert(ty.clone(), depth);
                     }
-
                     owned
                 }
                 _ => ty.is_numeric(),
             }
         }
 
-        check(self.ctx, ty, &mut BTreeSet::new(), &mut HashMap::new(), 0)
+        check(
+            self.ctx,
+            ty,
+            &mut std::collections::HashSet::new(),
+            &mut HashMap::new(),
+            &mut TypeExpansionBudget::default(),
+            0,
+        )
     }
 
     fn projection_loan(&mut self, object: &HirExpression, span: Span) -> Option<Loan> {
@@ -1471,4 +1477,48 @@ pub(crate) fn analyze(file: &HirFile, ctx: &TypeContext) -> (Vec<TypeError>, Vec
         all_facts.extend(analyzer.facts);
     }
     (all_errors, all_facts)
+}
+
+#[cfg(test)]
+mod generic_expansion_tests {
+    use super::*;
+    use crate::context::concrete_expansion_tests::{parameter, register};
+
+    fn instance(name: &str, argument: Type) -> Type {
+        Type::Struct(name.into(), vec![argument])
+    }
+
+    #[test]
+    fn a4_1a2b_f01_plain_type_distinguishes_finite_and_recursive_instances() {
+        let mut ctx = TypeContext::new();
+        register(&mut ctx, "Box", parameter());
+        register(
+            &mut ctx,
+            "Direct",
+            Type::Array(Box::new(instance("Direct", parameter()))),
+        );
+        register(&mut ctx, "Left", instance("Right", parameter()));
+        register(
+            &mut ctx,
+            "Right",
+            Type::Array(Box::new(instance("Left", parameter()))),
+        );
+        register(
+            &mut ctx,
+            "Grow",
+            Type::Array(Box::new(instance(
+                "Grow",
+                Type::Tuple(vec![parameter(), parameter()]),
+            ))),
+        );
+        let analyzer = Analyzer::new(&ctx);
+        assert!(analyzer.plain_type(&instance("Box", instance("Box", Type::Int))));
+        assert!(!analyzer.plain_type(&instance("Box", Type::Slice(Box::new(Type::Int)))));
+        for name in ["Direct", "Left", "Grow"] {
+            assert!(
+                !analyzer.plain_type(&instance(name, Type::Int)),
+                "{name} must not certify"
+            );
+        }
+    }
 }

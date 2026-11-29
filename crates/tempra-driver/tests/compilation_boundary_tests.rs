@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-23");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-24");
 
 struct CacheGuard {
     path: PathBuf,
@@ -807,5 +807,49 @@ fn a4_1a2_nominal_layout_survives_verified_artifact_roundtrip() {
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1a2b_generic_layout_keys_survive_verified_roundtrip() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        fn main() -> String {
+            let a = [Box(Int) { value: 42 }]
+            let b = [Box(String) { value: "ok" }]
+            let x = a[0..1]
+            let y = b[0..1]
+            if x[0].value == 42 { return y[0].value }
+            return "bad"
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let layouts = &compilation.tir().owned_struct_layouts;
+    assert_eq!(layouts.len(), 2);
+    assert!(layouts
+        .values()
+        .any(|fields| fields.get("value") == Some(&tempra_tir::ir::TirType::Int64)));
+    assert!(layouts
+        .values()
+        .any(|fields| fields.get("value") == Some(&tempra_tir::ir::TirType::String)));
+    assert_eq!(
+        compilation
+            .bytecode()
+            .functions
+            .iter()
+            .flat_map(|f| &f.code)
+            .filter(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_)))
+            .count(),
+        2
+    );
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_struct_layouts,
+        compilation.bytecode().owned_struct_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("ok".into())
     );
 }

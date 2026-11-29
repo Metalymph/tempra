@@ -1646,3 +1646,68 @@ fn a4_1a2_nested_borrowed_struct_preserves_provenance() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1a2b_owned_generic_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Int) { value: 42 }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Box(Int) { value: 0 }]
+            copied.value
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2b_nested_generic_owned_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Box(Int)) { value: Box(Int) { value: 42 } }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Box(Box(Int)) { value: Box(Int) { value: 0 } }]
+            copied.value.value
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2b_borrowed_generic_copy_preserves_provenance() {
+    rejected(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let records = [Box(Slice(Int)) { value: data[0..2] }]
+            let copied = records[0]
+            data = [4, 5, 6]
+            copied.value[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2b_generic_view_still_protects_live_owner() {
+    rejected(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Int) { value: 42 }]
+            let view = data[0..1]
+            data = [Box(Int) { value: 0 }]
+            view[0].value
+        }
+    "#,
+        "borrow conflict",
+    );
+}

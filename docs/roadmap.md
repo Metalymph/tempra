@@ -909,3 +909,18 @@ are retained in TIR and bytecode (format 14, semantic revision 23). Nominal
 read extraction validates actual field sets and shapes before copying. Generic
 identity and user enum lowering remain separate gates; legacy slices and
 structural borrow provenance are not closed by this increment.
+
+### A4.1a.2b — Concrete generic nominal identity (candidate)
+
+Explicit concrete struct instances retain distinct reversible nominal keys and
+specialized field layouts in the existing TIR/bytecode representation. Owned
+read extraction reuses the concrete layout checks introduced in A4.1a.2a.
+The source borrow checker classifies instantiated fields by generic parameter
+ID. Semantic revision 24, bytecode format 14 unchanged. Generic method
+receiver dispatch, user enum lowering, recursive nominal layouts, borrowed
+aggregate provenance and legacy slice removal remain outside this increment.
+
+A4.1a.2b F01 adds a shared type-expansion work budget within each recursive
+ownership proof, charging repeated generic arguments before cloning. Excessive
+expansion stays uncertified without conflating distinct finite instances.
+This does not close recursive layout support or general compiler resource limits.

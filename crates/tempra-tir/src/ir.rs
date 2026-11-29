@@ -54,7 +54,7 @@ impl TirType {
     }
 }
 
-/// Canonical, concrete field layouts for certified non-generic structs.
+/// Canonical, concrete field layouts for certified struct instances.
 /// Layouts contain only owned shapes; recursive nominal cycles are excluded.
 pub type OwnedStructLayouts = BTreeMap<String, BTreeMap<String, TirType>>;
 

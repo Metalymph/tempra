@@ -227,6 +227,30 @@ impl<'a> Analyzer<'a> {
                     check(ctx, ok, active, checked, budget, depth + 1)
                         && check(ctx, err, active, checked, budget, depth + 1)
                 }
+                Type::Enum(name, args) if args.is_empty() => {
+                    if budget.charge_type(ty).is_none() || !active.insert(ty.clone()) {
+                        return false;
+                    }
+                    if checked.get(ty).is_some_and(|previous| *previous >= depth) {
+                        active.remove(ty);
+                        return true;
+                    }
+                    let owned = ctx
+                        .concrete_enum_variants_with_budget(name, budget)
+                        .is_some_and(|variants| {
+                            variants.values().flatten().all(|payload| {
+                                check(ctx, payload, active, checked, budget, depth + 1)
+                            })
+                        });
+                    active.remove(ty);
+                    if owned {
+                        if budget.charge_type(ty).is_none() {
+                            return false;
+                        }
+                        checked.insert(ty.clone(), depth);
+                    }
+                    owned
+                }
                 Type::Struct(name, args) => {
                     if name.is_empty()
                         || name.starts_with('$')

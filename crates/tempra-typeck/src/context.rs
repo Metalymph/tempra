@@ -273,6 +273,38 @@ impl TypeExpansionBudget {
 }
 
 impl TypeContext {
+    /// Return the complete ordered layout of a non-generic enum, charging
+    /// every payload before cloning it. Generic enum specialization is deferred.
+    pub fn concrete_enum_variants_with_budget(
+        &self,
+        name: &str,
+        budget: &mut TypeExpansionBudget,
+    ) -> Option<std::collections::BTreeMap<String, Vec<Type>>> {
+        let info = self.enums.get(name)?;
+        if !info.generic_params.is_empty()
+            || info.variants.is_empty()
+            || name.is_empty()
+            || name.starts_with('$')
+            || matches!(name, "Option" | "Result")
+        {
+            return None;
+        }
+        let mut variants: Vec<_> = info.variants.iter().collect();
+        variants.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut result = std::collections::BTreeMap::new();
+        for (variant, payloads) in variants {
+            budget.charge_node()?;
+            if variant.is_empty() || payloads.len() > u16::MAX as usize {
+                return None;
+            }
+            for payload in payloads {
+                budget.charge_type(payload)?;
+            }
+            result.insert(variant.clone(), payloads.clone());
+        }
+        Some(result)
+    }
+
     /// Instantiate fields of a concrete struct using its declared generic IDs.
     /// Unresolved projections and generic parameters are not ownership proofs.
     /// This read-only subset deliberately does not perform interface solving.

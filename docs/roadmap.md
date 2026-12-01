@@ -939,3 +939,15 @@ F01 connects Unwrap effect classification to the driver's verified TIR types;
 nominal or unresolved operand types require Alloc + Panic, including indirect
 projections. Verified Option/Result retain the legacy Panic-only contract.
 This does not change the bytecode format or other effect classifications.
+
+### A4.1a.2c.2 — Concrete source enum conformance
+
+Connect checked non-generic enum declarations, constructors and simple
+variant patterns to the certified artifact layouts from A4.1a.2c.1. Extend
+borrow flow and mixed nominal layout collection under the existing expansion
+budget; verify source-to-bytecode read loans, owned copies after owner
+replacement and conservative exclusion of borrowed variants. Semantic revision
+26; format 15 and the existing opcode set are unchanged. Generic enum
+specialization (A4.1a.2c.3), nested refutable patterns, generalized ABI identity
+and the remaining P0.7 ownership gates stay open. This increment does not
+establish full ownership conformance or a formal proof.

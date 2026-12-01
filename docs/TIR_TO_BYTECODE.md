@@ -337,3 +337,20 @@ type facts conservatively require Alloc + Panic. The driver reuses the result
 of its existing TIR verification phase. Other opcode classifications and the
 legacy builtin effect contract are unchanged. Source lowering and general
 nominal identity validation for erased ABI values are not enabled by this gate.
+
+### Concrete source enums (A4.1a.2c.2)
+
+Checked non-generic enum constructors now lower to nominal `Make` instructions;
+variant payloads and names come from the complete TypeContext declaration.
+The borrow flow and the TIR collector use the bounded, ordered declaration
+lookup, with a cumulative type-expansion budget and mixed nominal cycle checks.
+The collector registers the entire owned closure transactionally. A borrowed,
+unsupported or recursive variant prevents certification even when the selected
+variant has no payload. Explicit enum types in ordinary function signatures
+also require certification; the extern ABI is not extended. Simple variant
+matches (identifier/wildcard payload bindings) and single-binding `is` narrowing
+use the existing typed projections. Nested refutable patterns, guarded matches,
+generic enums and general erased ABI identity validation remain outside this
+increment. Semantic revision 26; bytecode format 15 and the instruction set
+remain unchanged. Source-level conformance requires the accompanying regression
+and workspace validation gates.

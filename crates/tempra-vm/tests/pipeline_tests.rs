@@ -1196,3 +1196,98 @@ fn a4_1a2b_nested_same_base_generic_layouts() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1a2c2_owned_enum_copy_survives_owner_replacement() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Vacant]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_multi_payload_and_nominal_function_boundary() {
+    let source = r#"
+        enum Message { Empty, Pair(Int, Int) }
+        fn make() -> Message { Pair(20, 22) }
+        fn total(message: Message) -> Int {
+            match message { Pair(left, right) => left + right, Empty => 0 }
+        }
+        fn main() -> Int { total(make()) }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_is_narrowing_binds_nominal_payload() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            let choice = Stored(42)
+            if choice is Stored(value) {
+                return value
+            } else {
+                return 0
+            }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_mixed_struct_enum_layout_and_payload_projection() {
+    let source = r#"
+        struct Point { x: Int }
+        enum Choice { Vacant, Stored(Point) }
+        struct Record { choice: Choice }
+        fn main() -> Int {
+            var data = [Record { choice: Stored(Point { x: 42 }) }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Record { choice: Vacant }]
+            match copied.choice { Stored(point) => point.x, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_f01_pattern_bindings_preserve_source_array_type() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Array(Int)) }
+        fn main() -> Int {
+            let fallback: Array(Int) = [0]
+            let data: Array(Int) = [42]
+            let choice = Stored(data)
+            let selected = match choice {
+                Stored(values) => values,
+                Vacant => fallback
+            }
+            selected[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_f01_pattern_bindings_preserve_source_integer_width() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int32) }
+        fn main(input: Int32) -> Int32 {
+            let fallback: Int32 = input
+            let choice = Stored(input)
+            match choice { Stored(value) => value, Vacant => fallback }
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![VmValue::Int64(42)]),
+        VmValue::Int64(42)
+    );
+}

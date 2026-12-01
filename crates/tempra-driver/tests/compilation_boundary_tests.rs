@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-25");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-26");
 
 struct CacheGuard {
     path: PathBuf,
@@ -894,5 +894,78 @@ fn a4_1a2c_typed_enum_read_loan_artifact_roundtrip_executes() {
     assert_eq!(
         tempra_vm::run_function(&artifact.module, "main", vec![]).unwrap(),
         VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1a2c2_source_enum_read_loan_roundtrip() {
+    let source = r#"
+        enum Choice { Vacant, Stored(String) }
+        fn main() -> String {
+            var data = [Stored("owned")]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Vacant]
+            match copied { Stored(value) => value, Vacant => "bad" }
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let variants = compilation.tir().owned_enum_layouts.get("Choice").unwrap();
+    assert_eq!(variants["Stored"], vec![tempra_tir::ir::TirType::String]);
+    assert!(variants["Vacant"].is_empty());
+    assert!(compilation
+        .bytecode()
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_enum_layouts,
+        compilation.bytecode().owned_enum_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("owned".into())
+    );
+}
+
+#[test]
+fn a4_1a2c2_non_owned_variant_prevents_nominal_certification() {
+    let source = r#"
+        enum Window { Absent, View(Slice(Int)) }
+        fn main() -> Int {
+            let window = Absent
+            match window { Absent => 0, View(_) => 1 }
+        }
+    "#;
+    let err = compile_source(source)
+        .err()
+        .expect("borrowed variant must prevent certification");
+    assert!(
+        matches!(err, DriverError::UnsupportedExperimentalVm(ref message)
+        if message.contains("has no certified concrete owned layout")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a4_1a2c2_source_enum_projection_respects_deny_alloc() {
+    let source = r#"
+        enum Choice { Stored(String) }
+        @deny(alloc)
+        fn extract(choice: Choice) -> String {
+            match choice { Stored(value) => value }
+        }
+        fn main() -> Int { 0 }
+    "#;
+    let err = compile_source(source)
+        .err()
+        .expect("nominal projection requires alloc");
+    assert!(
+        matches!(err, DriverError::CapabilityContractViolations(ref violations)
+        if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{err:?}"
     );
 }

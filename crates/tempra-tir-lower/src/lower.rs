@@ -31,6 +31,12 @@ pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
                     Box::new(map_type(&args[0])?),
                     Box::new(map_type(&args[1])?),
                 ))
+            } else if args.is_empty()
+                && !name.is_empty()
+                && !name.starts_with('$')
+                && !matches!(name.as_str(), "Option" | "Result")
+            {
+                Ok(TirType::Enum(name.clone()))
             } else {
                 Err(TirLowerError::UnsupportedType(format!("Enum({})", name)))
             }
@@ -68,12 +74,40 @@ pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
     }
 }
 
+// Checked source Int and Int64 are compatible; both lower to Int64. Do
+// not compare arbitrary erased TIR types (notably nominal specializations).
+fn match_arm_types_agree(expected: &Type, actual: &Type) -> bool {
+    expected == actual
+        || matches!(
+            (expected, actual),
+            (Type::Int, Type::Int64) | (Type::Int64, Type::Int)
+        )
+}
+
+// Nominal enum values still use an erased bytecode ABI. Do not extend the
+// foreign-function ABI as part of source enum conformance.
+fn contains_explicit_enum(ty: &TirType) -> bool {
+    match ty {
+        TirType::Enum(_) => true,
+        TirType::Array(inner) | TirType::Slice(inner) | TirType::Option(inner) => {
+            contains_explicit_enum(inner)
+        }
+        TirType::Tuple(items) => items.iter().any(contains_explicit_enum),
+        TirType::Result(ok, err) => contains_explicit_enum(ok) || contains_explicit_enum(err),
+        TirType::Function(params, ret) => {
+            params.iter().any(contains_explicit_enum) || contains_explicit_enum(ret)
+        }
+        _ => false,
+    }
+}
+
 /// Collect concrete layouts keyed by their complete nominal identity.
 /// Failure leaves the caller's module unchanged.
-fn collect_owned_struct_layouts(
+fn collect_owned_nominal_layouts(
     ty: &TirType,
     ctx: &TypeContext,
     layouts: &mut OwnedStructLayouts,
+    enums: &mut OwnedEnumLayouts,
     active: &mut std::collections::HashSet<String>,
     checked: &mut HashMap<String, usize>,
     budget: &mut TypeExpansionBudget,
@@ -83,8 +117,13 @@ fn collect_owned_struct_layouts(
         return false;
     }
     match ty {
-        TirType::Struct(name) => {
-            if name.is_empty() || name.starts_with('$') || !active.insert(name.clone()) {
+        TirType::Struct(name) | TirType::Enum(name) => {
+            if name.is_empty()
+                || name.starts_with('$')
+                || (matches!(ty, TirType::Enum(_)) && layouts.contains_key(name))
+                || (matches!(ty, TirType::Struct(_)) && enums.contains_key(name))
+                || !active.insert(name.clone())
+            {
                 return false;
             }
             if checked.get(name).is_some_and(|previous| *previous >= depth) {
@@ -92,28 +131,55 @@ fn collect_owned_struct_layouts(
                 return true;
             }
             let valid = (|| {
-                let Type::Struct(base, args) = struct_type(name)? else {
-                    return None;
-                };
-                let concrete_fields =
-                    ctx.concrete_struct_fields_with_budget(&base, &args, budget)?;
-                let mut fields = std::collections::BTreeMap::new();
-                for (field, field_ty) in concrete_fields {
-                    let ty = map_type(&field_ty).ok()?;
-                    if !collect_owned_struct_layouts(
-                        &ty,
-                        ctx,
-                        layouts,
-                        active,
-                        checked,
-                        budget,
-                        depth + 1,
-                    ) {
-                        return None;
+                if matches!(ty, TirType::Enum(_)) {
+                    let concrete_variants = ctx.concrete_enum_variants_with_budget(name, budget)?;
+                    let mut variants = std::collections::BTreeMap::new();
+                    for (variant, payloads) in concrete_variants {
+                        let mut mapped = Vec::new();
+                        for payload in payloads {
+                            let payload_ty = map_type(&payload).ok()?;
+                            if !collect_owned_nominal_layouts(
+                                &payload_ty,
+                                ctx,
+                                layouts,
+                                enums,
+                                active,
+                                checked,
+                                budget,
+                                depth + 1,
+                            ) {
+                                return None;
+                            }
+                            mapped.push(payload_ty);
+                        }
+                        variants.insert(variant, mapped);
                     }
-                    fields.insert(field, ty);
+                    enums.insert(name.clone(), variants);
+                } else {
+                    let Type::Struct(base, args) = struct_type(name)? else {
+                        return None;
+                    };
+                    let concrete_fields =
+                        ctx.concrete_struct_fields_with_budget(&base, &args, budget)?;
+                    let mut fields = std::collections::BTreeMap::new();
+                    for (field, field_ty) in concrete_fields {
+                        let ty = map_type(&field_ty).ok()?;
+                        if !collect_owned_nominal_layouts(
+                            &ty,
+                            ctx,
+                            layouts,
+                            enums,
+                            active,
+                            checked,
+                            budget,
+                            depth + 1,
+                        ) {
+                            return None;
+                        }
+                        fields.insert(field, ty);
+                    }
+                    layouts.insert(name.clone(), fields);
                 }
-                layouts.insert(name.clone(), fields);
                 Some(())
             })()
             .is_some();
@@ -123,23 +189,48 @@ fn collect_owned_struct_layouts(
             }
             valid
         }
-        TirType::Array(inner) | TirType::Option(inner) => {
-            collect_owned_struct_layouts(inner, ctx, layouts, active, checked, budget, depth + 1)
-        }
+        TirType::Array(inner) | TirType::Option(inner) => collect_owned_nominal_layouts(
+            inner,
+            ctx,
+            layouts,
+            enums,
+            active,
+            checked,
+            budget,
+            depth + 1,
+        ),
         TirType::Tuple(elements) => elements.iter().all(|ty| {
-            collect_owned_struct_layouts(ty, ctx, layouts, active, checked, budget, depth + 1)
+            collect_owned_nominal_layouts(
+                ty,
+                ctx,
+                layouts,
+                enums,
+                active,
+                checked,
+                budget,
+                depth + 1,
+            )
         }),
         TirType::Result(ok, err) => {
-            collect_owned_struct_layouts(ok, ctx, layouts, active, checked, budget, depth + 1)
-                && collect_owned_struct_layouts(
-                    err,
-                    ctx,
-                    layouts,
-                    active,
-                    checked,
-                    budget,
-                    depth + 1,
-                )
+            collect_owned_nominal_layouts(
+                ok,
+                ctx,
+                layouts,
+                enums,
+                active,
+                checked,
+                budget,
+                depth + 1,
+            ) && collect_owned_nominal_layouts(
+                err,
+                ctx,
+                layouts,
+                enums,
+                active,
+                checked,
+                budget,
+                depth + 1,
+            )
         }
         _ => ty.is_owned_read_element(),
     }
@@ -169,6 +260,13 @@ pub fn unmap_type(tir_ty: &TirType) -> Result<Type, TirLowerError> {
                 .map(unmap_type)
                 .collect::<Result<Vec<_>, _>>()?,
         )),
+        TirType::Enum(name)
+            if !name.is_empty()
+                && !name.starts_with('$')
+                && !matches!(name.as_str(), "Option" | "Result") =>
+        {
+            Ok(Type::Enum(name.clone(), vec![]))
+        }
         TirType::Struct(name) => struct_type(name).ok_or_else(|| {
             TirLowerError::UnsupportedType(format!("invalid nominal identity: {name}"))
         }),
@@ -524,6 +622,7 @@ impl<'a> LowerContext<'a> {
 
     fn infer_block_type(&mut self, block: &HirBlock) -> Result<Type, TirLowerError> {
         let old_locals = self.locals.clone();
+        let old_hir_types = self.local_hir_types.clone();
         for stmt in &block.statements {
             self.collect_locals_from_statement(stmt)?;
         }
@@ -535,7 +634,103 @@ impl<'a> LowerContext<'a> {
         };
 
         self.locals = old_locals;
+        self.local_hir_types = old_hir_types;
         res
+    }
+
+    // Register the full owned nominal closure, or leave module metadata unchanged.
+    fn register_owned_nominal_layouts(&mut self, ty: &TirType) -> bool {
+        let mut structs = OwnedStructLayouts::new();
+        let mut enums = OwnedEnumLayouts::new();
+        if !collect_owned_nominal_layouts(
+            ty,
+            self.type_ctx,
+            &mut structs,
+            &mut enums,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut TypeExpansionBudget::default(),
+            0,
+        ) || !ty.is_owned_read_element_with_nominal_layouts(&structs, &enums)
+        {
+            return false;
+        }
+        let module = &mut self.module_builder.module;
+        if structs.iter().any(|(name, fields)| {
+            module.owned_enum_layouts.contains_key(name)
+                || module
+                    .owned_struct_layouts
+                    .get(name)
+                    .is_some_and(|old| old != fields)
+        }) || enums.iter().any(|(name, variants)| {
+            module.owned_struct_layouts.contains_key(name)
+                || module
+                    .owned_enum_layouts
+                    .get(name)
+                    .is_some_and(|old| old != variants)
+        }) {
+            return false;
+        }
+        module.owned_struct_layouts.extend(structs);
+        module.owned_enum_layouts.extend(enums);
+        true
+    }
+
+    fn require_owned_enum_layout(&mut self, ty: &TirType, span: Span) -> Result<(), TirLowerError> {
+        match ty {
+            TirType::Enum(name) => {
+                if !self.register_owned_nominal_layouts(ty) {
+                    return Err(TirLowerError::UnsupportedExpr(
+                        format!("enum {name} has no certified concrete owned layout"),
+                        span,
+                    ));
+                }
+            }
+            TirType::Array(inner) | TirType::Slice(inner) | TirType::Option(inner) => {
+                self.require_owned_enum_layout(inner, span)?;
+            }
+            TirType::Tuple(items) => {
+                for item in items {
+                    self.require_owned_enum_layout(item, span)?;
+                }
+            }
+            TirType::Result(ok, err) => {
+                self.require_owned_enum_layout(ok, span)?;
+                self.require_owned_enum_layout(err, span)?;
+            }
+            TirType::Function(params, ret) => {
+                for param in params {
+                    self.require_owned_enum_layout(param, span)?;
+                }
+                self.require_owned_enum_layout(ret, span)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn infer_enum_constructor_type(
+        &self,
+        ctor: &HirEnumConstructor,
+    ) -> Result<Type, TirLowerError> {
+        if self
+            .type_ctx
+            .enums
+            .get(&ctor.enum_name)
+            .is_some_and(|info| {
+                info.generic_params.is_empty() && info.variants.contains_key(&ctor.variant_name)
+            })
+        {
+            Ok(Type::Enum(ctor.enum_name.clone(), vec![]))
+        } else {
+            Err(TirLowerError::UnsupportedExpr(
+                format!(
+                    "unsupported concrete enum constructor {}::{}",
+                    ctor.enum_name, ctor.variant_name
+                ),
+                ctor.span,
+            ))
+        }
     }
 
     fn infer_expr_type(&mut self, expr: &HirExpression) -> Result<Type, TirLowerError> {
@@ -560,6 +755,7 @@ impl<'a> LowerContext<'a> {
                     Err(TirLowerError::UnknownLocal(name.clone(), *span))
                 }
             }
+            HirExpression::EnumConstructor(ctor) => self.infer_enum_constructor_type(ctor),
             HirExpression::Closure(closure) => self.infer_closure_type(closure),
             HirExpression::Binary(b) => match b.op {
                 HirBinaryOp::Add | HirBinaryOp::Sub | HirBinaryOp::Mul | HirBinaryOp::Div => {
@@ -855,13 +1051,18 @@ impl<'a> LowerContext<'a> {
 
         for arm in &m.arms {
             let old_locals = self.locals.clone();
+            let old_hir_types = self.local_hir_types.clone();
             self.bind_pattern_for_inference(&arm.pattern, &scrutinee_ty)?;
             let arm_ty = self.infer_expr_type(&arm.value)?;
             self.locals = old_locals;
+            self.local_hir_types = old_hir_types;
 
             if match_ty == Type::Unknown {
                 match_ty = arm_ty;
-            } else if arm_ty != match_ty && arm_ty != Type::Never && match_ty != Type::Never {
+            } else if !match_arm_types_agree(&match_ty, &arm_ty)
+                && arm_ty != Type::Never
+                && match_ty != Type::Never
+            {
                 return Err(TirLowerError::TypeMismatch {
                     expected: match_ty.to_string(),
                     found: arm_ty.to_string(),
@@ -1260,6 +1461,7 @@ impl<'a> LowerContext<'a> {
 
     fn lower_block_expr(&mut self, block: &HirBlock) -> Result<TirValueId, TirLowerError> {
         let old_locals = self.locals.clone();
+        let old_hir_types = self.local_hir_types.clone();
         let mut last_val = None;
         for (i, stmt) in block.statements.iter().enumerate() {
             if i == block.statements.len() - 1 {
@@ -1273,6 +1475,7 @@ impl<'a> LowerContext<'a> {
             }
         }
         self.locals = old_locals;
+        self.local_hir_types = old_hir_types;
         if let Some(v) = last_val {
             Ok(v)
         } else {
@@ -2676,6 +2879,37 @@ impl<'a> LowerContext<'a> {
 
     pub fn lower_expression(&mut self, expr: &HirExpression) -> Result<TirValueId, TirLowerError> {
         match expr {
+            HirExpression::EnumConstructor(ctor) => {
+                let ty = self.infer_enum_constructor_type(ctor)?;
+                let tir_ty = map_type(&ty)?;
+                self.require_owned_enum_layout(&tir_ty, ctor.span)?;
+                let payload_types = self
+                    .module_builder
+                    .module
+                    .owned_enum_layouts
+                    .get(&ctor.enum_name)
+                    .and_then(|variants| variants.get(&ctor.variant_name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        TirLowerError::UnsupportedExpr(
+                            "missing certified variant layout".into(),
+                            ctor.span,
+                        )
+                    })?;
+                if payload_types.len() != ctor.payloads.len() {
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "enum constructor payload arity mismatch".into(),
+                        ctor.span,
+                    ));
+                }
+                let mut payloads = Vec::new();
+                for (payload, expected) in ctor.payloads.iter().zip(&payload_types) {
+                    payloads.push(self.lower_expression_with_expected_type(payload, expected)?);
+                }
+                self.builder
+                    .build_make(tir_ty, Some(ctor.variant_name.clone()), payloads)
+                    .map_err(Into::into)
+            }
             HirExpression::Closure(closure) => self.lower_closure(closure),
             HirExpression::Integer(span, s) => {
                 let val = s.parse::<i64>().map_err(|_| {
@@ -3585,26 +3819,9 @@ impl<'a> LowerContext<'a> {
                             if inner.is_owned_read_element() {
                                 return Some(slot);
                             }
-                            let mut layouts = OwnedStructLayouts::new();
-                            if !collect_owned_struct_layouts(
-                                &inner,
-                                self.type_ctx,
-                                &mut layouts,
-                                &mut Default::default(),
-                                &mut Default::default(),
-                                &mut TypeExpansionBudget::default(),
-                                0,
-                            ) || !inner.is_owned_read_element_with_layouts(&layouts)
-                            {
+                            if !self.register_owned_nominal_layouts(&inner) {
                                 return None;
                             }
-                            let registered = &mut self.module_builder.module.owned_struct_layouts;
-                            if layouts.iter().any(|(name, fields)| {
-                                registered.get(name).is_some_and(|old| old != fields)
-                            }) {
-                                return None;
-                            }
-                            registered.extend(layouts);
                             Some(slot)
                         })
                     }
@@ -3674,6 +3891,8 @@ impl<'a> LowerContext<'a> {
             ));
         }
 
+        let subject_ty = self.infer_expr_type(&i.value)?;
+        self.require_owned_enum_layout(&map_type(&subject_ty)?, i.span)?;
         let subject_val = self.lower_expression(&i.value)?;
         let tag_val = self.builder.build_tag(subject_val)?;
         let wanted_tag = self.builder.build_const(TirConst::String(variant_name))?;
@@ -3698,6 +3917,8 @@ impl<'a> LowerContext<'a> {
             ));
         };
 
+        let subject_ty = self.infer_expr_type(&is_pat.value)?;
+        self.require_owned_enum_layout(&map_type(&subject_ty)?, is_pat.span)?;
         let subject_val = self.lower_expression(&is_pat.value)?;
         let tag_val = self.builder.build_tag(subject_val)?;
         let wanted_tag = self
@@ -3720,25 +3941,14 @@ impl<'a> LowerContext<'a> {
                 .builder
                 .build_unwrap(subject_val, variant_name.clone(), 0)?;
 
-            // Infer type of payload
-            let subject_ty = self.infer_expr_type(&is_pat.value)?;
-            let payload_ty = match subject_ty {
-                Type::Option(inner) => *inner,
-                Type::Result(ok, err) => {
-                    if variant_name == "Ok" {
-                        *ok
-                    } else {
-                        *err
-                    }
-                }
-                _ => Type::Unknown,
-            };
+            let payload_ty = self.infer_payload_type(&subject_ty, &variant_name, 0)?;
             let tir_payload_ty = map_type(&payload_ty)?;
 
             let slot = self
                 .builder
                 .build_slot(tir_payload_ty.clone(), Some(&binding))?;
             self.builder.build_store(slot, payload)?;
+            self.local_hir_types.insert(binding.clone(), payload_ty);
             self.locals.insert(binding, (slot, tir_payload_ty, false));
         }
 
@@ -3861,6 +4071,7 @@ impl<'a> LowerContext<'a> {
     fn lower_match(&mut self, m: &HirMatch) -> Result<TirValueId, TirLowerError> {
         let scrutinee_val = self.lower_expression(&m.value)?;
         let scrutinee_ty = self.infer_expr_type(&m.value)?;
+        self.require_owned_enum_layout(&map_type(&scrutinee_ty)?, m.span)?;
 
         // 1. Infer and verify result type from arms
         let mut match_ty = Type::Unknown;
@@ -3874,14 +4085,16 @@ impl<'a> LowerContext<'a> {
 
             // Temporary bindings for inference
             let old_locals_inf = self.locals.clone();
+            let old_hir_types_inf = self.local_hir_types.clone();
             self.bind_pattern_for_inference(&arm.pattern, &scrutinee_ty)?;
 
             let arm_body_ty = self.infer_expr_type(&arm.value)?;
             self.locals = old_locals_inf;
+            self.local_hir_types = old_hir_types_inf;
 
             if match_ty == Type::Unknown {
                 match_ty = arm_body_ty;
-            } else if arm_body_ty != match_ty
+            } else if !match_arm_types_agree(&match_ty, &arm_body_ty)
                 && arm_body_ty != Type::Never
                 && match_ty != Type::Never
             {
@@ -3978,6 +4191,7 @@ impl<'a> LowerContext<'a> {
             self.builder.set_current_block(then_block);
             let old_locals = self.locals.clone();
 
+            let old_hir_types = self.local_hir_types.clone();
             // Bindings
             match &arm.pattern {
                 HirPattern::Identifier(_span, name) => {
@@ -3986,6 +4200,8 @@ impl<'a> LowerContext<'a> {
                         .builder
                         .build_slot(tir_scrutinee_ty.clone(), Some(name))?;
                     self.builder.build_store(slot, scrutinee_val)?;
+                    self.local_hir_types
+                        .insert(name.clone(), scrutinee_ty.clone());
                     self.locals
                         .insert(name.clone(), (slot, tir_scrutinee_ty, false));
                 }
@@ -3998,6 +4214,7 @@ impl<'a> LowerContext<'a> {
                                 let tir_payload_ty = map_type(&payload_ty)?;
                                 let slot = self.builder.build_slot(tir_payload_ty.clone(), Some(name))?;
                                 self.builder.build_store(slot, payload_val)?;
+                                self.local_hir_types.insert(name.clone(), payload_ty);
                                 self.locals.insert(name.clone(), (slot, tir_payload_ty, false));
                             }
                             HirPattern::Wildcard(_) => {}
@@ -4014,6 +4231,7 @@ impl<'a> LowerContext<'a> {
                                 let tir_payload_ty = map_type(&payload_ty)?;
                                 let slot = self.builder.build_slot(tir_payload_ty.clone(), Some(name))?;
                                 self.builder.build_store(slot, payload_val)?;
+                                self.local_hir_types.insert(name.clone(), payload_ty);
                                 self.locals.insert(name.clone(), (slot, tir_payload_ty, false));
                             }
                             HirPattern::Wildcard(_) => {}
@@ -4035,6 +4253,7 @@ impl<'a> LowerContext<'a> {
                 self.builder.build_br(exit_block)?;
             }
             self.locals = old_locals;
+            self.local_hir_types = old_hir_types;
 
             self.builder.set_current_block(next_arm_block);
         }
@@ -4088,7 +4307,12 @@ impl<'a> LowerContext<'a> {
                     }
                 }
 
-                if let Some(info) = self.type_ctx.enums.get(name) {
+                if let Some(info) = self
+                    .type_ctx
+                    .enums
+                    .get(name)
+                    .filter(|info| args.is_empty() && info.generic_params.is_empty())
+                {
                     if let Some(payloads) = info.variants.get(variant_name) {
                         if index < payloads.len() {
                             return Ok(payloads[index].clone());
@@ -4214,6 +4438,20 @@ impl<'a> LowerContext<'a> {
                     span,
                 ))
             }
+            Type::Enum(name, args) if args.is_empty() => {
+                if self.type_ctx.enums.get(name).is_some_and(|info| {
+                    info.generic_params.is_empty()
+                        && !info.variants.is_empty()
+                        && info.variants.keys().all(|variant| seen.contains(variant))
+                }) {
+                    Ok(())
+                } else {
+                    Err(TirLowerError::UnsupportedExpr(
+                        format!("Non-exhaustive match for enum {name}"),
+                        span,
+                    ))
+                }
+            }
             _ => Err(TirLowerError::UnsupportedExpr(
                 format!(
                     "Non-exhaustive match for type {}; wildcard '_' is required",
@@ -4232,6 +4470,8 @@ impl<'a> LowerContext<'a> {
         match pattern {
             HirPattern::Identifier(_, name) => {
                 let tir_ty = map_type(scrutinee_ty)?;
+                self.local_hir_types
+                    .insert(name.clone(), scrutinee_ty.clone());
                 self.locals
                     .insert(name.clone(), (TirSlotId(0), tir_ty, false));
             }
@@ -4242,6 +4482,7 @@ impl<'a> LowerContext<'a> {
                             let payload_ty =
                                 self.infer_payload_type(scrutinee_ty, &e.variant_name, i)?;
                             let tir_payload_ty = map_type(&payload_ty)?;
+                            self.local_hir_types.insert(name.clone(), payload_ty);
                             self.locals
                                 .insert(name.clone(), (TirSlotId(0), tir_payload_ty, false));
                         }
@@ -4262,6 +4503,7 @@ impl<'a> LowerContext<'a> {
                             let payload_ty =
                                 self.infer_payload_type(scrutinee_ty, variant_name, i)?;
                             let tir_payload_ty = map_type(&payload_ty)?;
+                            self.local_hir_types.insert(name.clone(), payload_ty);
                             self.locals
                                 .insert(name.clone(), (TirSlotId(0), tir_payload_ty, false));
                         }
@@ -4412,6 +4654,11 @@ fn lower_function_inner(
 
     // Extern functions: emit params + empty entry block with Ret
     if func.is_extern {
+        if contains_explicit_enum(&builder.func.return_type) {
+            return Err(TirLowerError::UnsupportedType(
+                "extern nominal enum return".into(),
+            ));
+        }
         let entry_block = builder.new_block();
         builder.set_current_block(entry_block);
         for p in &func.parameters {
@@ -4420,6 +4667,11 @@ fn lower_function_inner(
             }
             let ty = resolve_hir_type(&p.ty, type_ctx, self_ty.as_ref(), &generic_subs)?;
             let tir_ty = map_type(&ty)?;
+            if contains_explicit_enum(&tir_ty) {
+                return Err(TirLowerError::UnsupportedType(
+                    "extern nominal enum parameter".into(),
+                ));
+            }
             if p.is_inout {
                 builder.add_inout_param(tir_ty);
             } else {
@@ -4442,6 +4694,8 @@ fn lower_function_inner(
         generic_subs.clone(),
     );
     ctx.module_prefix = module_prefix.map(str::to_string);
+    let return_type = ctx.builder.func.return_type.clone();
+    ctx.require_owned_enum_layout(&return_type, func.span)?;
 
     // Create entry block
     let entry_block = ctx.builder.new_block();
@@ -4453,6 +4707,7 @@ fn lower_function_inner(
         }
         let ty = resolve_hir_type(&p.ty, type_ctx, self_ty.as_ref(), &generic_subs)?;
         let tir_ty = map_type(&ty)?;
+        ctx.require_owned_enum_layout(&tir_ty, p.span)?;
         let val_id = if p.is_inout {
             ctx.builder.add_inout_param(tir_ty.clone())
         } else {
@@ -4547,6 +4802,68 @@ mod generic_expansion_tests {
     }
 
     #[test]
+    fn a4_1a2c2_mixed_nominal_cycle_is_not_certified() {
+        use tempra_typeck::context::EnumInfo;
+        let mut ctx = TypeContext::new();
+        register(&mut ctx, "Box", parameter());
+        let cycle = Type::Enum("Cycle".into(), vec![]);
+        ctx.enums.insert(
+            "Cycle".into(),
+            EnumInfo {
+                visibility: Visibility::Private,
+                generic_params: vec![],
+                variants: HashMap::from([
+                    ("Done".into(), vec![]),
+                    ("Next".into(), vec![instance("Box", cycle.clone())]),
+                ]),
+            },
+        );
+        let mut layouts = OwnedStructLayouts::new();
+        let mut enums = OwnedEnumLayouts::new();
+        assert!(!collect_owned_nominal_layouts(
+            &map_type(&cycle).unwrap(),
+            &ctx,
+            &mut layouts,
+            &mut enums,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut TypeExpansionBudget::default(),
+            0,
+        ));
+        assert!(layouts.is_empty());
+        assert!(enums.is_empty());
+    }
+
+    #[test]
+    fn a4_1a2c2_generic_enum_is_not_enabled_by_empty_argument_list() {
+        use tempra_typeck::context::EnumInfo;
+        let mut ctx = TypeContext::new();
+        ctx.enums.insert(
+            "Phantom".into(),
+            EnumInfo {
+                visibility: Visibility::Private,
+                generic_params: vec![GenericParam {
+                    id: GenericParamId(701),
+                    name: "T".into(),
+                    constraint: None,
+                }],
+                variants: HashMap::from([("Done".into(), vec![])]),
+            },
+        );
+        assert!(!collect_owned_nominal_layouts(
+            &TirType::Enum("Phantom".into()),
+            &ctx,
+            &mut OwnedStructLayouts::new(),
+            &mut OwnedEnumLayouts::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut TypeExpansionBudget::default(),
+            0,
+        ));
+        assert!(map_type(&Type::Enum("Phantom".into(), vec![Type::Int])).is_err());
+    }
+
+    #[test]
     fn a4_1a2b_f01_lowering_bounds_expanding_layout_collection() {
         let mut ctx = TypeContext::new();
         register(
@@ -4560,10 +4877,11 @@ mod generic_expansion_tests {
         let ty = map_type(&instance("Grow", Type::Int)).unwrap();
         let mut layouts = OwnedStructLayouts::new();
         let mut budget = TypeExpansionBudget::default();
-        assert!(!collect_owned_struct_layouts(
+        assert!(!collect_owned_nominal_layouts(
             &ty,
             &ctx,
             &mut layouts,
+            &mut OwnedEnumLayouts::new(),
             &mut Default::default(),
             &mut Default::default(),
             &mut budget,
@@ -4579,10 +4897,11 @@ mod generic_expansion_tests {
         register(&mut ctx, "Box", parameter());
         let ty = map_type(&instance("Box", instance("Box", Type::Int))).unwrap();
         let mut layouts = OwnedStructLayouts::new();
-        assert!(collect_owned_struct_layouts(
+        assert!(collect_owned_nominal_layouts(
             &ty,
             &ctx,
             &mut layouts,
+            &mut OwnedEnumLayouts::new(),
             &mut Default::default(),
             &mut Default::default(),
             &mut TypeExpansionBudget::default(),

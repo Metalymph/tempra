@@ -1711,3 +1711,52 @@ fn a4_1a2b_generic_view_still_protects_live_owner() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1a2c2_owned_enum_copy_ends_source_loan() {
+    accepted(
+        r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Vacant]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn a4_1a2c2_owned_enum_live_view_protects_owner() {
+    rejected(
+        r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let view = data[0..1]
+            data = [Vacant]
+            match view[0] { Stored(value) => value, Vacant => 0 }
+        }
+        "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2c2_borrowed_enum_copy_preserves_provenance() {
+    rejected(
+        r#"
+        enum Window { Absent, View(Slice(Int)) }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let records = [View(data[0..2])]
+            let copied = records[0]
+            data = [4, 5, 6]
+            match copied { View(view) => view[0], Absent => 0 }
+        }
+        "#,
+        "borrow conflict",
+    );
+}

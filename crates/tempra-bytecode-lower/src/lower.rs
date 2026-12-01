@@ -18,6 +18,19 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
             .collect::<Result<_, BytecodeLowerError>>()?;
         bc_module.owned_struct_layouts.insert(name.clone(), fields);
     }
+    for (name, variants) in &module.owned_enum_layouts {
+        let variants = variants
+            .iter()
+            .map(|(variant, payloads)| {
+                let shapes = payloads
+                    .iter()
+                    .map(map_owned_shape)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((variant.clone(), shapes))
+            })
+            .collect::<Result<_, BytecodeLowerError>>()?;
+        bc_module.owned_enum_layouts.insert(name.clone(), variants);
+    }
     let mut ordered_functions: Vec<_> = module.functions.iter().collect();
     ordered_functions.sort_by_key(|function| function.id.0);
 
@@ -129,6 +142,7 @@ fn map_owned_shape(
             Box::new(map_owned_shape(err)?),
         ),
         TirType::Struct(name) => Shape::Struct(name.clone()),
+        TirType::Enum(name) => Shape::Enum(name.clone()),
         _ => {
             return Err(BytecodeLowerError::UnsupportedType(
                 "uncertified owned read shape".into(),
@@ -669,6 +683,7 @@ impl<'a> FunctionLowerer<'a> {
                         let enum_name = match ty {
                             tempra_tir::ir::TirType::Option(_) => "Option",
                             tempra_tir::ir::TirType::Result(_, _) => "Result",
+                            TirType::Enum(name) => name.as_str(),
                             _ => "Enum",
                         };
                         let enum_id = self

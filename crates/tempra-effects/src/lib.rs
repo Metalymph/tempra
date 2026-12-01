@@ -12,8 +12,8 @@ mod facts;
 mod operations;
 
 pub use analysis::{
-    analyze, CallEdge, CapabilityAnalysis, CapabilityAnalysisError, CapabilityWitness,
-    DirectCapabilityOrigin, DirectCapabilitySource, FunctionCapabilitySummary,
+    analyze, analyze_with_verified_types, CallEdge, CapabilityAnalysis, CapabilityAnalysisError,
+    CapabilityWitness, DirectCapabilityOrigin, DirectCapabilitySource, FunctionCapabilitySummary,
     FunctionSpecializedEffectSummary, SpecializedEffectWitness, TirLocation,
 };
 pub use capability::{Capability, CapabilitySet};

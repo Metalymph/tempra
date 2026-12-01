@@ -37,12 +37,19 @@ pub fn verify_module_with_types(module: &TirModule) -> Result<VerifiedTypes, Vec
     // Certified owned layouts provide complete declared field types. Other
     // nominal structs retain legacy inference from typed constructions.
     let layouts = &module.owned_struct_layouts;
-    if layouts
-        .keys()
-        .any(|name| !TirType::Struct(name.clone()).is_owned_read_element_with_layouts(layouts))
-    {
+    let enums = &module.owned_enum_layouts;
+    if layouts.keys().any(|name| {
+        !TirType::Struct(name.clone()).is_owned_read_element_with_nominal_layouts(layouts, enums)
+    }) {
         return Err(vec![VerifierError::GenericError(
             "invalid certified owned struct layout".into(),
+        )]);
+    }
+    if enums.keys().any(|name| {
+        !TirType::Enum(name.clone()).is_owned_read_element_with_nominal_layouts(layouts, enums)
+    }) {
+        return Err(vec![VerifierError::GenericError(
+            "invalid certified owned enum layout".into(),
         )]);
     }
     let mut struct_fields: StructFieldTypes = layouts
@@ -65,7 +72,14 @@ pub fn verify_module_with_types(module: &TirModule) -> Result<VerifiedTypes, Vec
         let mut function_types = HashMap::new();
 
         for func in &module.functions {
-            match verify_function_inner(func, &functions, &known_fields, &mut discovered, layouts) {
+            match verify_function_inner(
+                func,
+                &functions,
+                &known_fields,
+                &mut discovered,
+                layouts,
+                enums,
+            ) {
                 Ok(value_types) => {
                     let known_types = value_types
                         .into_iter()
@@ -109,6 +123,7 @@ pub fn verify_function(
         &HashMap::new(),
         &mut discovered,
         &OwnedStructLayouts::new(),
+        &OwnedEnumLayouts::new(),
     )
     .map(|_| ())
 }
@@ -166,6 +181,7 @@ fn verify_function_inner(
     struct_fields: &StructFieldTypes,
     discovered_struct_fields: &mut StructFieldTypes,
     owned_struct_layouts: &OwnedStructLayouts,
+    owned_enum_layouts: &OwnedEnumLayouts,
 ) -> Result<HashMap<TirValueId, Option<TirType>>, Vec<VerifierError>> {
     let mut errors = Vec::new();
 
@@ -210,10 +226,26 @@ fn verify_function_inner(
                     };
                     value_types.insert(*res, Some(ty));
                 }
-                TirInstr::Make(res, ty, _variant, args) => {
+                TirInstr::Make(res, ty, variant, args) => {
                     for arg in args {
                         if !value_types.contains_key(arg) {
                             errors.push(VerifierError::UndeclaredValue(*arg));
+                        }
+                    }
+                    if let TirType::Enum(name) = ty {
+                        let payloads = owned_enum_layouts
+                            .get(name)
+                            .and_then(|variants| variants.get(variant.as_ref()?));
+                        if !payloads.is_some_and(|payloads| {
+                            payloads.len() == args.len()
+                                && payloads.iter().zip(args).all(|(ty, arg)| {
+                                    value_types.get(arg).and_then(|ty| ty.as_ref()) == Some(ty)
+                                })
+                        }) {
+                            errors.push(VerifierError::GenericError(
+                                "certified enum construction must match its variant payload layout"
+                                    .into(),
+                            ));
                         }
                     }
                     value_types.insert(*res, Some(ty.clone()));
@@ -345,6 +377,19 @@ fn verify_function_inner(
                     }
                     let target_ty = value_types.get(target).cloned().flatten();
                     let unwrapped_ty = match target_ty {
+                        Some(TirType::Enum(name)) => {
+                            let payload = owned_enum_layouts
+                                .get(&name)
+                                .and_then(|variants| variants.get(variant))
+                                .and_then(|payloads| payloads.get(usize::from(*index)))
+                                .cloned();
+                            if payload.is_none() {
+                                errors.push(VerifierError::GenericError(
+                                    "invalid certified enum payload projection".into(),
+                                ));
+                            }
+                            payload
+                        }
                         Some(TirType::Option(inner)) => Some(*inner),
                         Some(TirType::Result(ok, err)) => match variant.as_str() {
                             "Ok" => Some(*ok),
@@ -398,8 +443,10 @@ fn verify_function_inner(
                     let element = match slot_types.get(slot) {
                         Some(TirType::Array(inner))
                             if inner.is_owned_read_element()
-                                || inner
-                                    .is_owned_read_element_with_layouts(owned_struct_layouts) =>
+                                || inner.is_owned_read_element_with_nominal_layouts(
+                                    owned_struct_layouts,
+                                    owned_enum_layouts,
+                                ) =>
                         {
                             Some(inner.clone())
                         }

@@ -206,6 +206,34 @@ fn test_make_get_set_smoke() {
 #[test]
 fn test_tag_unwrap_smoke() {
     let mut builder = ModuleBuilder::new();
+    builder.module.owned_enum_layouts.insert(
+        "MyEnum".into(),
+        [("MyVariant".into(), vec![TirType::Int64])].into(),
+    );
+    let mut func = builder.new_function("main", TirType::Int64);
+    let b1 = func.new_block();
+    func.set_current_block(b1);
+
+    let t = TirType::Enum("MyEnum".to_string());
+    let value = func.build_const(TirConst::Int64(42)).unwrap();
+    let obj = func
+        .build_make(t, Some("MyVariant".into()), vec![value])
+        .unwrap();
+    let tag = func.build_tag(obj).unwrap();
+    let unwrapped = func.build_unwrap(obj, "MyVariant".to_string(), 0).unwrap();
+
+    func.build_ret(Some(unwrapped)).unwrap();
+    let function = func.build();
+    let id = function.id;
+    builder.add_function(function);
+    let verified = verify_module_with_types(&builder.module).unwrap();
+    assert_eq!(verified.functions[&id][&tag], TirType::String);
+    assert_eq!(verified.functions[&id][&unwrapped], TirType::Int64);
+}
+
+#[test]
+fn test_tag_unwrap_rejects_missing_enum_layout() {
+    let mut builder = ModuleBuilder::new();
     let mut func = builder.new_function("main", TirType::Unit);
     let b1 = func.new_block();
     func.set_current_block(b1);
@@ -217,7 +245,13 @@ fn test_tag_unwrap_smoke() {
 
     func.build_ret(None).unwrap();
     builder.add_function(func.build());
-    assert!(verify_module(&builder.module).is_ok());
+    let errors = verify_module(&builder.module).unwrap_err();
+    assert!(errors.contains(&VerifierError::GenericError(
+        "certified enum construction must match its variant payload layout".into(),
+    )));
+    assert!(errors.contains(&VerifierError::GenericError(
+        "invalid certified enum payload projection".into(),
+    )));
 }
 
 #[test]
@@ -2012,4 +2046,101 @@ fn a4_1a2_tir_rejects_wrong_certified_field_update() {
     module.add_function(f.build());
     assert!(format!("{:?}", verify_module(&module.module).unwrap_err())
         .contains("certified struct update"));
+}
+
+#[test]
+fn a4_1a2c_certified_enum_read_elements_and_mixed_layouts() {
+    let choice = TirType::Enum("Choice".into());
+    let mut module = a4_1a_owned_read_fixture(choice.clone(), true, false);
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            ("Point".into(), vec![TirType::Struct("Point".into())]),
+        ]
+        .into(),
+    );
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    verify_module(&module).unwrap();
+    // Even an unselected variant must not contain a borrowed payload.
+    module.owned_enum_layouts.get_mut("Choice").unwrap().insert(
+        "Borrowed".into(),
+        vec![TirType::Slice(Box::new(TirType::Int64))],
+    );
+    assert!(verify_module(&module).is_err());
+    module
+        .owned_enum_layouts
+        .get_mut("Choice")
+        .unwrap()
+        .remove("Borrowed");
+    module
+        .owned_struct_layouts
+        .get_mut("Point")
+        .unwrap()
+        .insert("cycle".into(), choice);
+    assert!(verify_module(&module).is_err());
+}
+
+#[test]
+fn a4_1a2c_enum_constructor_and_projection_are_typed() {
+    for (variant, wrong_type, index, valid) in [
+        ("Value", false, 0, true),
+        ("Missing", false, 0, false),
+        ("Value", true, 0, false),
+        ("Value", false, 1, false),
+        ("Empty", false, 0, false),
+    ] {
+        let mut module = ModuleBuilder::new();
+        module.module.owned_enum_layouts.insert(
+            "Choice".into(),
+            [
+                ("Empty".into(), vec![]),
+                ("Value".into(), vec![TirType::Int64]),
+            ]
+            .into(),
+        );
+        let mut f = module.new_function("main", TirType::Int64);
+        let block = f.new_block();
+        f.set_current_block(block);
+        let value = f
+            .build_const(if wrong_type {
+                TirConst::String("bad".into())
+            } else {
+                TirConst::Int64(42)
+            })
+            .unwrap();
+        let tagged = f
+            .build_make(
+                TirType::Enum("Choice".into()),
+                Some(variant.into()),
+                vec![value],
+            )
+            .unwrap();
+        let payload = f.build_unwrap(tagged, "Value".into(), index).unwrap();
+        f.build_ret(Some(payload)).unwrap();
+        module.add_function(f.build());
+        assert_eq!(
+            verify_module(&module.module).is_ok(),
+            valid,
+            "{variant} {wrong_type} {index}"
+        );
+    }
+}
+
+#[test]
+fn a4_1a2c_enum_layout_rejects_wrong_kind_and_reserved_names() {
+    for (name, payload) in [
+        ("Choice", TirType::Struct("Choice".into())),
+        ("Choice", TirType::Enum("Missing".into())),
+        ("Option", TirType::Int64),
+        ("Result", TirType::Int64),
+    ] {
+        let mut module = TirModule::default();
+        module
+            .owned_enum_layouts
+            .insert(name.into(), [("Value".into(), vec![payload])].into());
+        assert!(verify_module(&module).is_err());
+    }
 }

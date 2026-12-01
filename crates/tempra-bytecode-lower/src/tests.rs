@@ -141,6 +141,9 @@ fn test_lower_if_condbr() {
 #[test]
 fn test_unsupported_make_error() {
     let mut module = TirModule::default();
+    module
+        .owned_enum_layouts
+        .insert("Foo".into(), [("Bar".into(), vec![])].into());
     let mut func = TirFunction {
         id: TirFunctionId(0),
         name: "bad".into(),
@@ -177,8 +180,13 @@ fn test_unsupported_make_error() {
     });
     module.functions.push(func);
 
+    tempra_tir::verifier::verify_module(&module).unwrap();
     let result = lower_tir_module(&module);
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(crate::error::BytecodeLowerError::UnsupportedInstr(message))
+            if message == "Set with non-field key"
+    ));
 }
 
 #[test]
@@ -366,6 +374,7 @@ fn calling_function(id: usize, name: &str, target: usize) -> TirFunction {
 fn call_mapping_is_independent_of_physical_tir_order() {
     let module = TirModule {
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
         functions: vec![
             calling_function(0, "main", 1),
             returning_i64_function(2, "wrong", 0),
@@ -396,6 +405,7 @@ fn call_mapping_is_independent_of_physical_tir_order() {
 fn duplicate_tir_function_id_is_rejected() {
     let module = TirModule {
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
         functions: vec![
             returning_i64_function(1, "first", 1),
             returning_i64_function(1, "second", 2),
@@ -414,6 +424,7 @@ fn duplicate_tir_function_id_is_rejected() {
 fn missing_tir_function_mapping_is_rejected_before_emission() {
     let module = TirModule {
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
         functions: vec![calling_function(3, "caller", 99)],
     };
 
@@ -435,6 +446,7 @@ fn lower_numeric_binary(
 ) -> tempra_bytecode::bytecode::BytecodeModule {
     let module = TirModule {
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
         functions: vec![TirFunction {
             id: TirFunctionId(0),
             name: "numeric".into(),
@@ -597,6 +609,7 @@ fn numeric_bytecode_opcodes_are_selected_from_verified_operand_types() {
 fn invalid_numeric_tir_is_rejected_before_bytecode_emission() {
     let module = TirModule {
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
         functions: vec![TirFunction {
             id: TirFunctionId(0),
             name: "invalid_add".into(),
@@ -638,6 +651,7 @@ fn conflicting_struct_field_types_are_rejected_before_bytecode_emission() {
     // the verifier retained Float64, accepted the module, and emitted AddF64.
     let module = TirModule {
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
         functions: vec![
             TirFunction {
                 id: TirFunctionId(0),
@@ -917,4 +931,42 @@ fn a1_inout_binding_uses_parameter_storage_not_a_value_copy() {
             BytecodeInstr::Return,
         ]
     );
+}
+
+#[test]
+fn a4_1a2c_lower_enum_preserves_nominal_identity() {
+    use tempra_bytecode::constant::BytecodeConstant;
+    use tempra_bytecode::owned_layout::OwnedReadShape;
+    use tempra_tir::builder::ModuleBuilder;
+    let mut builder = ModuleBuilder::new();
+    builder.module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [("Value".into(), vec![TirType::Int64])].into(),
+    );
+    let mut f = builder.new_function("main", TirType::Int64);
+    let block = f.new_block();
+    f.set_current_block(block);
+    let value = f.build_const(TirConst::Int64(42)).unwrap();
+    let tagged = f
+        .build_make(
+            TirType::Enum("Choice".into()),
+            Some("Value".into()),
+            vec![value],
+        )
+        .unwrap();
+    let result = f.build_unwrap(tagged, "Value".into(), 0).unwrap();
+    f.build_ret(Some(result)).unwrap();
+    builder.add_function(f.build());
+    let module = lower_tir_module(&builder.module).unwrap();
+    verify_module(&module).unwrap();
+    assert_eq!(
+        module.owned_enum_layouts["Choice"]["Value"],
+        vec![OwnedReadShape::Int64]
+    );
+    assert!(module
+        .constants
+        .contains(&BytecodeConstant::String("Choice".into())));
+    assert!(!module
+        .constants
+        .contains(&BytecodeConstant::String("Enum".into())));
 }

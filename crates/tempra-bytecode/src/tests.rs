@@ -1571,7 +1571,7 @@ fn a1_raw_borrow_cannot_be_stored_as_ordinary_value() {
 fn a1_previous_loadlocal_format_is_rejected() {
     let module = a1_callable_access_fixture(2, vec![true, false]);
     let mut bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &14_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
     assert!(matches!(
         decode_artifact(&bytes),
@@ -1621,7 +1621,7 @@ fn a3_2a_read_return_contract_roundtrip_and_format() {
     assert_eq!(function.params[0], BytecodeType::ReadSlice);
     assert_eq!(function.locals[3], BytecodeType::ReadSlice);
     assert_eq!(encode_module(&artifact.module).unwrap(), encoded);
-    assert_eq!(&encoded[4..8], &14_u32.to_le_bytes());
+    assert_eq!(&encoded[4..8], &15_u32.to_le_bytes());
     let mut old = encoded;
     old[4..8].copy_from_slice(&11_u32.to_le_bytes());
     assert!(matches!(
@@ -1739,7 +1739,7 @@ fn a3_2b1_downgrade_opcode_roundtrip() {
     let module = a3_2b1_downgrade_fixture();
     assert_eq!(BytecodeInstr::ReadInoutSlice(LocalId(0)).opcode_id(), 63);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &14_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].return_borrow, Some(0));
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
@@ -1857,7 +1857,7 @@ fn a3_2b2_bytecode_read_array_roundtrip_and_last_use() {
     let module = a3_2b2_read_array_fixture();
     assert_eq!(BytecodeInstr::BorrowReadArray(LocalId(0)).opcode_id(), 64);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &14_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
 }
@@ -2137,12 +2137,102 @@ fn a4_1a2_bytecode_rejects_duplicate_wire_layout_names() {
         .owned_struct_layouts
         .insert("Point".into(), Default::default());
     let mut encoded = encode_module(&module).unwrap();
-    // Tail: layout_count (4), name length (4), name (5), field_count (4).
+    // Tail: layout_count (4), name length (4), name (5), field_count (4), enum_count (4).
+    let start = encoded.len() - 21;
+    let end = encoded.len() - 4;
+    let duplicate = encoded[start + 4..end].to_vec();
+    encoded[start..start + 4].copy_from_slice(&2_u32.to_le_bytes());
+    drop(encoded.splice(end..end, duplicate));
+    assert!(
+        matches!(decode_artifact(&encoded), Err(BytecodeSerializeError::Message(message)) if message.contains("duplicate owned layout name"))
+    );
+}
+
+#[test]
+fn a4_1a2c_enum_layout_roundtrip_and_mixed_cycle_rejection() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            (
+                "Value".into(),
+                vec![Shape::Struct("Point".into()), Shape::String],
+            ),
+        ]
+        .into(),
+    );
+    let encoded = encode_module(&module).unwrap();
+    let decoded = decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(decoded.module.owned_enum_layouts, module.owned_enum_layouts);
+    assert_eq!(encode_module(&decoded.module).unwrap(), encoded);
+    let mut old = encoded;
+    old[4..8].copy_from_slice(&14_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&old),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+    module
+        .owned_struct_layouts
+        .get_mut("Point")
+        .unwrap()
+        .insert("cycle".into(), Shape::Enum("Choice".into()));
+    assert!(crate::verify::verify_module(&module).is_err());
+}
+
+#[test]
+fn a4_1a2c_enum_rejects_invalid_constructor_and_known_wrong_payload() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    for (variant, wrong_type, count, valid) in [
+        ("Value", false, 1, true),
+        ("Missing", false, 1, false),
+        ("Value", true, 1, false),
+        ("Value", false, 0, false),
+    ] {
+        let mut module = BytecodeModule::new();
+        module.owned_enum_layouts.insert(
+            "Choice".into(),
+            [("Value".into(), vec![Shape::Int64])].into(),
+        );
+        let name = module.add_constant(BytecodeConstant::String("Choice".into()));
+        let variant = module.add_constant(BytecodeConstant::String(variant.into()));
+        let n = module.add_constant(BytecodeConstant::Int64(42));
+        let text = module.add_constant(BytecodeConstant::String("bad".into()));
+        let mut f = BytecodeFunction::new("main".into(), vec![], BytecodeType::Any);
+        f.max_stack = 1;
+        if count == 1 {
+            f.code.push(if wrong_type {
+                BytecodeInstr::ConstString(text)
+            } else {
+                BytecodeInstr::ConstI64(n)
+            });
+        }
+        f.code.extend([
+            BytecodeInstr::MakeEnum(name, variant, count),
+            BytecodeInstr::Return,
+        ]);
+        module.add_function(f);
+        assert_eq!(crate::verify::verify_module(&module).is_ok(), valid);
+    }
+}
+
+#[test]
+fn a4_1a2c_enum_wire_rejects_duplicate_variants() {
+    let mut module = BytecodeModule::new();
+    module
+        .owned_enum_layouts
+        .insert("Choice".into(), [("Empty".into(), vec![])].into());
+    let mut encoded = encode_module(&module).unwrap();
+    // Tail: variant_count (4), name length (4), name (5), payload_count (4).
     let start = encoded.len() - 17;
     let duplicate = encoded[start + 4..].to_vec();
     encoded[start..start + 4].copy_from_slice(&2_u32.to_le_bytes());
     encoded.extend(duplicate);
     assert!(
-        matches!(decode_artifact(&encoded), Err(BytecodeSerializeError::Message(message)) if message.contains("duplicate owned layout name"))
+        matches!(decode_artifact(&encoded), Err(BytecodeSerializeError::Message(message)) if message.contains("duplicate owned enum variant"))
     );
 }

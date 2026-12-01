@@ -18,6 +18,12 @@ pub fn disassemble_module(module: &BytecodeModule) -> String {
             out.push_str(&format!("  {name}: {fields:?}\n"));
         }
     }
+    if !module.owned_enum_layouts.is_empty() {
+        out.push_str("\nOwned enum layouts:\n");
+        for (name, variants) in &module.owned_enum_layouts {
+            out.push_str(&format!("  {name}: {variants:?}\n"));
+        }
+    }
     out.push_str("\nFunctions:\n");
     for (i, _) in module.functions.iter().enumerate() {
         if let Ok(s) = disassemble_function(module, FunctionId(i as u32)) {

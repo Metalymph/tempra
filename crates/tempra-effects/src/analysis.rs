@@ -13,6 +13,7 @@ use tempra_tir::ir::{
     TirBlockId, TirConst, TirFunction, TirFunctionId, TirInstr, TirKey, TirModule, TirSlotId,
     TirType, TirValueId,
 };
+use tempra_tir::verifier::{verify_module_with_types, VerifiedTypes};
 
 /// A stable structural position within a TIR function body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,7 +58,7 @@ pub enum DirectCapabilitySource {
     IntegerSubtraction,
     /// A potentially overflowing `Int64` multiplication.
     IntegerMultiplication,
-    /// A potentially failing enum payload unwrap.
+    /// A potentially failing payload projection, possibly allocating for nominal or unknown types.
     Unwrap,
     /// A constant-index `Get` operation.
     ConstantIndexGet,
@@ -680,7 +681,29 @@ fn infer_parameter_closure_targets(
 /// Analyzes direct and transitive capability requirements of a TIR module.
 ///
 /// Resolves provable closure targets conservatively and rejects unresolved indirect calls.
+/// When payload projections are present, obtains verified type facts. If verification
+/// fails, the standalone analysis retains its legacy structural diagnostics but
+/// classifies every unresolved payload projection conservatively.
 pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnalysisError> {
+    analyze_impl(module, None)
+}
+
+/// Analyzes a module using type facts already produced by the TIR verifier.
+///
+/// `verified` must come from successful verification of this exact, unchanged
+/// module. This is an internal compiler integration API, not a verification
+/// boundary for externally supplied type facts.
+pub fn analyze_with_verified_types(
+    module: &TirModule,
+    verified: &VerifiedTypes,
+) -> Result<CapabilityAnalysis, CapabilityAnalysisError> {
+    analyze_impl(module, Some(verified))
+}
+
+fn analyze_impl(
+    module: &TirModule,
+    verified: Option<&VerifiedTypes>,
+) -> Result<CapabilityAnalysis, CapabilityAnalysisError> {
     let mut functions: Vec<&TirFunction> = module.functions.iter().collect();
     functions.sort_by_key(|function| function.id.0);
 
@@ -704,6 +727,24 @@ pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnaly
             }
         }
     }
+
+    // Standalone callers may use hand-built TIR for structural effect analysis.
+    // Only successful verification establishes eligibility for the legacy builtin
+    // projection contract. The driver passes its existing facts and never re-verifies here.
+    let computed_types = if verified.is_none()
+        && functions.iter().any(|function| {
+            function.blocks.iter().any(|block| {
+                block
+                    .instrs
+                    .iter()
+                    .any(|instr| matches!(instr, TirInstr::Unwrap(_, _, _, _)))
+            })
+        }) {
+        verify_module_with_types(module).ok()
+    } else {
+        None
+    };
+    let verified = verified.or(computed_types.as_ref());
 
     let function_by_id: HashMap<TirFunctionId, &TirFunction> = functions
         .iter()
@@ -742,6 +783,7 @@ pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnaly
         .filter(|function| !function.is_extern && !function.blocks.is_empty())
     {
         let state_index = state_indices[&function.id];
+        let verified_value_types = verified.and_then(|types| types.functions.get(&function.id));
         let mut value_types: HashMap<TirValueId, TirType> =
             function.params.iter().cloned().collect();
         let mut slot_types: HashMap<TirSlotId, TirType> = HashMap::new();
@@ -760,7 +802,7 @@ pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnaly
                 };
 
                 if let Some((capabilities, source)) =
-                    classify_instruction(instruction, &value_types)
+                    classify_instruction(instruction, &value_types, verified_value_types)
                 {
                     record_origin(
                         &mut states[state_index],
@@ -1098,6 +1140,7 @@ fn local_fact_order(fact: &LocalEffectFact) -> (usize, usize, usize, u8, u8) {
 fn classify_instruction(
     instruction: &TirInstr,
     value_types: &HashMap<TirValueId, TirType>,
+    verified_value_types: Option<&HashMap<TirValueId, TirType>>,
 ) -> Option<(CapabilitySet, DirectCapabilitySource)> {
     if matches!(instruction, TirInstr::BorrowSliceInout(_, _, _, _)) {
         return Some((
@@ -1132,7 +1175,20 @@ fn classify_instruction(
             (Capability::Panic, DirectCapabilitySource::ConstantIndexGet)
         }
         TirInstr::Get(_, _, TirKey::Field(_)) | TirInstr::Set(_, _, _, _) => return None,
-        TirInstr::Unwrap(_, _, _, _) => (Capability::Panic, DirectCapabilitySource::Unwrap),
+        TirInstr::Unwrap(_, target, _, _) => {
+            // Preserve the established builtin Option/Result effect contract only
+            // for verified operand types. Nominal and unresolved payload projections
+            // may clone allocating values; a missing fact is not a builtin proof.
+            let target_type = verified_value_types.and_then(|types| types.get(target));
+            let mut capabilities = CapabilitySet::singleton(Capability::Panic);
+            if !matches!(
+                target_type,
+                Some(TirType::Option(_) | TirType::Result(_, _))
+            ) {
+                capabilities.insert(Capability::Alloc);
+            }
+            return Some((capabilities, DirectCapabilitySource::Unwrap));
+        }
         TirInstr::Add(_, operand, _)
             if matches!(
                 value_types.get(operand),

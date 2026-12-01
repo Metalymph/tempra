@@ -389,3 +389,15 @@ layout associated with the actual key. The encoding does not itself certify
 ownership. Format 14 and opcode count 65 are unchanged; semantic revision 24
 invalidates previous compiler cache artifacts. General static nominal identity
 checking for erased `Any` values remains out of scope.
+
+### Format 15 — concrete owned enum layouts
+
+After the existing struct layout table, format 15 appends an enum table:
+`u32 enum_count`, then each name string, `u32 variant_count`, each variant
+name string, `u32 payload_count`, and that many ordered owned shapes. Names
+are canonically ordered; duplicate names or variants are rejected by the decoder.
+Owned shape tag 12 references an enum by name. Layout verification checks mixed
+struct/enum graphs; Option and Result remain built-in reserved enum names.
+MakeEnum retains its opcode and validates known certified payload types; VM
+checks actual erased payloads. Read-loan extraction checks the selected variant
+and all of its payloads recursively. No general typed Any ABI is introduced.

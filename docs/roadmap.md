@@ -924,3 +924,18 @@ A4.1a.2b F01 adds a shared type-expansion work budget within each recursive
 ownership proof, charging repeated generic arguments before cloning. Excessive
 expansion stays uncertified without conflating distinct finite instances.
 This does not close recursive layout support or general compiler resource limits.
+
+### A4.1a.2c.1 — Owned enum artifact layouts
+
+TIR and bytecode now carry concrete variant/payload layout tables, with a
+shared mixed struct/enum closure proof at each layer. Format 15, semantic
+revision 25; opcode count unchanged. Certified enum construction and typed TIR
+payload projection are checked; erased bytecode payloads are checked at VM
+construction and read-loan extraction. Source constructor resolution, generic
+enum specialization, source borrow flow and match lowering remain subsequent
+work. Legacy built-in enum behavior is unchanged. This is an artifact-level
+increment, not full source-level enum conformance.
+F01 connects Unwrap effect classification to the driver's verified TIR types;
+nominal or unresolved operand types require Alloc + Panic, including indirect
+projections. Verified Option/Result retain the legacy Panic-only contract.
+This does not change the bytecode format or other effect classifications.

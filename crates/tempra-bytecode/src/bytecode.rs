@@ -8,6 +8,8 @@ pub struct BytecodeModule {
     pub signatures: Vec<BytecodeSignature>,
     /// Certified concrete struct shapes for erased read-element extraction.
     pub owned_struct_layouts: crate::owned_layout::OwnedStructLayouts,
+    /// Certified concrete enum payload shapes.
+    pub owned_enum_layouts: crate::owned_layout::OwnedEnumLayouts,
 }
 
 impl Default for BytecodeModule {
@@ -24,6 +26,7 @@ impl BytecodeModule {
             functions: Vec::new(),
             signatures: Vec::new(),
             owned_struct_layouts: Default::default(),
+            owned_enum_layouts: Default::default(),
         }
     }
 

@@ -58,13 +58,26 @@ impl TirType {
 /// Layouts contain only owned shapes; recursive nominal cycles are excluded.
 pub type OwnedStructLayouts = BTreeMap<String, BTreeMap<String, TirType>>;
 
+/// Certified enum variants and their ordered concrete payload types.
+pub type OwnedEnumLayouts = BTreeMap<String, BTreeMap<String, Vec<TirType>>>;
+
 impl TirType {
     /// Certify a read element against concrete nominal layouts. Unknown,
     /// recursive and borrowed layouts are rejected conservatively.
     pub fn is_owned_read_element_with_layouts(&self, layouts: &OwnedStructLayouts) -> bool {
+        self.is_owned_read_element_with_nominal_layouts(layouts, &OwnedEnumLayouts::new())
+    }
+
+    /// Validate the complete mixed nominal graph, including enum payloads.
+    pub fn is_owned_read_element_with_nominal_layouts(
+        &self,
+        layouts: &OwnedStructLayouts,
+        enums: &OwnedEnumLayouts,
+    ) -> bool {
         fn check(
             ty: &TirType,
             layouts: &OwnedStructLayouts,
+            enums: &OwnedEnumLayouts,
             active: &mut HashSet<String>,
             checked: &mut HashMap<String, usize>,
             depth: usize,
@@ -73,19 +86,44 @@ impl TirType {
                 return false;
             }
             match ty {
-                TirType::Struct(name) => {
-                    if name.is_empty() || name.starts_with('$') || !active.insert(name.clone()) {
+                TirType::Struct(name) | TirType::Enum(name) => {
+                    if name.is_empty()
+                        || name.starts_with('$')
+                        || (matches!(name.as_str(), "Option" | "Result")
+                            && matches!(ty, TirType::Enum(_)))
+                        || (layouts.contains_key(name) && enums.contains_key(name))
+                        || !active.insert(name.clone())
+                    {
+                        return false;
+                    }
+                    if (matches!(ty, TirType::Struct(_)) && !layouts.contains_key(name))
+                        || (matches!(ty, TirType::Enum(_)) && !enums.contains_key(name))
+                    {
+                        active.remove(name);
                         return false;
                     }
                     if checked.get(name).is_some_and(|previous| *previous >= depth) {
                         active.remove(name);
                         return true;
                     }
-                    let valid = layouts.get(name).is_some_and(|fields| {
-                        fields.iter().all(|(field, ty)| {
-                            !field.is_empty() && check(ty, layouts, active, checked, depth + 1)
-                        })
-                    });
+                    let valid = match ty {
+                        TirType::Struct(_) => layouts.get(name).is_some_and(|fields| {
+                            fields.iter().all(|(field, ty)| {
+                                !field.is_empty()
+                                    && check(ty, layouts, enums, active, checked, depth + 1)
+                            })
+                        }),
+                        TirType::Enum(_) => enums.get(name).is_some_and(|variants| {
+                            !variants.is_empty()
+                                && variants.iter().all(|(variant, payloads)| {
+                                    !variant.is_empty()
+                                        && payloads.iter().all(|ty| {
+                                            check(ty, layouts, enums, active, checked, depth + 1)
+                                        })
+                                })
+                        }),
+                        _ => unreachable!(),
+                    };
                     active.remove(name);
                     if valid {
                         checked.insert(name.clone(), depth);
@@ -93,19 +131,26 @@ impl TirType {
                     valid
                 }
                 TirType::Array(inner) | TirType::Option(inner) => {
-                    check(inner, layouts, active, checked, depth + 1)
+                    check(inner, layouts, enums, active, checked, depth + 1)
                 }
                 TirType::Tuple(elements) => elements
                     .iter()
-                    .all(|ty| check(ty, layouts, active, checked, depth + 1)),
+                    .all(|ty| check(ty, layouts, enums, active, checked, depth + 1)),
                 TirType::Result(ok, err) => {
-                    check(ok, layouts, active, checked, depth + 1)
-                        && check(err, layouts, active, checked, depth + 1)
+                    check(ok, layouts, enums, active, checked, depth + 1)
+                        && check(err, layouts, enums, active, checked, depth + 1)
                 }
                 _ => ty.is_owned_read_element(),
             }
         }
-        check(self, layouts, &mut HashSet::new(), &mut HashMap::new(), 0)
+        check(
+            self,
+            layouts,
+            enums,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            0,
+        )
     }
 }
 
@@ -237,5 +282,7 @@ pub struct TirFunction {
 pub struct TirModule {
     /// Concrete owned struct layouts required by non-owning read elements.
     pub owned_struct_layouts: OwnedStructLayouts,
+    /// Concrete owned enum payload layouts.
+    pub owned_enum_layouts: OwnedEnumLayouts,
     pub functions: Vec<TirFunction>,
 }

@@ -1896,3 +1896,84 @@ fn a4_1a2_vm_checks_concrete_struct_layout_before_copy() {
         );
     }
 }
+
+#[test]
+fn a4_1a2c_vm_enum_read_loan_checks_all_concrete_payloads() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            (
+                "Value".into(),
+                vec![Shape::Struct("Point".into()), Shape::String],
+            ),
+        ]
+        .into(),
+    );
+    let point = VmValue::Struct {
+        name: "Point".into(),
+        fields: vec![("x".into(), VmValue::Int64(42))],
+    };
+    let owned = VmValue::Enum(
+        "Choice".into(),
+        "Value".into(),
+        vec![point.clone(), VmValue::String("ok".into())],
+    );
+    let buffer = std::rc::Rc::new(vec![owned.clone()]);
+    assert_eq!(
+        run_function(&module, "observe", vec![VmValue::Array(buffer.clone())]).unwrap(),
+        owned
+    );
+    assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
+    let legacy = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(1)]),
+        start: 0,
+        end: 1,
+    };
+    for value in [
+        VmValue::Enum("Choice".into(), "Missing".into(), vec![]),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![point.clone()]),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![point, legacy]),
+        VmValue::Enum("Unknown".into(), "Empty".into(), vec![]),
+    ] {
+        let data = VmValue::Array(std::rc::Rc::new(vec![value]));
+        assert!(
+            matches!(run_function(&module, "observe", vec![data]), Err(VmError::Message(message)) if message.contains("not an explicitly owned value"))
+        );
+    }
+}
+
+#[test]
+fn a4_1a2c_vm_certified_constructor_checks_erased_argument() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [("Value".into(), vec![Shape::Int64])].into(),
+    );
+    let name = module.add_constant(BytecodeConstant::String("Choice".into()));
+    let variant = module.add_constant(BytecodeConstant::String("Value".into()));
+    let mut f = BytecodeFunction::new("make".into(), vec![BytecodeType::Any], BytecodeType::Any);
+    f.locals = f.params.clone();
+    f.max_stack = 1;
+    f.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::MakeEnum(name, variant, 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(f);
+    let good = VmValue::Int64(7);
+    assert_eq!(
+        run_function(&module, "make", vec![good.clone()]).unwrap(),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![good])
+    );
+    assert!(
+        matches!(run_function(&module, "make", vec![VmValue::String("bad".into())]), Err(VmError::Message(message)) if message.contains("invalid certified enum payload"))
+    );
+}

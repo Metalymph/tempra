@@ -7,7 +7,9 @@ use tempra_bytecode::bytecode::BytecodeModule;
 use tempra_bytecode::constant::BytecodeConstant;
 use tempra_bytecode::function::{BytecodeSignature, BytecodeType, FunctionId, SignatureId};
 use tempra_bytecode::opcode::BytecodeInstr;
-use tempra_bytecode::owned_layout::{OwnedReadShape, OwnedStructLayouts, MAX_OWNED_LAYOUT_DEPTH};
+use tempra_bytecode::owned_layout::{
+    OwnedEnumLayouts, OwnedReadShape, OwnedStructLayouts, MAX_OWNED_LAYOUT_DEPTH,
+};
 use tempra_bytecode::verify::{local_value_is_live, verify_module};
 
 pub struct Frame {
@@ -1198,6 +1200,18 @@ impl<'a> Interpreter<'a> {
                         Some(tempra_bytecode::constant::BytecodeConstant::String(s)) => s.clone(),
                         _ => return Err(VmError::Message("Invalid variant name constant".into())),
                     };
+                    if self.module.owned_enum_layouts.contains_key(&enum_name)
+                        && !matches_owned_enum(
+                            &enum_name,
+                            &variant_name,
+                            &payloads,
+                            &self.module.owned_struct_layouts,
+                            &self.module.owned_enum_layouts,
+                            0,
+                        )
+                    {
+                        return Err(VmError::Message("invalid certified enum payload".into()));
+                    }
                     self.push(VmValue::Enum(enum_name, variant_name, payloads))?;
                 }
                 BytecodeInstr::Tag => {
@@ -1214,7 +1228,19 @@ impl<'a> Interpreter<'a> {
                         _ => return Err(VmError::Message("Invalid variant name constant".into())),
                     };
                     let val = self.pop()?;
-                    if let VmValue::Enum(_, variant, payloads) = val {
+                    if let VmValue::Enum(name, variant, payloads) = val {
+                        if self.module.owned_enum_layouts.contains_key(&name)
+                            && !matches_owned_enum(
+                                &name,
+                                &variant,
+                                &payloads,
+                                &self.module.owned_struct_layouts,
+                                &self.module.owned_enum_layouts,
+                                0,
+                            )
+                        {
+                            return Err(VmError::Message("invalid certified enum payload".into()));
+                        }
                         if variant != expected_variant {
                             return Err(VmError::WrongVariant {
                                 expected: expected_variant,
@@ -1283,6 +1309,7 @@ impl<'a> Interpreter<'a> {
                                     || !is_owned_read_element(
                                         value,
                                         &self.module.owned_struct_layouts,
+                                        &self.module.owned_enum_layouts,
                                     ))
                             {
                                 return Err(VmError::Message(
@@ -1991,20 +2018,31 @@ fn is_slice_scalar(value: &VmValue) -> bool {
 
 /// Check the actual value before copying it out of a frame loan. Erased Any
 /// values are untrusted: nominal elements require a complete certified layout.
-fn is_owned_read_element(value: &VmValue, layouts: &OwnedStructLayouts) -> bool {
+fn is_owned_read_element(
+    value: &VmValue,
+    layouts: &OwnedStructLayouts,
+    enums: &OwnedEnumLayouts,
+) -> bool {
     match value {
         VmValue::Unit | VmValue::String(_) => true,
-        VmValue::Array(values) => values.iter().all(|v| is_owned_read_element(v, layouts)),
-        VmValue::Tuple(values) => values.iter().all(|v| is_owned_read_element(v, layouts)),
+        VmValue::Array(values) => values
+            .iter()
+            .all(|v| is_owned_read_element(v, layouts, enums)),
+        VmValue::Tuple(values) => values
+            .iter()
+            .all(|v| is_owned_read_element(v, layouts, enums)),
         VmValue::Enum(name, variant, values) => {
             let valid_variant = match (name.as_str(), variant.as_str()) {
                 ("Option", "None") => values.is_empty(),
                 ("Option", "Some") | ("Result", "Ok" | "Err") => values.len() == 1,
-                _ => false,
+                _ => return matches_owned_enum(name, variant, values, layouts, enums, 0),
             };
-            valid_variant && values.iter().all(|v| is_owned_read_element(v, layouts))
+            valid_variant
+                && values
+                    .iter()
+                    .all(|v| is_owned_read_element(v, layouts, enums))
         }
-        VmValue::Struct { name, fields } => matches_owned_struct(name, fields, layouts, 0),
+        VmValue::Struct { name, fields } => matches_owned_struct(name, fields, layouts, enums, 0),
         _ => is_slice_scalar(value),
     }
 }
@@ -2013,6 +2051,7 @@ fn matches_owned_struct(
     name: &str,
     fields: &[(String, VmValue)],
     layouts: &OwnedStructLayouts,
+    enums: &OwnedEnumLayouts,
     depth: usize,
 ) -> bool {
     if depth >= MAX_OWNED_LAYOUT_DEPTH {
@@ -2029,14 +2068,37 @@ fn matches_owned_struct(
         let Some((_, value)) = matching.next() else {
             return false;
         };
-        matching.next().is_none() && matches_owned_shape(value, shape, layouts, depth + 1)
+        matching.next().is_none() && matches_owned_shape(value, shape, layouts, enums, depth + 1)
     })
+}
+
+fn matches_owned_enum(
+    name: &str,
+    variant: &str,
+    values: &[VmValue],
+    layouts: &OwnedStructLayouts,
+    enums: &OwnedEnumLayouts,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_OWNED_LAYOUT_DEPTH {
+        return false;
+    }
+    enums
+        .get(name)
+        .and_then(|variants| variants.get(variant))
+        .is_some_and(|payloads| {
+            values.len() == payloads.len()
+                && values.iter().zip(payloads).all(|(value, shape)| {
+                    matches_owned_shape(value, shape, layouts, enums, depth + 1)
+                })
+        })
 }
 
 fn matches_owned_shape(
     value: &VmValue,
     shape: &OwnedReadShape,
     layouts: &OwnedStructLayouts,
+    enums: &OwnedEnumLayouts,
     depth: usize,
 ) -> bool {
     use OwnedReadShape as Shape;
@@ -2053,30 +2115,33 @@ fn matches_owned_shape(
         | (VmValue::String(_), Shape::String) => true,
         (VmValue::Array(values), Shape::Array(inner)) => values
             .iter()
-            .all(|v| matches_owned_shape(v, inner, layouts, depth + 1)),
+            .all(|v| matches_owned_shape(v, inner, layouts, enums, depth + 1)),
         (VmValue::Tuple(values), Shape::Tuple(elements)) => {
             values.len() == elements.len()
                 && values
                     .iter()
                     .zip(elements)
-                    .all(|(v, ty)| matches_owned_shape(v, ty, layouts, depth + 1))
+                    .all(|(v, ty)| matches_owned_shape(v, ty, layouts, enums, depth + 1))
         }
         (VmValue::Enum(name, variant, values), Shape::Option(inner)) if name == "Option" => {
             match (variant.as_str(), values.as_slice()) {
                 ("None", []) => true,
-                ("Some", [value]) => matches_owned_shape(value, inner, layouts, depth + 1),
+                ("Some", [value]) => matches_owned_shape(value, inner, layouts, enums, depth + 1),
                 _ => false,
             }
         }
         (VmValue::Enum(name, variant, values), Shape::Result(ok, err)) if name == "Result" => {
             match (variant.as_str(), values.as_slice()) {
-                ("Ok", [value]) => matches_owned_shape(value, ok, layouts, depth + 1),
-                ("Err", [value]) => matches_owned_shape(value, err, layouts, depth + 1),
+                ("Ok", [value]) => matches_owned_shape(value, ok, layouts, enums, depth + 1),
+                ("Err", [value]) => matches_owned_shape(value, err, layouts, enums, depth + 1),
                 _ => false,
             }
         }
         (VmValue::Struct { name, fields }, Shape::Struct(expected)) if name == expected => {
-            matches_owned_struct(name, fields, layouts, depth)
+            matches_owned_struct(name, fields, layouts, enums, depth)
+        }
+        (VmValue::Enum(name, variant, values), Shape::Enum(expected)) if name == expected => {
+            matches_owned_enum(name, variant, values, layouts, enums, depth)
         }
         _ => false,
     }

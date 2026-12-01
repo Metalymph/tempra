@@ -64,7 +64,7 @@ impl From<crate::verify::BytecodeVerifyError> for BytecodeSerializeError {
 
 const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
-const FORMAT_VERSION: u32 = 14;
+const FORMAT_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -217,6 +217,18 @@ pub fn encode_artifact(
             write_owned_shape(&mut buf, shape, 0)?;
         }
     }
+    write_u32(&mut buf, artifact.module.owned_enum_layouts.len() as u32)?;
+    for (name, variants) in &artifact.module.owned_enum_layouts {
+        write_string(&mut buf, name)?;
+        write_u32(&mut buf, variants.len() as u32)?;
+        for (variant, payloads) in variants {
+            write_string(&mut buf, variant)?;
+            write_u32(&mut buf, payloads.len() as u32)?;
+            for shape in payloads {
+                write_owned_shape(&mut buf, shape, 0)?;
+            }
+        }
+    }
     Ok(buf)
 }
 
@@ -241,6 +253,7 @@ fn write_owned_shape(w: &mut impl Write, shape: &OwnedReadShape, depth: usize) -
         Option(_) => 9,
         Result(_, _) => 10,
         Struct(_) => 11,
+        Enum(_) => 12,
     };
     w.write_all(&[tag])?;
     match shape {
@@ -255,7 +268,7 @@ fn write_owned_shape(w: &mut impl Write, shape: &OwnedReadShape, depth: usize) -
             write_owned_shape(w, ok, depth + 1)?;
             write_owned_shape(w, err, depth + 1)?;
         }
-        Struct(name) => write_string(w, name)?,
+        Struct(name) | Enum(name) => write_string(w, name)?,
         _ => {}
     }
     Ok(())
@@ -604,6 +617,28 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
         }
     }
 
+    for _ in 0..read_u32(&mut cursor)? {
+        let name = read_layout_name(&mut cursor)?;
+        let mut variants = std::collections::BTreeMap::new();
+        for _ in 0..read_u32(&mut cursor)? {
+            let variant = read_layout_name(&mut cursor)?;
+            let mut payloads = Vec::new();
+            for _ in 0..read_u32(&mut cursor)? {
+                payloads.push(read_owned_shape(&mut cursor, 0)?);
+            }
+            if variants.insert(variant, payloads).is_some() {
+                return Err(BytecodeSerializeError::Message(
+                    "duplicate owned enum variant".into(),
+                ));
+            }
+        }
+        if module.owned_enum_layouts.insert(name, variants).is_some() {
+            return Err(BytecodeSerializeError::Message(
+                "duplicate owned enum name".into(),
+            ));
+        }
+    }
+
     // Check trailing bytes
     if cursor.position() < bytes.len() as u64 {
         return Err(BytecodeSerializeError::TrailingBytes);
@@ -691,6 +726,7 @@ fn read_owned_shape(
             Box::new(read_owned_shape(r, depth + 1)?),
         ),
         11 => Shape::Struct(read_layout_name(r)?),
+        12 => Shape::Enum(read_layout_name(r)?),
         _ => return Err(BytecodeSerializeError::InvalidTag),
     })
 }

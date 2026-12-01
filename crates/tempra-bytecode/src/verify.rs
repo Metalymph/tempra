@@ -97,9 +97,12 @@ fn verify_callable_type(
 }
 
 pub fn verify_module(module: &BytecodeModule) -> Result<(), BytecodeVerifyError> {
-    if !crate::owned_layout::validate_owned_layouts(&module.owned_struct_layouts) {
+    if !crate::owned_layout::validate_nominal_layouts(
+        &module.owned_struct_layouts,
+        &module.owned_enum_layouts,
+    ) {
         return Err(BytecodeVerifyError::Message(
-            "invalid certified owned struct layout".into(),
+            "invalid certified owned struct layout or enum layout".into(),
         ));
     }
     for signature in &module.signatures {
@@ -635,11 +638,61 @@ pub fn verify_function_direct(
                         state.stack.push(target.ret);
                     }
                 }
-                BytecodeInstr::MakeEnum(_, _, count) => {
-                    for _ in 0..count {
-                        state.pop_ty()?; // pop payloads
+                BytecodeInstr::MakeEnum(name_id, variant_id, count) => {
+                    use crate::constant::BytecodeConstant;
+                    use crate::owned_layout::OwnedReadShape as Shape;
+                    let name = match module.constants.get(name_id.0 as usize) {
+                        Some(BytecodeConstant::String(name)) => name,
+                        _ => {
+                            return Err(BytecodeVerifyError::Message(
+                                "invalid enum name constant".into(),
+                            ))
+                        }
+                    };
+                    let variant = match module.constants.get(variant_id.0 as usize) {
+                        Some(BytecodeConstant::String(variant)) => variant,
+                        _ => {
+                            return Err(BytecodeVerifyError::Message(
+                                "invalid enum variant constant".into(),
+                            ))
+                        }
+                    };
+                    if let Some(variants) = module.owned_enum_layouts.get(name) {
+                        let payloads = variants.get(variant).filter(|p| p.len() == usize::from(count))
+                            .ok_or_else(|| BytecodeVerifyError::Message("certified enum construction must match its variant payload layout".into()))?;
+                        for shape in payloads.iter().rev() {
+                            let expected = match shape {
+                                Shape::Unit => BytecodeType::Unit,
+                                Shape::Bool => BytecodeType::Bool,
+                                Shape::Int64 => BytecodeType::Int64,
+                                Shape::UInt64 => BytecodeType::UInt64,
+                                Shape::UInt8 => BytecodeType::UInt8,
+                                Shape::Float64 => BytecodeType::Float64,
+                                Shape::String => BytecodeType::String,
+                                _ => BytecodeType::Any,
+                            };
+                            let found = state.pop_ty()?;
+                            if matches!(
+                                found,
+                                BytecodeType::ReadSlice
+                                    | BytecodeType::ExclusiveSlice
+                                    | BytecodeType::Callable(_)
+                            ) || (expected != BytecodeType::Any
+                                && found != BytecodeType::Any
+                                && expected != found)
+                            {
+                                return Err(BytecodeVerifyError::StackTypeMismatch {
+                                    expected,
+                                    found,
+                                });
+                            }
+                        }
+                    } else {
+                        for _ in 0..count {
+                            state.pop_ty()?;
+                        }
                     }
-                    state.stack.push(BytecodeType::Any); // pushes Any or Enum
+                    state.stack.push(BytecodeType::Any);
                 }
                 BytecodeInstr::Tag => {
                     let found = state.pop_ty()?;

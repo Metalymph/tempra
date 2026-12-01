@@ -96,11 +96,13 @@ pub(crate) fn analyze_tir_module_instrumented(
     bindings: ContractBindings,
     timings: &mut Option<&mut CompilationTimings>,
 ) -> Result<AnalyzedTir, DriverError> {
-    measure(timings, Phase::TirVerify, || {
-        tempra_tir::verifier::verify_module(&module).map_err(DriverError::TirVerificationError)
+    let verified = measure(timings, Phase::TirVerify, || {
+        tempra_tir::verifier::verify_module_with_types(&module)
+            .map_err(DriverError::TirVerificationError)
     })?;
     let capabilities = measure(timings, Phase::EffectsAnalysis, || {
-        tempra_effects::analyze(&module).map_err(DriverError::CapabilityAnalysisError)
+        tempra_effects::analyze_with_verified_types(&module, &verified)
+            .map_err(DriverError::CapabilityAnalysisError)
     })?;
     Ok(AnalyzedTir {
         module,
@@ -172,6 +174,66 @@ mod tests {
                     actual: TirType::Bool
                 }
             )),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a4_1a2c_f01_verified_enum_field_unwrap_enforces_deny_alloc() {
+        use tempra_effects::{Capability, CapabilitySet, DirectCapabilitySource};
+        use tempra_span::Span;
+        use tempra_tir::ir::TirKey;
+
+        let mut builder = ModuleBuilder::new();
+        builder.module.owned_enum_layouts.insert(
+            "Choice".into(),
+            [("Value".into(), vec![TirType::String])].into(),
+        );
+        builder.module.owned_struct_layouts.insert(
+            "Container".into(),
+            [("choice".into(), TirType::Enum("Choice".into()))].into(),
+        );
+        let mut f = builder.new_function("project", TirType::String);
+        let parameter = f.add_param(TirType::Struct("Container".into()));
+        let block = f.new_block();
+        f.set_current_block(block);
+        let field = f
+            .build_get(parameter, TirKey::Field("choice".into()))
+            .unwrap();
+        let payload = f.build_unwrap(field, "Value".into(), 0).unwrap();
+        f.build_ret(Some(payload)).unwrap();
+        let f = f.build();
+        let id = f.id;
+        builder.add_function(f);
+
+        let mut analyzed =
+            analyze_tir_module_instrumented(builder.module, ContractBindings::default(), &mut None)
+                .unwrap();
+        analyzed.contracts.push((
+            id,
+            FunctionCapabilityContract {
+                explicit_denied: CapabilitySet::singleton(Capability::Alloc),
+                denied: CapabilitySet::singleton(Capability::Alloc),
+                specialized_denied: Vec::new(),
+                declaration_span: Span::new(0, 1),
+                attribute_spans: vec![Span::new(0, 1)],
+                pure_span: None,
+                source: crate::ContractSource::InMemory,
+            },
+        ));
+        match enforce_analyzed_tir(&analyzed).unwrap_err() {
+            DriverError::CapabilityContractViolations(violations) => {
+                assert_eq!(violations.len(), 1);
+                let violation = &violations[0];
+                assert_eq!(violation.function, id);
+                assert_eq!(violation.capability, Capability::Alloc);
+                assert_eq!(
+                    violation.witness.origin.source,
+                    DirectCapabilitySource::Unwrap
+                );
+                assert_eq!(violation.witness.origin.location.instruction_index, 1);
+                assert!(violation.witness.calls.is_empty());
+            }
             other => panic!("unexpected error: {other:?}"),
         }
     }

@@ -135,6 +135,7 @@ fn module(functions: Vec<TirFunction>) -> TirModule {
     TirModule {
         functions,
         owned_struct_layouts: Default::default(),
+        owned_enum_layouts: Default::default(),
     }
 }
 
@@ -211,12 +212,13 @@ fn discovers_every_initial_tir_capability_mapping() {
     let analysis = analyze(&module(vec![function(0, "all_direct", instructions)])).unwrap();
     let origins = analysis.direct_origins();
 
-    assert_eq!(origins.len(), 11);
+    assert_eq!(origins.len(), 12);
     let expected = [
         (Capability::Alloc, DirectCapabilitySource::StringConstant),
         (Capability::Alloc, DirectCapabilitySource::Make),
         (Capability::Alloc, DirectCapabilitySource::MakeStruct),
         (Capability::Panic, DirectCapabilitySource::Division),
+        (Capability::Alloc, DirectCapabilitySource::Unwrap),
         (Capability::Panic, DirectCapabilitySource::Unwrap),
         (Capability::Panic, DirectCapabilitySource::ConstantIndexGet),
         (Capability::Alloc, DirectCapabilitySource::DynamicIndexGet),
@@ -230,7 +232,7 @@ fn discovers_every_initial_tir_capability_mapping() {
         assert_eq!(origins[index].source, source);
         assert_eq!(
             origins[index].location.instruction_index,
-            if index > 6 { index - 1 } else { index }
+            [0, 1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9][index]
         );
     }
 
@@ -3058,4 +3060,196 @@ fn extern_callable_parameter_cannot_hide_callback_effects() {
             ..
         }
     ));
+}
+
+fn enum_projection_module(function: TirFunction) -> TirModule {
+    let mut m = module(vec![function]);
+    m.owned_enum_layouts.insert(
+        "Choice".into(),
+        [("Value".into(), vec![TirType::String])].into(),
+    );
+    m
+}
+
+// Check individual origins, not only the summary: another allocating operation
+// (for example GetIndex) must not accidentally mask a missing Unwrap effect.
+fn assert_verified_unwrap_origins(m: &TirModule, expected: &[(usize, Capability)]) {
+    let verified = tempra_tir::verifier::verify_module_with_types(m).unwrap();
+    let analysis = crate::analyze_with_verified_types(m, &verified).unwrap();
+    assert_eq!(analyze(m).unwrap(), analysis);
+    let origins: Vec<_> = analysis
+        .direct_origins()
+        .iter()
+        .filter(|origin| origin.source == DirectCapabilitySource::Unwrap)
+        .map(|origin| (origin.location.instruction_index, origin.capability))
+        .collect();
+    assert_eq!(origins.as_slice(), expected);
+}
+
+#[test]
+fn a4_1a2c_nominal_enum_unwrap_classifies_copy_and_panic() {
+    let mut f = function(
+        0,
+        "project",
+        vec![TirInstr::Unwrap(
+            TirValueId(1),
+            TirValueId(0),
+            "Value".into(),
+            0,
+        )],
+    );
+    f.params
+        .push((TirValueId(0), TirType::Enum("Choice".into())));
+    assert_verified_unwrap_origins(
+        &enum_projection_module(f),
+        &[(0, Capability::Alloc), (0, Capability::Panic)],
+    );
+}
+
+#[test]
+fn a4_1a2c_f01_enum_after_struct_projection() {
+    let mut f = function(
+        0,
+        "project_field",
+        vec![
+            TirInstr::Get(TirValueId(1), TirValueId(0), TirKey::Field("choice".into())),
+            TirInstr::Unwrap(TirValueId(2), TirValueId(1), "Value".into(), 0),
+        ],
+    );
+    f.params
+        .push((TirValueId(0), TirType::Struct("Container".into())));
+    let mut m = enum_projection_module(f);
+    m.owned_struct_layouts.insert(
+        "Container".into(),
+        [("choice".into(), TirType::Enum("Choice".into()))].into(),
+    );
+    assert_verified_unwrap_origins(&m, &[(1, Capability::Alloc), (1, Capability::Panic)]);
+}
+
+#[test]
+fn a4_1a2c_f01_nested_nominal_enum_projections() {
+    let mut f = function(
+        0,
+        "nested",
+        vec![
+            TirInstr::Unwrap(TirValueId(1), TirValueId(0), "Wrap".into(), 0),
+            TirInstr::Unwrap(TirValueId(2), TirValueId(1), "Value".into(), 0),
+        ],
+    );
+    f.params
+        .push((TirValueId(0), TirType::Enum("Outer".into())));
+    let mut m = enum_projection_module(f);
+    m.owned_enum_layouts.insert(
+        "Outer".into(),
+        [("Wrap".into(), vec![TirType::Enum("Choice".into())])].into(),
+    );
+    assert_verified_unwrap_origins(
+        &m,
+        &[
+            (0, Capability::Alloc),
+            (0, Capability::Panic),
+            (1, Capability::Alloc),
+            (1, Capability::Panic),
+        ],
+    );
+}
+
+#[test]
+fn a4_1a2c_f01_enum_after_get_index() {
+    let mut f = function(
+        0,
+        "indexed",
+        vec![
+            int_const(1, 0),
+            TirInstr::GetIndex(TirValueId(2), TirValueId(0), TirValueId(1)),
+            TirInstr::Unwrap(TirValueId(3), TirValueId(2), "Value".into(), 0),
+        ],
+    );
+    f.params.push((
+        TirValueId(0),
+        TirType::Array(Box::new(TirType::Enum("Choice".into()))),
+    ));
+    assert_verified_unwrap_origins(
+        &enum_projection_module(f),
+        &[(2, Capability::Alloc), (2, Capability::Panic)],
+    );
+}
+
+#[test]
+fn a4_1a2c_f01_builtin_projection_contract_is_preserved() {
+    let option = TirType::Option(Box::new(TirType::Int64));
+    let result = TirType::Result(Box::new(TirType::Int64), Box::new(TirType::String));
+    let mut f = function(
+        0,
+        "builtin",
+        vec![
+            TirInstr::Unwrap(TirValueId(2), TirValueId(0), "Some".into(), 0),
+            TirInstr::Get(TirValueId(4), TirValueId(1), TirKey::Field("result".into())),
+            TirInstr::Unwrap(TirValueId(5), TirValueId(4), "Ok".into(), 0),
+            TirInstr::Unwrap(TirValueId(6), TirValueId(4), "Err".into(), 0),
+        ],
+    );
+    f.params.push((TirValueId(0), option));
+    f.params
+        .push((TirValueId(1), TirType::Struct("Container".into())));
+    let mut m = module(vec![f]);
+    m.owned_struct_layouts
+        .insert("Container".into(), [("result".into(), result)].into());
+    assert_verified_unwrap_origins(
+        &m,
+        &[
+            (0, Capability::Panic),
+            (2, Capability::Panic),
+            (3, Capability::Panic),
+        ],
+    );
+}
+
+#[test]
+fn a4_1a2c_f01_verified_but_unknown_projection_is_conservative() {
+    let mut f = function(
+        0,
+        "unknown",
+        vec![
+            int_const(1, 0),
+            TirInstr::GetIndex(TirValueId(2), TirValueId(0), TirValueId(1)),
+            TirInstr::Unwrap(TirValueId(3), TirValueId(2), "Some".into(), 0),
+        ],
+    );
+    // A dynamic tuple index has no single resolved TIR result type.
+    f.params.push((
+        TirValueId(0),
+        TirType::Tuple(vec![
+            TirType::Option(Box::new(TirType::Int64)),
+            TirType::Enum("Choice".into()),
+        ]),
+    ));
+    let m = enum_projection_module(f);
+    let verified = tempra_tir::verifier::verify_module_with_types(&m).unwrap();
+    assert!(!verified.functions[&TirFunctionId(0)].contains_key(&TirValueId(2)));
+    assert_verified_unwrap_origins(&m, &[(2, Capability::Alloc), (2, Capability::Panic)]);
+}
+
+#[test]
+fn a4_1a2c_f01_failed_verification_cannot_grant_builtin_exception() {
+    let mut f = function(
+        0,
+        "unverified_builtin",
+        vec![
+            TirInstr::Unwrap(TirValueId(1), TirValueId(0), "Some".into(), 0),
+            TirInstr::Add(TirValueId(2), TirValueId(10), TirValueId(11)),
+        ],
+    );
+    f.params
+        .push((TirValueId(0), TirType::Option(Box::new(TirType::Int64))));
+    let m = module(vec![f]);
+    assert!(tempra_tir::verifier::verify_module_with_types(&m).is_err());
+    let analysis = analyze(&m).unwrap();
+    let origins: Vec<_> = analysis
+        .direct_origins()
+        .iter()
+        .filter(|origin| origin.source == DirectCapabilitySource::Unwrap)
+        .map(|origin| origin.capability)
+        .collect();
+    assert_eq!(origins, vec![Capability::Alloc, Capability::Panic]);
 }

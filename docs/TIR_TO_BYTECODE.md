@@ -318,3 +318,22 @@ is not an ownership proof: source provenance is retained and lowering does not
 publish the uncertified layout. Existing uncertified slicing paths remain
 until their separate removal gate. This is a local certification bound, not
 a global resource limit for all compiler phases.
+
+### Owned enum artifact layouts (A4.1a.2c.1)
+
+Concrete enum names reference a canonical map of variant names to ordered
+payload types. The same nominal closure traversal as structs rejects unknown
+references, mixed nominal cycles, borrowed types and reserved enum names
+`Option`/`Result`. TIR Make checks variant, arity and payload types; Unwrap
+resolves the selected payload type. Bytecode lowering preserves the nominal
+name instead of the previous fallback `Enum`. Format 15 retains both tables.
+Known constructor payload mismatches are rejected by the bytecode verifier;
+erased values are dynamically checked before construction and read extraction.
+Nominal Unwrap is conservatively Alloc + Panic. F01 classifies payload
+projections using the exact module's verified TIR value types, including types
+resolved through field access, nested Unwrap and indexing. Only a verified
+builtin Option/Result operand retains the existing Panic-only contract; absent
+type facts conservatively require Alloc + Panic. The driver reuses the result
+of its existing TIR verification phase. Other opcode classifications and the
+legacy builtin effect contract are unchanged. Source lowering and general
+nominal identity validation for erased ABI values are not enabled by this gate.

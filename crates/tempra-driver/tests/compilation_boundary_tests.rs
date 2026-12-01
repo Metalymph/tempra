@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-24");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-25");
 
 struct CacheGuard {
     path: PathBuf,
@@ -851,5 +851,48 @@ fn a4_1a2b_generic_layout_keys_survive_verified_roundtrip() {
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::String("ok".into())
+    );
+}
+
+#[test]
+fn a4_1a2c_typed_enum_read_loan_artifact_roundtrip_executes() {
+    use tempra_tir::builder::ModuleBuilder;
+    use tempra_tir::ir::{TirConst, TirType};
+    let mut module = ModuleBuilder::new();
+    let choice = TirType::Enum("Choice".into());
+    module.module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            ("Value".into(), vec![TirType::Int64]),
+        ]
+        .into(),
+    );
+    let mut f = module.new_function("main", TirType::Int64);
+    let block = f.new_block();
+    f.set_current_block(block);
+    let value = f.build_const(TirConst::Int64(42)).unwrap();
+    let tagged = f
+        .build_make(choice.clone(), Some("Value".into()), vec![value])
+        .unwrap();
+    let array_ty = TirType::Array(Box::new(choice));
+    let array = f.build_make(array_ty.clone(), None, vec![tagged]).unwrap();
+    let owner = f.build_slot(array_ty.clone(), Some("owner")).unwrap();
+    f.build_store(owner, array).unwrap();
+    let view = f.build_borrow_read_array(owner).unwrap();
+    let zero = f.build_const(TirConst::Int64(0)).unwrap();
+    let copied = f.build_get_index(view, zero).unwrap();
+    // The copy survives replacement of the original owner after last-use.
+    let empty = f.build_make(array_ty, None, vec![]).unwrap();
+    f.build_store(owner, empty).unwrap();
+    let result = f.build_unwrap(copied, "Value".into(), 0).unwrap();
+    f.build_ret(Some(result)).unwrap();
+    module.add_function(f.build());
+    let bytecode = tempra_bytecode_lower::lower_tir_module(&module.module).unwrap();
+    let encoded = tempra_bytecode::serialize::encode_module(&bytecode).unwrap();
+    let artifact = tempra_bytecode::serialize::decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&artifact.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
     );
 }

@@ -13,6 +13,9 @@ pub fn format_tir_module(module: &TirModule) -> String {
                 .join(", ")
         ));
     }
+    for (name, variants) in &module.owned_enum_layouts {
+        out.push_str(&format!("owned enum {name} {{ {variants:?} }}\n"));
+    }
     for func in &module.functions {
         out.push_str(&format_tir_function(func));
         out.push('\n');

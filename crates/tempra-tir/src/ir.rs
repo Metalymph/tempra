@@ -34,6 +34,15 @@ pub enum TirType {
 }
 
 impl TirType {
+    /// Element types certified for direct exclusive slice loans.
+    /// Aggregate and whole-place generalization are independent gates.
+    pub fn is_exclusive_slice_element(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool | Self::Int64 | Self::UInt64 | Self::UInt8 | Self::Float64 | Self::String
+        )
+    }
+
     /// Whether a value has a fully explicit, owned, duplicable shape for
     /// read-loan element extraction. Nominal layouts, callables and views
     /// require separate ownership contracts and are deliberately excluded.

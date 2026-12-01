@@ -1292,6 +1292,9 @@ fn vm_exclusive_slice_module() -> BytecodeModule {
         BytecodeType::Unit,
     );
     mutate.inout_params = vec![true];
+    mutate
+        .exclusive_slice_elements
+        .insert(0, tempra_bytecode::owned_layout::OwnedReadShape::Int64);
     mutate.locals = mutate.params.clone();
     mutate.max_stack = 2;
     mutate.code = vec![
@@ -1513,6 +1516,9 @@ fn a3_2b1_vm_downgrade_module() -> BytecodeModule {
         BytecodeType::ReadSlice,
     );
     normalize.inout_params[0] = true;
+    normalize
+        .exclusive_slice_elements
+        .insert(0, tempra_bytecode::owned_layout::OwnedReadShape::Int64);
     normalize.return_borrow = Some(0);
     normalize.locals = normalize.params.clone();
     normalize.max_stack = 2;
@@ -1532,6 +1538,9 @@ fn a3_2b1_vm_downgrade_module() -> BytecodeModule {
         BytecodeType::Unit,
     );
     overwrite.inout_params[0] = true;
+    overwrite
+        .exclusive_slice_elements
+        .insert(0, tempra_bytecode::owned_layout::OwnedReadShape::Int64);
     overwrite.locals = overwrite.params.clone();
     overwrite.max_stack = 2;
     overwrite.code = vec![
@@ -1652,6 +1661,7 @@ fn a3_2b1_vm_rejects_forged_host_read_loan() {
         local_id: LocalId(0),
         mutable: false,
         range: Some((0, 1)),
+        element: None,
     });
     let error = run_function(&module, "observe", vec![forged]).unwrap_err();
     assert!(error
@@ -1814,6 +1824,7 @@ fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
         local_id: LocalId(0),
         mutable: false,
         range: None,
+        element: None,
     });
     for value in [
         legacy_slice.clone(),
@@ -1975,5 +1986,110 @@ fn a4_1a2c_vm_certified_constructor_checks_erased_argument() {
     );
     assert!(
         matches!(run_function(&module, "make", vec![VmValue::String("bad".into())]), Err(VmError::Message(message)) if message.contains("invalid certified enum payload"))
+    );
+}
+
+#[test]
+fn a4_1b1_erased_array_interval_must_match_element_contract() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let two = module.add_constant(BytecodeConstant::Int64(2));
+    let mut target = BytecodeFunction::new(
+        "observe".into(),
+        vec![BytecodeType::ExclusiveSlice],
+        BytecodeType::Unit,
+    );
+    target.inout_params[0] = true;
+    target.exclusive_slice_elements.insert(0, Shape::String);
+    target.locals = target.params.clone();
+    target.code = vec![BytecodeInstr::Return];
+    let id = module.add_function(target);
+    let mut main =
+        BytecodeFunction::new("main".into(), vec![BytecodeType::Any], BytecodeType::Unit);
+    // A by-value parameter cannot be a borrowed source under the
+    // current frame contract. Initialize an owned local exactly once.
+    main.locals = vec![BytecodeType::Any, BytecodeType::Any];
+    main.max_stack = 2;
+    main.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(two),
+        BytecodeInstr::BorrowSliceMut(LocalId(1)),
+        BytecodeInstr::Call(id, 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(main);
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let owned = |values| VmValue::Array(std::rc::Rc::new(values));
+    assert_eq!(
+        run_function(
+            &module,
+            "main",
+            vec![owned(vec![
+                VmValue::String("a".into()),
+                VmValue::String("b".into())
+            ])]
+        )
+        .unwrap(),
+        VmValue::Unit
+    );
+    // A callee which does not read or write still requires the correct shape.
+    let error = run_function(
+        &module,
+        "main",
+        vec![owned(vec![VmValue::String("a".into()), VmValue::Int64(2)])],
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("source violates element contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b1_erased_store_cannot_change_string_element_type() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = vm_exclusive_slice_module();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let text = module.add_constant(BytecodeConstant::String("original".into()));
+    let wrong = module.add_constant(BytecodeConstant::Int64(9));
+    let target = &mut module.functions[0];
+    target.exclusive_slice_elements.insert(0, Shape::String);
+    target.max_stack = 3;
+    target.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(wrong),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::GetIndex,
+        BytecodeInstr::InoutSliceSet(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    let main = &mut module.functions[1];
+    main.ret = BytecodeType::Unit;
+    main.locals = vec![BytecodeType::Any];
+    main.max_stack = 2;
+    main.code = vec![
+        BytecodeInstr::ConstString(text),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        BytecodeInstr::Call(FunctionId(0), 1),
+        BytecodeInstr::Return,
+    ];
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let error = run_function(&module, "main", vec![]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("write violates element contract"),
+        "{error}"
     );
 }

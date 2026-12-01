@@ -64,7 +64,8 @@ impl From<crate::verify::BytecodeVerifyError> for BytecodeSerializeError {
 
 const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
-const FORMAT_VERSION: u32 = 15;
+// v16: exact exclusive-slice element contracts.
+const FORMAT_VERSION: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -183,6 +184,12 @@ pub fn encode_artifact(
         }
         for access in &f.inout_params {
             buf.write_all(&[u8::from(*access)])?;
+        }
+
+        write_u32(&mut buf, f.exclusive_slice_elements.len() as u32)?;
+        for (parameter, element) in &f.exclusive_slice_elements {
+            write_u32(&mut buf, *parameter)?;
+            write_owned_shape(&mut buf, element, 0)?;
         }
 
         write_type(&mut buf, &f.ret)?;
@@ -570,9 +577,29 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
             }
         }
 
+        let element_count = read_u32(&mut cursor)?;
+        if element_count > param_len {
+            return Err(BytecodeSerializeError::Message(
+                "exclusive slice element metadata exceeds function arity".into(),
+            ));
+        }
+        let mut exclusive_slice_elements = std::collections::BTreeMap::new();
+        for _ in 0..element_count {
+            let parameter = read_u32(&mut cursor)?;
+            let element = read_owned_shape(&mut cursor, 0)?;
+            if exclusive_slice_elements
+                .insert(parameter, element)
+                .is_some()
+            {
+                return Err(BytecodeSerializeError::Message(
+                    "duplicate exclusive slice element metadata".into(),
+                ));
+            }
+        }
         let ret = read_type(&mut cursor)?;
 
         let mut f = BytecodeFunction::new(name, params, ret);
+        f.exclusive_slice_elements = exclusive_slice_elements;
         f.inout_params = inout_params;
         let mut return_tag = [0u8; 1];
         cursor.read_exact(&mut return_tag)?;

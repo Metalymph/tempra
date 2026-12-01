@@ -170,7 +170,7 @@ fn exclusive_slice_element(func: &TirFunction, parameter: usize) -> Option<TirTy
         return None;
     }
     match &func.params.get(parameter)?.1 {
-        TirType::Slice(inner) if is_slice_scalar(inner) => Some((**inner).clone()),
+        TirType::Slice(inner) if inner.is_exclusive_slice_element() => Some((**inner).clone()),
         _ => None,
     }
 }
@@ -421,7 +421,7 @@ fn verify_function_inner(
                 TirInstr::BorrowSliceInout(res, source, start, end) => {
                     let element = match source {
                         TirSliceSource::Owner(slot) => match slot_types.get(slot) {
-                            Some(TirType::Array(inner)) if is_slice_scalar(inner) => {
+                            Some(TirType::Array(inner)) if inner.is_exclusive_slice_element() => {
                                 Some((**inner).clone())
                             }
                             _ => None,
@@ -1781,6 +1781,8 @@ fn verify_exclusive_call_borrows(
                 exclusive_slice_element(func, i).is_none()
             } else {
                 !is_slice_scalar(ty)
+                    && !(*ty == TirType::String
+                        && !func.inout_params.get(i).copied().unwrap_or(false))
             }
         })
     {
@@ -1788,6 +1790,7 @@ fn verify_exclusive_call_borrows(
     }
     if !slice_parameters.is_empty()
         && !is_slice_scalar(&func.return_type)
+        && func.return_type != TirType::String
         && func.return_type != TirType::Unit
         && !func.return_borrow.is_some_and(|index| {
             exclusive_slice_element(func, index)

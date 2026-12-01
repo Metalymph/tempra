@@ -638,6 +638,7 @@ impl<'a> Interpreter<'a> {
                                     local_id: local,
                                     mutable: false,
                                     range: None,
+                                    element: None,
                                 },
                                 buffer.len(),
                             )
@@ -681,13 +682,16 @@ impl<'a> Interpreter<'a> {
                     let value = self
                         .slice_owner(handle)?
                         .get(start + index)
-                        .cloned()
                         .ok_or(VmError::IndexOutOfBounds(index))?;
-                    if !is_slice_scalar(&value) {
+                    if !handle
+                        .element
+                        .is_some_and(|ty| matches_exclusive_element(value, ty))
+                    {
                         return Err(VmError::Message(
-                            "exclusive slice element is not a supported scalar".into(),
+                            "exclusive slice read violates element contract".into(),
                         ));
                     }
+                    let value = value.clone();
                     self.push(value)?;
                 }
                 BytecodeInstr::InoutSliceSet(local) => {
@@ -703,11 +707,12 @@ impl<'a> Interpreter<'a> {
                         .slice_owner(handle)?
                         .get(start + index)
                         .ok_or(VmError::IndexOutOfBounds(index))?;
-                    if !is_slice_scalar(&value)
-                        || std::mem::discriminant(existing) != std::mem::discriminant(&value)
-                    {
+                    if !handle.element.is_some_and(|ty| {
+                        matches_exclusive_element(existing, ty)
+                            && matches_exclusive_element(&value, ty)
+                    }) {
                         return Err(VmError::Message(
-                            "exclusive slice write requires matching scalar element type".into(),
+                            "exclusive slice write violates element contract".into(),
                         ));
                     }
                     let owner = self
@@ -791,6 +796,7 @@ impl<'a> Interpreter<'a> {
                         local_id: local,
                         mutable: exclusive,
                         range: None,
+                        element: None,
                     }))?;
                 }
                 BytecodeInstr::MakeClosureRef(target_id, capture_count)
@@ -1053,8 +1059,8 @@ impl<'a> Interpreter<'a> {
                             .copied()
                             .unwrap_or(false)
                         {
-                            let raw = self.pop_raw()?;
-                            match &raw {
+                            let mut raw = self.pop_raw()?;
+                            match &mut raw {
                                 VmValue::BorrowedLocal(handle) if handle.mutable => {
                                     let key = (handle.owner_frame, handle.local_id.0);
                                     if handle.range.is_some()
@@ -1078,6 +1084,34 @@ impl<'a> Interpreter<'a> {
                                         ));
                                     }
                                     self.ensure_no_live_read_loan(key)?;
+                                    if let Some((start, end)) = handle.range {
+                                        let expected = target_func.exclusive_slice_elements
+                                            [&(i as u32)]
+                                            .exclusive_element_type()
+                                            .expect("exclusive element contract was verified");
+                                        if let Some(previous) = handle.element {
+                                            if previous != expected {
+                                                return Err(VmError::Message(
+                                                    "exclusive slice reborrow changes element contract".into(),
+                                                ));
+                                            }
+                                        } else {
+                                            // The original owner is erased Any at the artifact boundary.
+                                            // Certify only the actual borrowed interval, without copying.
+                                            let buffer = self.slice_owner(*handle)?;
+                                            if start > end
+                                                || end > buffer.len()
+                                                || !buffer[start..end]
+                                                    .iter()
+                                                    .all(|v| matches_exclusive_element(v, expected))
+                                            {
+                                                return Err(VmError::Message(
+                                                    "exclusive slice source violates element contract".into(),
+                                                ));
+                                            }
+                                            handle.element = Some(expected);
+                                        }
+                                    }
                                     if handle.owner_frame == caller_token {
                                         acquired_loans.push(key);
                                     }
@@ -1156,6 +1190,7 @@ impl<'a> Interpreter<'a> {
                             .ok_or_else(|| VmError::Message("missing source bounds".into()))?;
                         if source.owner_frame != handle.owner_frame
                             || source.local_id != handle.local_id
+                            || source.element != handle.element
                             || start < source_start
                             || end > source_end
                         {
@@ -1299,19 +1334,23 @@ impl<'a> Interpreter<'a> {
                                 return Err(VmError::IndexOutOfBounds(index));
                             }
                             let value = &buffer[start + index];
-                            // Keep the original scalar fast path. Non-scalar
-                            // values require an owned-shape check, and exclusive
-                            // owners remain restricted to scalar elements.
-                            if !is_slice_scalar(value)
-                                && (self
-                                    .exclusive_sources
-                                    .contains(&(handle.owner_frame, handle.local_id.0))
-                                    || !is_owned_read_element(
-                                        value,
-                                        &self.module.owned_struct_layouts,
-                                        &self.module.owned_enum_layouts,
-                                    ))
-                            {
+                            // A downgraded typed exclusive loan retains its
+                            // exact leaf contract even after the callee returns.
+                            // Ordinary read loans use the original owned-shape check.
+                            let valid = if let Some(element) = handle.element {
+                                matches_exclusive_element(value, element)
+                            } else {
+                                is_slice_scalar(value)
+                                    || (!self
+                                        .exclusive_sources
+                                        .contains(&(handle.owner_frame, handle.local_id.0))
+                                        && is_owned_read_element(
+                                            value,
+                                            &self.module.owned_struct_layouts,
+                                            &self.module.owned_enum_layouts,
+                                        ))
+                            };
+                            if !valid {
                                 return Err(VmError::Message(
                                     "frame read loan element is not an explicitly owned value"
                                         .into(),
@@ -1780,6 +1819,18 @@ impl<'a> Interpreter<'a> {
         let Some((start, end)) = handle.range else {
             return Err(VmError::Message("expected exclusive slice range".into()));
         };
+        let func = &self.module.functions[frame.function_id.0 as usize];
+        if handle.element.is_none()
+            || func
+                .exclusive_slice_elements
+                .get(&local.0)
+                .and_then(OwnedReadShape::exclusive_element_type)
+                != handle.element
+        {
+            return Err(VmError::Message(
+                "exclusive slice handle violates parameter element contract".into(),
+            ));
+        }
         if start > end || end > self.slice_owner(*handle)?.len() {
             return Err(VmError::Message(
                 "invalid exclusive slice owner bounds".into(),
@@ -1838,6 +1889,7 @@ impl<'a> Interpreter<'a> {
             local_id: local,
             mutable: true,
             range: Some((start, end)),
+            element: None,
         })
     }
 
@@ -2003,6 +2055,18 @@ pub fn run_function_with_resolver(
     let mut interp = Interpreter::with_options(module, options);
     interp.native_resolver = resolver;
     interp.run_function_id(FunctionId(id as u32), args)
+}
+
+fn matches_exclusive_element(value: &VmValue, element: BytecodeType) -> bool {
+    matches!(
+        (value, element),
+        (VmValue::Bool(_), BytecodeType::Bool)
+            | (VmValue::Int64(_), BytecodeType::Int64)
+            | (VmValue::UInt64(_), BytecodeType::UInt64)
+            | (VmValue::UInt8(_), BytecodeType::UInt8)
+            | (VmValue::Float64(_), BytecodeType::Float64)
+            | (VmValue::String(_), BytecodeType::String)
+    )
 }
 
 fn is_slice_scalar(value: &VmValue) -> bool {

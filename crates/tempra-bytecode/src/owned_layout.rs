@@ -19,6 +19,24 @@ pub enum OwnedReadShape {
     Enum(String),
 }
 
+impl OwnedReadShape {
+    /// Exact stack type for the currently supported exclusive-slice elements.
+    /// Aggregate certificates are representable on the wire, but are not yet
+    /// admitted by the exclusive access contract.
+    pub fn exclusive_element_type(&self) -> Option<crate::function::BytecodeType> {
+        use crate::function::BytecodeType as Type;
+        Some(match self {
+            Self::Bool => Type::Bool,
+            Self::Int64 => Type::Int64,
+            Self::UInt64 => Type::UInt64,
+            Self::UInt8 => Type::UInt8,
+            Self::Float64 => Type::Float64,
+            Self::String => Type::String,
+            _ => return None,
+        })
+    }
+}
+
 /// Canonically ordered concrete nominal fields. Names reference this table.
 pub type OwnedStructLayouts = BTreeMap<String, BTreeMap<String, OwnedReadShape>>;
 

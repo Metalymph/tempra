@@ -964,3 +964,19 @@ Concrete expected-type constructor resolution is retained; generic callable
 constructor bodies with unresolved arguments, recursive layouts, generalized
 ABI identity and the remaining P0.7/M5 gates remain open. Validation and final
 review are required before closing this increment.
+
+### A4.1b.1 — Typed exclusive slice leaf elements (candidate)
+
+First increment of exclusive loan generalization: persist exact owned element
+contracts for direct exclusive slice parameters using the existing shape codec;
+verify contracts and reborrow compatibility independently of source lowering.
+Extend the scalar slice path to String elements, including direct mutation,
+reborrow and read-only downgrade. Verify concrete erased intervals at the VM
+boundary and preserve allocation-sensitive effects and loan liveness.
+Semantic revision 28, format 16, existing opcode set unchanged. Aggregate
+exclusive elements and non-scalar whole-place loans remain open, as do A4.1b,
+P0.7 and M5. The existing single-write owner restriction also remains:
+sequential exclusive calls after a downgraded view's last use are in scope,
+but whole-owner reassignment after an exclusive slice borrow remains a known
+frontend/bytecode conformance gap to resolve in A4.1b/A4.3 before A4.5.
+This is a bounded implementation candidate, not a proof.

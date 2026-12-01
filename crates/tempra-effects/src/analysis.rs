@@ -802,7 +802,7 @@ fn analyze_impl(
                 };
 
                 if let Some((capabilities, source)) =
-                    classify_instruction(instruction, &value_types, verified_value_types)
+                    classify_instruction(instruction, function, &value_types, verified_value_types)
                 {
                     record_origin(
                         &mut states[state_index],
@@ -1139,6 +1139,7 @@ fn local_fact_order(fact: &LocalEffectFact) -> (usize, usize, usize, u8, u8) {
 
 fn classify_instruction(
     instruction: &TirInstr,
+    function: &TirFunction,
     value_types: &HashMap<TirValueId, TirType>,
     verified_value_types: Option<&HashMap<TirValueId, TirType>>,
 ) -> Option<(CapabilitySet, DirectCapabilitySource)> {
@@ -1245,8 +1246,18 @@ fn classify_instruction(
             }
             return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
         }
-        TirInstr::InoutSliceGet(_, _, _) => {
-            (Capability::Panic, DirectCapabilitySource::DynamicIndexGet)
+        TirInstr::InoutSliceGet(_, parameter, _) => {
+            // String extraction clones its owned storage; only known scalar
+            // elements retain the allocation-free read contract.
+            let non_allocating = function.params.get(*parameter).is_some_and(|(_, ty)| {
+                matches!(ty, TirType::Slice(inner) if matches!(inner.as_ref(),
+                    TirType::Bool | TirType::Int64 | TirType::UInt64 | TirType::UInt8 | TirType::Float64))
+            });
+            let mut capabilities = CapabilitySet::singleton(Capability::Panic);
+            if !non_allocating {
+                capabilities.insert(Capability::Alloc);
+            }
+            return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
         }
         TirInstr::BorrowSliceInout(_, _, _, _) | TirInstr::ReadInoutSlice(_, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)

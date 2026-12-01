@@ -427,7 +427,7 @@ pub fn verify_function_direct(
                     }
                     state.stack.push(BytecodeType::ExclusiveSlice);
                 }
-                BytecodeInstr::InoutSliceGet(_) => {
+                BytecodeInstr::InoutSliceGet(id) => {
                     let found = state.pop_ty()?;
                     if !matches!(found, BytecodeType::Int64 | BytecodeType::Any) {
                         return Err(BytecodeVerifyError::StackTypeMismatch {
@@ -435,22 +435,21 @@ pub fn verify_function_direct(
                             found,
                         });
                     }
-                    state.stack.push(BytecodeType::Any);
+                    let element = func.exclusive_slice_elements[&id.0]
+                        .exclusive_element_type()
+                        .expect("exclusive element contract was verified");
+                    state.stack.push(element);
                 }
-                BytecodeInstr::InoutSliceSet(_) => {
+                BytecodeInstr::InoutSliceSet(id) => {
                     let value = state.pop_ty()?;
-                    if !matches!(
-                        value,
-                        BytecodeType::Any
-                            | BytecodeType::Int64
-                            | BytecodeType::UInt64
-                            | BytecodeType::UInt8
-                            | BytecodeType::Float64
-                            | BytecodeType::Bool
-                    ) {
-                        return Err(BytecodeVerifyError::Unsupported(
-                            "exclusive slice write requires scalar value".into(),
-                        ));
+                    let expected = func.exclusive_slice_elements[&id.0]
+                        .exclusive_element_type()
+                        .expect("exclusive element contract was verified");
+                    if value != expected && value != BytecodeType::Any {
+                        return Err(BytecodeVerifyError::StackTypeMismatch {
+                            expected,
+                            found: value,
+                        });
                     }
                     let found = state.pop_ty()?;
                     if !matches!(found, BytecodeType::Int64 | BytecodeType::Any) {
@@ -1744,6 +1743,24 @@ fn verify_exclusive_slice_layout(
                 | BytecodeType::Float64
         )
     };
+    // A descriptor type is not an element certificate. Require exactly one
+    // supported owned-element contract per exclusive slice parameter before indexing this map.
+    if func
+        .exclusive_slice_elements
+        .iter()
+        .any(|(index, element)| {
+            func.params.get(*index as usize) != Some(&BytecodeType::ExclusiveSlice)
+                || element.exclusive_element_type().is_none()
+        })
+        || func.params.iter().enumerate().any(|(index, ty)| {
+            *ty == BytecodeType::ExclusiveSlice
+                && !func.exclusive_slice_elements.contains_key(&(index as u32))
+        })
+    {
+        return Err(BytecodeVerifyError::Unsupported(
+            "invalid exclusive slice element contract".into(),
+        ));
+    }
     if func.ret == BytecodeType::ExclusiveSlice {
         return Err(slice_error());
     }
@@ -1752,14 +1769,16 @@ fn verify_exclusive_slice_layout(
             || func.code.is_empty()
             || (func.ret != BytecodeType::Unit
                 && !is_scalar(&func.ret)
+                && func.ret != BytecodeType::String
                 && !(func.ret == BytecodeType::ReadSlice
                     && func.return_borrow.is_some_and(|i| {
                         func.params.get(i as usize) == Some(&BytecodeType::ExclusiveSlice)
                     })))
-            || func
-                .params
-                .iter()
-                .any(|ty| *ty != BytecodeType::ExclusiveSlice && !is_scalar(ty))
+            || func.params.iter().enumerate().any(|(index, ty)| {
+                *ty != BytecodeType::ExclusiveSlice
+                    && !is_scalar(ty)
+                    && !(*ty == BytecodeType::String && !func.inout_params[index])
+            })
         {
             return Err(slice_error());
         }
@@ -2289,8 +2308,19 @@ fn verify_borrowed_frame_contract(
                     match (exclusive, argument) {
                         (true, Some(BorrowProvenance::ExclusiveHandle(_)))
                             if target.params[index] != BytecodeType::ExclusiveSlice => {}
-                        (true, Some(BorrowProvenance::ExclusiveSliceHandle(_)))
-                            if target.params[index] == BytecodeType::ExclusiveSlice => {}
+                        (true, Some(BorrowProvenance::ExclusiveSliceHandle(source)))
+                            if target.params[index] == BytecodeType::ExclusiveSlice =>
+                        {
+                            if let Some(element) = func.exclusive_slice_elements.get(&source.0) {
+                                if target.exclusive_slice_elements.get(&(index as u32))
+                                    != Some(element)
+                                {
+                                    return Err(BytecodeVerifyError::Unsupported(
+                                        "exclusive slice reborrow changes element contract".into(),
+                                    ));
+                                }
+                            }
+                        }
                         (false, Some(BorrowProvenance::Plain)) => {}
                         (false, Some(BorrowProvenance::BorrowedClosure))
                             if proves_nonescaping_callback_parameter(

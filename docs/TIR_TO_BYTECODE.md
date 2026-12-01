@@ -370,3 +370,29 @@ introduce payload-driven inference or constructors with unresolved generic
 parameters inside generic callable bodies. Generic dispatch, nested refutable
 patterns and erased ABI certification remain outside this increment. Semantic
 revision 27; bytecode format 15 and the instruction set remain unchanged.
+
+### A4.1b.1 — Typed exclusive slice leaf elements (candidate)
+
+The direct exclusive slice parameter contract retains its concrete owned leaf
+shape through lowering, serialization and independent bytecode verification.
+The erased `ExclusiveSlice` descriptor is not itself a type certificate.
+Initially borrowed intervals are checked against the contract at the VM call
+boundary. A typed subloan must preserve the contract, including empty ranges.
+`InoutSliceGet` and `InoutSliceSet` enforce the exact element type. A read-only
+downgrade preserves the leaf certificate and existing owner provenance.
+
+Direct mutable local arrays with String elements now support `inout Slice(String)`
+with explicit bounds, direct typed forwarding, element extraction/replacement and
+read-only downgrade. String extraction is conservatively Alloc and Panic;
+scalar extraction remains Panic only. The existing allocation-sensitive write
+contract is preserved. Whole-place non-scalar `inout`, aggregate element
+certification, mixed whole-array/slice signatures, projected or temporary owners,
+and indirect/native ABI remain out of scope. The existing bytecode single-write
+owner contract for exclusive slice borrow sources remains in force: a second
+exclusive call after the last use of a downgraded read view is supported, but
+whole-owner reassignment (a second StoreLocal to that source) is not yet
+certified even after the read loan dies. This frontend/bytecode conformance
+gap must be resolved by A4.1b/A4.3 before the ownership certification gate.
+HIR/VM parity is not certified.
+Initial interval validation is linear in its length; typed forwarding does not
+rescan the interval. Format 16, semantic revision 28, no new opcodes or dependencies.

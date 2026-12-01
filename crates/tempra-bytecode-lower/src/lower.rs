@@ -74,6 +74,7 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
         let ret = map_type(&tir_func.return_type, &bc_module)?;
         let mut bc_func = BytecodeFunction::new(tir_func.name.clone(), params, ret);
         bc_func.is_extern = tir_func.is_extern;
+        bc_func.exclusive_slice_elements = map_exclusive_slice_elements(tir_func)?;
         bc_func.return_borrow = tir_func
             .return_borrow
             .map(u32::try_from)
@@ -167,6 +168,7 @@ fn lower_function(
 
     let mut bc_func = BytecodeFunction::new(tir_func.name.clone(), params, ret);
     bc_func.is_extern = tir_func.is_extern;
+    bc_func.exclusive_slice_elements = map_exclusive_slice_elements(tir_func)?;
     bc_func.return_borrow = tir_func
         .return_borrow
         .map(u32::try_from)
@@ -1039,6 +1041,30 @@ fn intern_tir_type(
         ));
     }
     map_type(ty, module)
+}
+
+/// Preserve the verified element type independently of the descriptor stack type.
+fn map_exclusive_slice_elements(
+    function: &TirFunction,
+) -> Result<
+    std::collections::BTreeMap<u32, tempra_bytecode::owned_layout::OwnedReadShape>,
+    BytecodeLowerError,
+> {
+    let mut elements = std::collections::BTreeMap::new();
+    for (index, (_, ty)) in function.params.iter().enumerate() {
+        if function.inout_params.get(index).copied().unwrap_or(false) {
+            if let TirType::Slice(inner) = ty {
+                let element = map_owned_shape(inner)?;
+                if element.exclusive_element_type().is_none() {
+                    return Err(BytecodeLowerError::UnsupportedType(
+                        "uncertified exclusive slice element".into(),
+                    ));
+                }
+                elements.insert(index as u32, element);
+            }
+        }
+    }
+    Ok(elements)
 }
 
 /// Map only previously interned callable signatures; never assign an ID here.

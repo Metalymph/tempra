@@ -273,7 +273,6 @@ pub fn unmap_type(tir_ty: &TirType) -> Result<Type, TirLowerError> {
                 .collect::<Result<Vec<_>, _>>()?,
             Box::new(unmap_type(ret)?),
         )),
-        _ => Err(TirLowerError::UnsupportedType(format!("{:?}", tir_ty))),
     }
 }
 
@@ -549,11 +548,11 @@ impl<'a> LowerContext<'a> {
                 .cloned()
                 .ok_or_else(|| TirLowerError::UnknownLocal(name.clone(), expr.span()))?;
             if !mutable
-                || !matches!(&ty, TirType::Array(inner) if matches!(inner.as_ref(), TirType::Int64 | TirType::UInt64 | TirType::UInt8 | TirType::Float64 | TirType::Bool))
+                || !matches!(&ty, TirType::Array(inner) if inner.is_exclusive_slice_element())
                 || bounds.is_none()
             {
                 return Err(TirLowerError::UnsupportedExpr(
-                    "exclusive slice requires a mutable scalar array with explicit bounds".into(),
+                    "exclusive slice requires a mutable array of certified leaf elements with explicit bounds".into(),
                     expr.span(),
                 ));
             }

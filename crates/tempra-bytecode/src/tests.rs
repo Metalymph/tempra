@@ -1571,7 +1571,7 @@ fn a1_raw_borrow_cannot_be_stored_as_ordinary_value() {
 fn a1_previous_loadlocal_format_is_rejected() {
     let module = a1_callable_access_fixture(2, vec![true, false]);
     let mut bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &16_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
     assert!(matches!(
         decode_artifact(&bytes),
@@ -1621,7 +1621,7 @@ fn a3_2a_read_return_contract_roundtrip_and_format() {
     assert_eq!(function.params[0], BytecodeType::ReadSlice);
     assert_eq!(function.locals[3], BytecodeType::ReadSlice);
     assert_eq!(encode_module(&artifact.module).unwrap(), encoded);
-    assert_eq!(&encoded[4..8], &15_u32.to_le_bytes());
+    assert_eq!(&encoded[4..8], &16_u32.to_le_bytes());
     let mut old = encoded;
     old[4..8].copy_from_slice(&11_u32.to_le_bytes());
     assert!(matches!(
@@ -1718,6 +1718,9 @@ fn a3_2b1_downgrade_fixture() -> BytecodeModule {
         BytecodeType::ReadSlice,
     );
     normalize.inout_params[0] = true;
+    normalize
+        .exclusive_slice_elements
+        .insert(0, crate::owned_layout::OwnedReadShape::Int64);
     normalize.return_borrow = Some(0);
     normalize.locals = normalize.params.clone();
     normalize.max_stack = 3;
@@ -1739,7 +1742,7 @@ fn a3_2b1_downgrade_opcode_roundtrip() {
     let module = a3_2b1_downgrade_fixture();
     assert_eq!(BytecodeInstr::ReadInoutSlice(LocalId(0)).opcode_id(), 63);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &16_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].return_borrow, Some(0));
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
@@ -1753,6 +1756,8 @@ fn a3_2b1_downgrade_rejects_forged_parameter_provenance() {
     f.params.push(BytecodeType::ExclusiveSlice);
     f.locals.push(BytecodeType::ExclusiveSlice);
     f.inout_params.push(true);
+    f.exclusive_slice_elements
+        .insert(1, crate::owned_layout::OwnedReadShape::Int64);
     f.code[5] = BytecodeInstr::ReadInoutSlice(LocalId(1));
     let error = crate::verify::verify_module(&module).unwrap_err();
     assert!(error.to_string().contains("read slice return must derive"));
@@ -1857,7 +1862,7 @@ fn a3_2b2_bytecode_read_array_roundtrip_and_last_use() {
     let module = a3_2b2_read_array_fixture();
     assert_eq!(BytecodeInstr::BorrowReadArray(LocalId(0)).opcode_id(), 64);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &16_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
 }
@@ -1990,6 +1995,9 @@ fn a3_2b2_f01_bytecode_rejects_exclusive_subview_before_last_use() {
     let one = module.add_constant(BytecodeConstant::Int64(1));
     module.functions[0].params[0] = BytecodeType::ExclusiveSlice;
     module.functions[0].locals[0] = BytecodeType::ExclusiveSlice;
+    module.functions[0]
+        .exclusive_slice_elements
+        .insert(0, crate::owned_layout::OwnedReadShape::Int64);
     let f = &mut module.functions[1];
     f.max_stack = 2;
     f.code.splice(
@@ -2234,5 +2242,92 @@ fn a4_1a2c_enum_wire_rejects_duplicate_variants() {
     encoded.extend(duplicate);
     assert!(
         matches!(decode_artifact(&encoded), Err(BytecodeSerializeError::Message(message)) if message.contains("duplicate owned enum variant"))
+    );
+}
+
+#[test]
+fn a4_1b1_exclusive_element_contract_is_mandatory_and_closed() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let fixture = a3_2b1_downgrade_fixture();
+    let bytes = encode_module(&fixture).unwrap();
+    let restored = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        restored.module.functions[0]
+            .exclusive_slice_elements
+            .get(&0),
+        Some(&Shape::Int64)
+    );
+    assert_eq!(encode_module(&restored.module).unwrap(), bytes);
+    let mut previous = bytes;
+    previous[4..8].copy_from_slice(&15_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&previous),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+    for contracts in [
+        [].into(),
+        [(0, Shape::Array(Box::new(Shape::Int64)))].into(),
+        [(0, Shape::Int64), (1, Shape::Int64)].into(),
+    ] {
+        let mut module = fixture.clone();
+        module.functions[0].exclusive_slice_elements = contracts;
+        assert!(crate::verify::verify_module(&module).is_err());
+        assert!(decode_and_verify_artifact(&encode_module(&module).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn a4_1b1_exclusive_read_and_write_use_exact_stack_type() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b1_downgrade_fixture();
+    // Existing Int64 write cannot satisfy a Bool element certificate.
+    module.functions[0]
+        .exclusive_slice_elements
+        .insert(0, Shape::Bool);
+    assert!(matches!(
+        crate::verify::verify_module(&module),
+        Err(BytecodeVerifyError::StackTypeMismatch { .. })
+    ));
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let f = &mut module.functions[0];
+    f.return_borrow = None;
+    f.ret = BytecodeType::Int64;
+    f.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::InoutSliceGet(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    assert!(matches!(
+        crate::verify::verify_module(&module),
+        Err(BytecodeVerifyError::ReturnTypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn a4_1b1_exclusive_reborrow_cannot_change_even_empty_element_contract() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b1_downgrade_fixture();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let target = &mut module.functions[0];
+    target.ret = BytecodeType::Unit;
+    target.return_borrow = None;
+    target.code = vec![BytecodeInstr::Return];
+    let mut caller = target.clone();
+    caller.name = "forward".into();
+    caller.exclusive_slice_elements.insert(0, Shape::String);
+    caller.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        BytecodeInstr::Call(FunctionId(0), 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(caller);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("reborrow changes element contract"),
+        "{error}"
     );
 }

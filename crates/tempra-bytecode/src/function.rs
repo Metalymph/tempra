@@ -1,4 +1,6 @@
 use crate::opcode::BytecodeInstr;
+use crate::owned_layout::OwnedReadShape;
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +78,8 @@ pub struct BytecodeFunction {
     /// Access modes for direct calls, indexed by parameter. An inout parameter
     /// receives a non-owning exclusive frame handle, never an ordinary copy.
     pub inout_params: Vec<bool>,
+    /// Exact element type for every exclusive slice parameter (and no other parameter).
+    pub exclusive_slice_elements: BTreeMap<u32, OwnedReadShape>,
     /// Runtime parameter supplying a verified read-only slice return.
     pub return_borrow: Option<u32>,
     pub ret: BytecodeType,
@@ -92,6 +96,7 @@ impl BytecodeFunction {
             name,
             params,
             inout_params,
+            exclusive_slice_elements: BTreeMap::new(),
             return_borrow: None,
             ret,
             is_extern: false,

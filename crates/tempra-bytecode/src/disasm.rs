@@ -53,6 +53,11 @@ pub fn disassemble_function(
         out.push_str(&format!("{}", p));
     }
     out.push_str(&format!(") -> {}\n", func.ret));
+    for (parameter, element) in &func.exclusive_slice_elements {
+        out.push_str(&format!(
+            "  exclusive slice element: parameter {parameter}: {element:?}\n"
+        ));
+    }
     if let Some(parameter) = func.return_borrow {
         out.push_str(&format!("  return borrow: parameter {parameter} (read)\n"));
     }

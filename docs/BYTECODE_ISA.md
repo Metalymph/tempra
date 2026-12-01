@@ -401,3 +401,25 @@ struct/enum graphs; Option and Result remain built-in reserved enum names.
 MakeEnum retains its opcode and validates known certified payload types; VM
 checks actual erased payloads. Read-loan extraction checks the selected variant
 and all of its payloads recursively. No general typed Any ABI is introduced.
+
+### Format 16 — Exclusive slice element contracts (A4.1b.1 candidate)
+
+Immediately after each function's parameter access flags and before its return
+type, format 16 writes a `u32` count followed by `(u32 parameter_index,
+OwnedReadShape element)` entries in ascending parameter order. Each shape uses
+the existing bounded owned-layout encoding. Every `ExclusiveSlice` parameter
+has exactly one entry; no other parameter has an entry. Duplicate entries,
+missing contracts, invalid indices and unsupported shapes are rejected. The
+admitted shapes in this increment are Bool, Int64, UInt64, UInt8, Float64 and
+String. Aggregate shapes are reserved for later certification. Format 15
+artifacts are not decoded as format 16. The 65 opcodes and their encodings
+are unchanged.
+
+`InoutSliceGet` produces the certified stack type. `InoutSliceSet` requires a
+matching type or `Any` subject to a concrete runtime check. The borrow
+provenance verifier rejects a known exclusive reborrow with a different
+element shape, even for an empty interval. The VM checks each element of an
+initially borrowed erased interval without copying it, retains the certificate
+on the handle and enforces it on reads and writes. Nested typed reborrows retain
+the certificate. Read-only downgrades retain the leaf certificate and the
+existing lifetime checks. This is not a general typed array ABI.

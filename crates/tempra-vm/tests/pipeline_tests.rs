@@ -1366,3 +1366,79 @@ fn a4_1a2c3_mixed_generic_enum_struct_layouts() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1b1_string_exclusive_reborrow_preserves_value_semantics() {
+    let source = r#"
+        fn replace(inout data: Slice(String), replacement: String) -> String {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn forward(inout data: Slice(String)) -> String {
+            return replace(inout data[1..2], "new")
+        }
+        fn main() -> String {
+            var data = ["first", "old", "last"]
+            let before = data
+            let old = forward(inout data[0..3])
+            if data[1] == "new" && before[1] == "old" {
+                return old
+            }
+            return "unexpected"
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("old".into())
+    );
+}
+
+#[test]
+fn a4_1b1_string_exclusive_read_downgrade_ends_at_last_use() {
+    let source = r#"
+        fn view(inout data: Slice(String)) -> Slice(String) {
+            data[0] = "changed"
+            return data[0..1]
+        }
+        fn replace(inout data: Slice(String)) {
+            data[0] = "replacement"
+        }
+        fn main() -> String {
+            var data = ["old", "other"]
+            let read = view(inout data[0..2])
+            let copied = read[0]
+            replace(inout data[0..1])
+            if data[0] == "replacement" {
+                return copied
+            }
+            return "unexpected"
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("changed".into())
+    );
+}
+
+#[test]
+fn a4_1b1_string_read_subview_during_active_exclusive_loan() {
+    let source = r#"
+        fn observe(inout data: Slice(String)) -> String {
+            let read = data[0..1]
+            let old = read[0]
+            data[0] = "changed"
+            return old
+        }
+        fn main() -> String {
+            var data = ["old"]
+            let old = observe(inout data[0..1])
+            if data[0] == "changed" { return old }
+            return "unexpected"
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("old".into())
+    );
+}

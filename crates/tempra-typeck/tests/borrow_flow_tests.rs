@@ -1812,3 +1812,20 @@ fn a4_1a2c3_generic_borrowed_enum_preserves_provenance() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1b1_string_downgrade_still_protects_live_owner() {
+    rejected(
+        r#"
+        fn view(inout data: Slice(String)) -> Slice(String) { data[0..1] }
+        fn replace(inout data: Slice(String)) { data[0] = "new" }
+        fn main() -> String {
+            var data = ["old", "other"]
+            let read = view(inout data[0..2])
+            replace(inout data[0..1])
+            return read[0]
+        }
+        "#,
+        "borrow conflict",
+    );
+}

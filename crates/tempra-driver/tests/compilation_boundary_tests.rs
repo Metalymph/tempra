@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-27");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-28");
 
 struct CacheGuard {
     path: PathBuf,
@@ -1055,4 +1055,60 @@ fn a4_1a2c3_generic_enum_projection_respects_deny_alloc() {
         if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
         "{err:?}"
     );
+}
+
+#[test]
+fn a4_1b1_string_exclusive_contract_survives_artifact_roundtrip() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let source = r#"
+        fn replace(inout data: Slice(String)) -> String {
+            let old = data[0]
+            data[0] = "new"
+            return old
+        }
+        fn main() -> String {
+            var data = ["old"]
+            return replace(inout data[0..1])
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 16);
+    let replace = decoded
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name == "replace")
+        .unwrap();
+    assert_eq!(
+        replace.exclusive_slice_elements.get(&0),
+        Some(&Shape::String)
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("old".into())
+    );
+}
+
+#[test]
+fn a4_1b1_string_exclusive_read_is_alloc_but_scalar_read_is_not() {
+    let denied = r#"
+        @deny(alloc)
+        fn read(inout data: Slice(String)) -> String { return data[0] }
+        fn main() -> Int { 0 }
+    "#;
+    let error = compile_source(denied)
+        .err()
+        .expect("owned string read requires alloc");
+    assert!(
+        matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{error:?}"
+    );
+    let allowed = r#"
+        @deny(alloc)
+        fn read(inout data: Slice(Int)) -> Int { return data[0] }
+        fn main() -> Int { 0 }
+    "#;
+    compile_source(allowed).unwrap();
 }

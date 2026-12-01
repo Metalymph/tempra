@@ -2,7 +2,7 @@
 
 Tempra is experimental. Do not invent syntax, stdlib symbols, compiler
 flags or runtime guarantees; verify against the current compiler and
-`docs/TEMPRA_SURFACE_SPEC_v0.1.md`, `docs/GRAMMAR.md`, `docs/STDLIB.md`.
+`docs/TEMPRA_SURFACE_SPEC_v0.2.md`, `docs/GRAMMAR.md`, `docs/STDLIB.md`.
 
 - Use `just check`, `just test` and `just tooling-check` as appropriate.
 - Use `just roadmap-check` when editing roadmap or proof status.

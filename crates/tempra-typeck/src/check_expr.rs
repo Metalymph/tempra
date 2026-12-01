@@ -107,14 +107,9 @@ fn check_expression_inner(
         HirExpression::StructLiteral(s) => check_struct_literal(ctx, s),
         HirExpression::Try(e) => check_try(ctx, e, expected),
         HirExpression::Unwrap(e) => check_unwrap(ctx, e),
-        HirExpression::EnumConstructor(e) => {
-            if let Some(Type::Enum(expected_name, args)) = expected {
-                if expected_name == &e.enum_name {
-                    return Type::Enum(e.enum_name.clone(), args.clone());
-                }
-            }
-            Type::Enum(e.enum_name.clone(), vec![])
-        }
+        // A rewritten constructor already has a checked nominal identity.
+        // Do not relabel an existing value when a later check supplies a hint.
+        HirExpression::EnumConstructor(e) => Type::Enum(e.enum_name.clone(), e.type_args.clone()),
         HirExpression::Closure(c) => check_closure(ctx, c, expected),
         HirExpression::Comptime(_) => check_comptime_expr(ctx, expr, expected),
     }
@@ -492,11 +487,15 @@ fn check_name(
                 Type::Enum(enum_name.clone(), vec![])
             };
 
+            let Type::Enum(_, type_args) = &result_ty else {
+                unreachable!("resolved enum constructor must have enum type")
+            };
             // HIR Rewrite
             *expr = HirExpression::EnumConstructor(HirEnumConstructor {
                 span,
                 enum_name: enum_name.clone(),
                 variant_name,
+                type_args: type_args.clone(),
                 payloads: vec![],
             });
 
@@ -2357,7 +2356,7 @@ fn check_call(ctx: &mut TypeContext, expr: &mut HirExpression, expected: Option<
                 return Type::Error;
             }
 
-            let result_ty = Type::Enum(enum_name.clone(), type_args);
+            let result_ty = Type::Enum(enum_name.clone(), type_args.clone());
 
             // REWRITE
             if let HirExpression::Call(c) =
@@ -2378,6 +2377,7 @@ fn check_call(ctx: &mut TypeContext, expr: &mut HirExpression, expected: Option<
                     span: call_span,
                     enum_name: enum_name.clone(),
                     variant_name,
+                    type_args,
                     payloads,
                 });
             }

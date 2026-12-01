@@ -1760,3 +1760,55 @@ fn a4_1a2c2_borrowed_enum_copy_preserves_provenance() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1a2c3_generic_owned_enum_copy_ends_source_loan() {
+    accepted(
+        r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            var data: Array(Choice(Int)) = [Stored(42)]
+            let empty: Choice(Int) = Vacant
+            let view = data[0..1]
+            let copied = view[0]
+            data = [empty]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2c3_generic_owned_enum_live_view_protects_owner() {
+    rejected(
+        r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            var data: Array(Choice(Int)) = [Stored(42)]
+            let empty: Choice(Int) = Vacant
+            let view = data[0..1]
+            data = [empty]
+            match view[0] { Stored(value) => value, Vacant => 0 }
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2c3_generic_borrowed_enum_preserves_provenance() {
+    rejected(
+        r#"
+        enum Window(type T) { Absent, View(T) }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let window: Window(Slice(Int)) = View(data[0..2])
+            let records = [window]
+            let copied = records[0]
+            data = [4, 5, 6]
+            match copied { View(view) => view[0], Absent => 0 }
+        }
+    "#,
+        "borrow conflict",
+    );
+}

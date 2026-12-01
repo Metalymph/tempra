@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-26");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-27");
 
 struct CacheGuard {
     path: PathBuf,
@@ -956,6 +956,93 @@ fn a4_1a2c2_source_enum_projection_respects_deny_alloc() {
         enum Choice { Stored(String) }
         @deny(alloc)
         fn extract(choice: Choice) -> String {
+            match choice { Stored(value) => value }
+        }
+        fn main() -> Int { 0 }
+    "#;
+    let err = compile_source(source)
+        .err()
+        .expect("nominal projection requires alloc");
+    assert!(
+        matches!(err, DriverError::CapabilityContractViolations(ref violations)
+        if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a4_1a2c3_generic_enum_layout_identity_and_read_loan_roundtrip() {
+    let source = r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            var data: Array(Choice(Int)) = [Stored(42)]
+            let empty: Choice(Int) = Vacant
+            let wide: Choice(Int64) = Vacant
+            let text: Choice(String) = Stored("ok")
+            let view = data[0..1]
+            let copied = view[0]
+            data = [empty]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let layouts = &compilation.tir().owned_enum_layouts;
+    assert_eq!(layouts.len(), 3);
+    assert_eq!(
+        layouts["@nominal:E6:Choice1:i"]["Stored"],
+        vec![tempra_tir::ir::TirType::Int64]
+    );
+    assert_eq!(
+        layouts["@nominal:E6:Choice1:m"]["Stored"],
+        vec![tempra_tir::ir::TirType::Int64]
+    );
+    assert_eq!(
+        layouts["@nominal:E6:Choice1:s"]["Stored"],
+        vec![tempra_tir::ir::TirType::String]
+    );
+    assert!(compilation
+        .bytecode()
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_enum_layouts,
+        compilation.bytecode().owned_enum_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1a2c3_borrowed_specialization_prevents_certification_even_for_empty_variant() {
+    let source = r#"
+        enum Window(type T) { Absent, View(T) }
+        fn main() -> Int {
+            let window: Window(Slice(Int)) = Absent
+            match window { Absent => 0, View(_) => 1 }
+        }
+    "#;
+    let err = compile_source(source)
+        .err()
+        .expect("borrowed specialization must not certify");
+    assert!(
+        matches!(err, DriverError::UnsupportedExperimentalVm(ref message)
+        if message.contains("has no certified concrete owned layout")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a4_1a2c3_generic_enum_projection_respects_deny_alloc() {
+    let source = r#"
+        enum Choice(type T) { Stored(T) }
+        @deny(alloc)
+        fn extract(choice: Choice(String)) -> String {
             match choice { Stored(value) => value }
         }
         fn main() -> Int { 0 }

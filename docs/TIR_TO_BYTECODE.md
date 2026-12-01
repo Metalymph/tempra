@@ -354,3 +354,19 @@ generic enums and general erased ABI identity validation remain outside this
 increment. Semantic revision 26; bytecode format 15 and the instruction set
 remain unchanged. Source-level conformance requires the accompanying regression
 and workspace validation gates.
+
+### Generic enum certification (A4.1a.2c.3)
+
+Checked constructors retain their semantic type arguments in HIR. Concrete
+user enum specializations use the existing reversible nominal codec with the
+`E` tag (structs retain `N`); non-generic identities remain unchanged. The
+complete variant layout is substituted using declared generic parameter IDs,
+sharing the bounded substitution algorithm and cumulative proof budget with
+structs. All variants must be owned; borrowed payloads and recursive layouts
+remain uncertified. Typed simple patterns recover concrete source payload types
+without reconstructing them from erased numeric representations. Constructor
+contexts must resolve concrete arguments before lowering; this gate does not
+introduce payload-driven inference or constructors with unresolved generic
+parameters inside generic callable bodies. Generic dispatch, nested refutable
+patterns and erased ABI certification remain outside this increment. Semantic
+revision 27; bytecode format 15 and the instruction set remain unchanged.

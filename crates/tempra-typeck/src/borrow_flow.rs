@@ -227,7 +227,7 @@ impl<'a> Analyzer<'a> {
                     check(ctx, ok, active, checked, budget, depth + 1)
                         && check(ctx, err, active, checked, budget, depth + 1)
                 }
-                Type::Enum(name, args) if args.is_empty() => {
+                Type::Enum(name, args) => {
                     if budget.charge_type(ty).is_none() || !active.insert(ty.clone()) {
                         return false;
                     }
@@ -236,7 +236,7 @@ impl<'a> Analyzer<'a> {
                         return true;
                     }
                     let owned = ctx
-                        .concrete_enum_variants_with_budget(name, budget)
+                        .concrete_enum_variants_with_budget(name, args, budget)
                         .is_some_and(|variants| {
                             variants.values().flatten().all(|payload| {
                                 check(ctx, payload, active, checked, budget, depth + 1)

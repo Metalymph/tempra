@@ -121,6 +121,8 @@ pub struct HirEnumConstructor {
     pub span: Span,
     pub enum_name: String,
     pub variant_name: String,
+    /// Checked semantic arguments; never reconstructed from erased payload types.
+    pub type_args: Vec<crate::Type>,
     pub payloads: Vec<HirExpression>,
 }
 

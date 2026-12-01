@@ -1,5 +1,5 @@
 use crate::error::TirLowerError;
-use crate::nominal::{struct_key, struct_type};
+use crate::nominal::{enum_key, enum_type, struct_key, struct_type};
 use std::collections::HashMap;
 use tempra_hir::Type;
 use tempra_hir::*;
@@ -31,14 +31,10 @@ pub fn map_type(ty: &Type) -> Result<TirType, TirLowerError> {
                     Box::new(map_type(&args[0])?),
                     Box::new(map_type(&args[1])?),
                 ))
-            } else if args.is_empty()
-                && !name.is_empty()
-                && !name.starts_with('$')
-                && !matches!(name.as_str(), "Option" | "Result")
-            {
-                Ok(TirType::Enum(name.clone()))
             } else {
-                Err(TirLowerError::UnsupportedType(format!("Enum({})", name)))
+                enum_key(name, args).map(TirType::Enum).ok_or_else(|| {
+                    TirLowerError::UnsupportedType(format!("non-concrete enum identity: {ty}"))
+                })
             }
         }
         Type::Unknown => Err(TirLowerError::UnsupportedType("Unknown".to_string())),
@@ -132,7 +128,11 @@ fn collect_owned_nominal_layouts(
             }
             let valid = (|| {
                 if matches!(ty, TirType::Enum(_)) {
-                    let concrete_variants = ctx.concrete_enum_variants_with_budget(name, budget)?;
+                    let Type::Enum(base, args) = enum_type(name)? else {
+                        return None;
+                    };
+                    let concrete_variants =
+                        ctx.concrete_enum_variants_with_budget(&base, &args, budget)?;
                     let mut variants = std::collections::BTreeMap::new();
                     for (variant, payloads) in concrete_variants {
                         let mut mapped = Vec::new();
@@ -260,13 +260,9 @@ pub fn unmap_type(tir_ty: &TirType) -> Result<Type, TirLowerError> {
                 .map(unmap_type)
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        TirType::Enum(name)
-            if !name.is_empty()
-                && !name.starts_with('$')
-                && !matches!(name.as_str(), "Option" | "Result") =>
-        {
-            Ok(Type::Enum(name.clone(), vec![]))
-        }
+        TirType::Enum(name) => enum_type(name).ok_or_else(|| {
+            TirLowerError::UnsupportedType(format!("invalid enum identity: {name}"))
+        }),
         TirType::Struct(name) => struct_type(name).ok_or_else(|| {
             TirLowerError::UnsupportedType(format!("invalid nominal identity: {name}"))
         }),
@@ -436,6 +432,15 @@ fn resolve_hir_type(
                             .map(|arg| resolve_hir_type(arg, _type_ctx, self_ty, generic_subs))
                             .collect::<Result<Vec<_>, _>>()?;
                         return Ok(Type::Struct(name.clone(), args));
+                    }
+                }
+                if let Some(info) = _type_ctx.enums.get(name) {
+                    if info.generic_params.len() == args.len() && !args.is_empty() {
+                        let args = args
+                            .iter()
+                            .map(|arg| resolve_hir_type(arg, _type_ctx, self_ty, generic_subs))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(Type::Enum(name.clone(), args));
                     }
                 }
             }
@@ -713,15 +718,27 @@ impl<'a> LowerContext<'a> {
         &self,
         ctor: &HirEnumConstructor,
     ) -> Result<Type, TirLowerError> {
+        let mut budget = TypeExpansionBudget::default();
+        if !ctor
+            .type_args
+            .iter()
+            .all(|arg| budget.charge_type(arg).is_some())
+        {
+            return Err(TirLowerError::UnsupportedExpr(
+                "unresolved or oversized enum constructor specialization".into(),
+                ctor.span,
+            ));
+        }
         if self
             .type_ctx
             .enums
             .get(&ctor.enum_name)
             .is_some_and(|info| {
-                info.generic_params.is_empty() && info.variants.contains_key(&ctor.variant_name)
+                info.generic_params.len() == ctor.type_args.len()
+                    && info.variants.contains_key(&ctor.variant_name)
             })
         {
-            Ok(Type::Enum(ctor.enum_name.clone(), vec![]))
+            Ok(Type::Enum(ctor.enum_name.clone(), ctor.type_args.clone()))
         } else {
             Err(TirLowerError::UnsupportedExpr(
                 format!(
@@ -2883,11 +2900,17 @@ impl<'a> LowerContext<'a> {
                 let ty = self.infer_enum_constructor_type(ctor)?;
                 let tir_ty = map_type(&ty)?;
                 self.require_owned_enum_layout(&tir_ty, ctor.span)?;
+                let TirType::Enum(ref key) = tir_ty else {
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "expected nominal enum".into(),
+                        ctor.span,
+                    ));
+                };
                 let payload_types = self
                     .module_builder
                     .module
                     .owned_enum_layouts
-                    .get(&ctor.enum_name)
+                    .get(key)
                     .and_then(|variants| variants.get(&ctor.variant_name))
                     .cloned()
                     .ok_or_else(|| {
@@ -4307,15 +4330,14 @@ impl<'a> LowerContext<'a> {
                     }
                 }
 
-                if let Some(info) = self
-                    .type_ctx
-                    .enums
-                    .get(name)
-                    .filter(|info| args.is_empty() && info.generic_params.is_empty())
-                {
-                    if let Some(payloads) = info.variants.get(variant_name) {
-                        if index < payloads.len() {
-                            return Ok(payloads[index].clone());
+                if let Some(mut variants) = self.type_ctx.concrete_enum_variants_with_budget(
+                    name,
+                    args,
+                    &mut TypeExpansionBudget::default(),
+                ) {
+                    if let Some(payloads) = variants.remove(variant_name) {
+                        if let Some(payload) = payloads.into_iter().nth(index) {
+                            return Ok(payload);
                         }
                     }
                 }
@@ -4438,9 +4460,9 @@ impl<'a> LowerContext<'a> {
                     span,
                 ))
             }
-            Type::Enum(name, args) if args.is_empty() => {
+            Type::Enum(name, args) => {
                 if self.type_ctx.enums.get(name).is_some_and(|info| {
-                    info.generic_params.is_empty()
+                    info.generic_params.len() == args.len()
                         && !info.variants.is_empty()
                         && info.variants.keys().all(|variant| seen.contains(variant))
                 }) {
@@ -4725,6 +4747,9 @@ fn lower_function_inner(
             ctx.builder.build_store(slot, val_id)?;
         }
         // Parameters are immutable by default in Phase 12.2 lowering
+        if contains_explicit_enum(&tir_ty) {
+            ctx.local_hir_types.insert(p.name.clone(), ty);
+        }
         ctx.locals
             .insert(p.name.clone(), (slot, tir_ty, p.is_inout));
     }
@@ -4835,7 +4860,7 @@ mod generic_expansion_tests {
     }
 
     #[test]
-    fn a4_1a2c2_generic_enum_is_not_enabled_by_empty_argument_list() {
+    fn a4_1a2c3_generic_enum_is_not_enabled_by_empty_argument_list() {
         use tempra_typeck::context::EnumInfo;
         let mut ctx = TypeContext::new();
         ctx.enums.insert(
@@ -4860,7 +4885,50 @@ mod generic_expansion_tests {
             &mut TypeExpansionBudget::default(),
             0,
         ));
-        assert!(map_type(&Type::Enum("Phantom".into(), vec![Type::Int])).is_err());
+        let concrete = Type::Enum("Phantom".into(), vec![Type::Int]);
+        assert_eq!(unmap_type(&map_type(&concrete).unwrap()).unwrap(), concrete);
+    }
+
+    #[test]
+    fn a4_1a2c3_expanding_enum_layout_is_bounded() {
+        use tempra_typeck::context::EnumInfo;
+        let mut ctx = TypeContext::new();
+        ctx.enums.insert(
+            "Grow".into(),
+            EnumInfo {
+                visibility: Visibility::Private,
+                generic_params: vec![GenericParam {
+                    id: GenericParamId(701),
+                    name: "T".into(),
+                    constraint: None,
+                }],
+                variants: HashMap::from([
+                    ("Done".into(), vec![]),
+                    (
+                        "Next".into(),
+                        vec![Type::Array(Box::new(Type::Enum(
+                            "Grow".into(),
+                            vec![Type::Tuple(vec![parameter(), parameter()])],
+                        )))],
+                    ),
+                ]),
+            },
+        );
+        let ty = Type::Enum("Grow".into(), vec![Type::Int]);
+        let mut structs = OwnedStructLayouts::new();
+        let mut enums = OwnedEnumLayouts::new();
+        assert!(!collect_owned_nominal_layouts(
+            &map_type(&ty).unwrap(),
+            &ctx,
+            &mut structs,
+            &mut enums,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut TypeExpansionBudget::default(),
+            0,
+        ));
+        assert!(structs.is_empty());
+        assert!(enums.is_empty());
     }
 
     #[test]

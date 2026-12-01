@@ -951,3 +951,16 @@ replacement and conservative exclusion of borrowed variants. Semantic revision
 specialization (A4.1a.2c.3), nested refutable patterns, generalized ABI identity
 and the remaining P0.7 ownership gates stay open. This increment does not
 establish full ownership conformance or a formal proof.
+
+### A4.1a.2c.3 — Generic enum certification (candidate)
+
+Preserve checked constructor type arguments in HIR and canonical enum
+specialization identities in TIR. Instantiate all variant payloads with the
+existing bounded generic substitution algorithm and mixed nominal closure
+proof. Add regressions for distinct specializations, finite nesting, owned
+read loans, borrowed variants, expansion limits and serialized artifacts.
+Semantic revision 27; format 15 and the existing opcode set are unchanged.
+Concrete expected-type constructor resolution is retained; generic callable
+constructor bodies with unresolved arguments, recursive layouts, generalized
+ABI identity and the remaining P0.7/M5 gates remain open. Validation and final
+review are required before closing this increment.

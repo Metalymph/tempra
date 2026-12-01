@@ -1,4 +1,4 @@
-//! Canonical, reversible identities for concrete generic struct instances.
+//! Canonical, reversible identities for concrete generic nominal instances.
 //!
 //! The reserved prefix is not a source identifier. Length-prefixed names and
 //! explicitly tagged type trees avoid collisions from display-name mangling.
@@ -11,6 +11,18 @@ const MAX_BYTES: usize = 65536;
 
 /// Return an opaque nominal key, preserving the complete source type identity.
 pub(crate) fn struct_key(name: &str, args: &[Type]) -> Option<String> {
+    nominal_key(name, args, 'N')
+}
+
+/// Canonical identity for a user enum, distinct from a generic struct key.
+pub(crate) fn enum_key(name: &str, args: &[Type]) -> Option<String> {
+    if name.starts_with('$') || matches!(name, "Option" | "Result") {
+        return None;
+    }
+    nominal_key(name, args, 'E')
+}
+
+fn nominal_key(name: &str, args: &[Type], tag: char) -> Option<String> {
     if name.is_empty() || name.starts_with(PREFIX) {
         return None;
     }
@@ -18,7 +30,7 @@ pub(crate) fn struct_key(name: &str, args: &[Type]) -> Option<String> {
         return Some(name.to_owned());
     }
     let mut out = PREFIX.to_owned();
-    out.push('N');
+    out.push(tag);
     encode_nominal(name, args, &mut out, 1)?;
     (out.len() <= MAX_BYTES).then_some(out)
 }
@@ -39,6 +51,25 @@ pub(crate) fn struct_type(key: &str) -> Option<Type> {
         None
     } else {
         Some(Type::Struct(key.to_owned(), Vec::new()))
+    }
+}
+
+/// Decode only canonical user-enum identities, retaining all source arguments.
+pub(crate) fn enum_type(key: &str) -> Option<Type> {
+    if let Some(mut rest) = key.strip_prefix(PREFIX) {
+        if key.len() > MAX_BYTES {
+            return None;
+        }
+        let ty = decode(&mut rest, 0)?;
+        if let Type::Enum(name, args) = &ty {
+            if rest.is_empty() && !args.is_empty() && enum_key(name, args).as_deref() == Some(key) {
+                return Some(ty);
+            }
+        }
+        None
+    } else {
+        enum_key(key, &[])?;
+        Some(Type::Enum(key.to_owned(), Vec::new()))
     }
 }
 
@@ -184,4 +215,45 @@ fn decode(input: &mut &str, depth: usize) -> Option<Type> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a4_1a2c3_enum_keys_preserve_source_identity() {
+        let int = enum_key("Choice", &[Type::Int]).unwrap();
+        let wide = enum_key("Choice", &[Type::Int64]).unwrap();
+        assert_ne!(int, wide);
+        assert_ne!(int, struct_key("Choice", &[Type::Int]).unwrap());
+        assert_eq!(
+            enum_type(&int),
+            Some(Type::Enum("Choice".into(), vec![Type::Int]))
+        );
+        assert!(struct_type(&int).is_none());
+        assert!(enum_type(&struct_key("Choice", &[Type::Int]).unwrap()).is_none());
+        assert!(enum_type(&format!("{int}i")).is_none());
+        assert!(enum_key("Option", &[Type::Int]).is_none());
+        assert!(enum_key("$Internal", &[Type::Int]).is_none());
+        let unresolved = Type::GenericParam {
+            id: tempra_hir::GenericParamId(42),
+            name: "T".into(),
+            constraint: None,
+        };
+        assert!(enum_key("Choice", &[unresolved]).is_none());
+    }
+
+    #[test]
+    fn a4_1a2c3_enum_nested_keys_roundtrip() {
+        let arg = Type::Struct(
+            "Box".into(),
+            vec![Type::Enum("Choice".into(), vec![Type::Int32])],
+        );
+        let key = enum_key("mod.Choice", std::slice::from_ref(&arg)).unwrap();
+        assert_eq!(
+            enum_type(&key),
+            Some(Type::Enum("mod.Choice".into(), vec![arg]))
+        );
+    }
 }

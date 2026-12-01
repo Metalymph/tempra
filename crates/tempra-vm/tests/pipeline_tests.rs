@@ -1291,3 +1291,78 @@ fn a4_1a2c2_f01_pattern_bindings_preserve_source_integer_width() {
         VmValue::Int64(42)
     );
 }
+
+#[test]
+fn a4_1a2c3_generic_enum_copy_survives_owner_replacement() {
+    let source = r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            var data: Array(Choice(Int)) = [Stored(42)]
+            let empty: Choice(Int) = Vacant
+            let view = data[0..1]
+            let copied = view[0]
+            data = [empty]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c3_generic_enum_direct_call_and_narrowing() {
+    let source = r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn make() -> Choice(Int) { Stored(42) }
+        fn read(value: Choice(Int)) -> Int {
+            if value is Stored(item) { return item } else { return 0 }
+        }
+        fn main() -> Int { read(make()) }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c3_nested_finite_generic_enum() {
+    let source = r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            let inner: Choice(Int) = Stored(42)
+            let outer: Choice(Choice(Int)) = Stored(inner)
+            let selected = match outer { Stored(value) => value, Vacant => inner }
+            match selected { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c3_generic_enum_pattern_preserves_array_source_type() {
+    let source = r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            let data: Array(Int) = [42]
+            let choice: Choice(Array(Int)) = Stored(data)
+            let selected = match choice { Stored(values) => values, Vacant => data }
+            selected[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c3_mixed_generic_enum_struct_layouts() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            let choice: Choice(Box(Int)) = Stored(Box(Int) { value: 42 })
+            var data = [Box(Choice(Box(Int))) { value: choice }]
+            let view = data[0..1]
+            let copied = view[0]
+            let empty: Choice(Box(Int)) = Vacant
+            data = [Box(Choice(Box(Int))) { value: empty }]
+            match copied.value { Stored(boxed) => boxed.value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

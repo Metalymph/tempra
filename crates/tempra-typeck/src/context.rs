@@ -272,16 +272,70 @@ impl TypeExpansionBudget {
     }
 }
 
+fn substitute(
+    ty: &Type,
+    args: &HashMap<GenericParamId, &Type>,
+    budget: &mut TypeExpansionBudget,
+    depth: usize,
+) -> Option<Type> {
+    if depth >= 64 {
+        return None;
+    }
+    budget.charge_node()?;
+    fn list(
+        items: &[Type],
+        args: &HashMap<GenericParamId, &Type>,
+        budget: &mut TypeExpansionBudget,
+        depth: usize,
+    ) -> Option<Vec<Type>> {
+        items
+            .iter()
+            .map(|ty| substitute(ty, args, budget, depth))
+            .collect()
+    }
+    Some(match ty {
+        Type::GenericParam { id, .. } => {
+            let concrete = *args.get(id)?;
+            budget.charge_type_at(concrete, depth)?;
+            (*concrete).clone()
+        }
+        Type::Projection { .. }
+        | Type::Associated(_, _)
+        | Type::SelfType
+        | Type::Unknown
+        | Type::Error => return None,
+        Type::Array(t) => Type::Array(Box::new(substitute(t, args, budget, depth + 1)?)),
+        Type::Slice(t) => Type::Slice(Box::new(substitute(t, args, budget, depth + 1)?)),
+        Type::Option(t) => Type::Option(Box::new(substitute(t, args, budget, depth + 1)?)),
+        Type::ArrayIter(t) => Type::ArrayIter(Box::new(substitute(t, args, budget, depth + 1)?)),
+        Type::SliceIter(t) => Type::SliceIter(Box::new(substitute(t, args, budget, depth + 1)?)),
+        Type::Meta(t) => Type::Meta(Box::new(substitute(t, args, budget, depth + 1)?)),
+        Type::Result(a, b) => Type::Result(
+            Box::new(substitute(a, args, budget, depth + 1)?),
+            Box::new(substitute(b, args, budget, depth + 1)?),
+        ),
+        Type::Tuple(ts) => Type::Tuple(list(ts, args, budget, depth + 1)?),
+        Type::Function(ps, r) => Type::Function(
+            list(ps, args, budget, depth + 1)?,
+            Box::new(substitute(r, args, budget, depth + 1)?),
+        ),
+        Type::Struct(n, ts) => Type::Struct(n.clone(), list(ts, args, budget, depth + 1)?),
+        Type::Enum(n, ts) => Type::Enum(n.clone(), list(ts, args, budget, depth + 1)?),
+        other => other.clone(),
+    })
+}
+
 impl TypeContext {
-    /// Return the complete ordered layout of a non-generic enum, charging
-    /// every payload before cloning it. Generic enum specialization is deferred.
+    /// Instantiate the entire enum declaration with concrete semantic arguments.
+    /// Charge all substitutions under the caller's cumulative proof budget.
     pub fn concrete_enum_variants_with_budget(
         &self,
         name: &str,
+        args: &[Type],
         budget: &mut TypeExpansionBudget,
     ) -> Option<std::collections::BTreeMap<String, Vec<Type>>> {
         let info = self.enums.get(name)?;
-        if !info.generic_params.is_empty()
+        if info.generic_params.len() != args.len()
             || info.variants.is_empty()
             || name.is_empty()
             || name.starts_with('$')
@@ -289,18 +343,30 @@ impl TypeContext {
         {
             return None;
         }
-        let mut variants: Vec<_> = info.variants.iter().collect();
-        variants.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        for arg in args {
+            budget.charge_type(arg)?;
+        }
+        let substitutions = info
+            .generic_params
+            .iter()
+            .zip(args)
+            .map(|(p, t)| (p.id, t))
+            .collect();
+        let mut variants = std::collections::BTreeMap::new();
+        for (name, payloads) in &info.variants {
+            budget.charge_node()?;
+            variants.insert(name, payloads);
+        }
         let mut result = std::collections::BTreeMap::new();
         for (variant, payloads) in variants {
-            budget.charge_node()?;
             if variant.is_empty() || payloads.len() > u16::MAX as usize {
                 return None;
             }
-            for payload in payloads {
-                budget.charge_type(payload)?;
-            }
-            result.insert(variant.clone(), payloads.clone());
+            let concrete = payloads
+                .iter()
+                .map(|payload| substitute(payload, &substitutions, budget, 0))
+                .collect::<Option<Vec<_>>>()?;
+            result.insert((*variant).clone(), concrete);
         }
         Some(result)
     }
@@ -324,62 +390,6 @@ impl TypeContext {
         args: &[Type],
         budget: &mut TypeExpansionBudget,
     ) -> Option<std::collections::BTreeMap<String, Type>> {
-        fn substitute(
-            ty: &Type,
-            args: &HashMap<GenericParamId, &Type>,
-            budget: &mut TypeExpansionBudget,
-            depth: usize,
-        ) -> Option<Type> {
-            if depth >= 64 {
-                return None;
-            }
-            budget.charge_node()?;
-            fn list(
-                items: &[Type],
-                args: &HashMap<GenericParamId, &Type>,
-                budget: &mut TypeExpansionBudget,
-                depth: usize,
-            ) -> Option<Vec<Type>> {
-                items
-                    .iter()
-                    .map(|ty| substitute(ty, args, budget, depth))
-                    .collect()
-            }
-            Some(match ty {
-                Type::GenericParam { id, .. } => {
-                    let concrete = *args.get(id)?;
-                    budget.charge_type_at(concrete, depth)?;
-                    (*concrete).clone()
-                }
-                Type::Projection { .. }
-                | Type::Associated(_, _)
-                | Type::SelfType
-                | Type::Unknown
-                | Type::Error => return None,
-                Type::Array(t) => Type::Array(Box::new(substitute(t, args, budget, depth + 1)?)),
-                Type::Slice(t) => Type::Slice(Box::new(substitute(t, args, budget, depth + 1)?)),
-                Type::Option(t) => Type::Option(Box::new(substitute(t, args, budget, depth + 1)?)),
-                Type::ArrayIter(t) => {
-                    Type::ArrayIter(Box::new(substitute(t, args, budget, depth + 1)?))
-                }
-                Type::SliceIter(t) => {
-                    Type::SliceIter(Box::new(substitute(t, args, budget, depth + 1)?))
-                }
-                Type::Meta(t) => Type::Meta(Box::new(substitute(t, args, budget, depth + 1)?)),
-                Type::Result(a, b) => Type::Result(
-                    Box::new(substitute(a, args, budget, depth + 1)?),
-                    Box::new(substitute(b, args, budget, depth + 1)?),
-                ),
-                Type::Tuple(ts) => Type::Tuple(list(ts, args, budget, depth + 1)?),
-                Type::Function(ps, r) => Type::Function(
-                    list(ps, args, budget, depth + 1)?,
-                    Box::new(substitute(r, args, budget, depth + 1)?),
-                ),
-                Type::Struct(n, ts) => Type::Struct(n.clone(), list(ts, args, budget, depth + 1)?),
-                Type::Enum(n, ts) => Type::Enum(n.clone(), list(ts, args, budget, depth + 1)?),
-                other => other.clone(),
-            })
-        }
         let info = self.structs.get(name)?;
         if info.generic_params.len() != args.len() {
             return None;

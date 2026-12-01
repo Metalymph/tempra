@@ -4,6 +4,7 @@ pub mod disasm;
 pub mod error;
 pub mod function;
 pub mod opcode;
+pub mod owned_layout;
 pub mod serialize;
 pub mod verify;
 

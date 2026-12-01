@@ -92,6 +92,18 @@ are the explicit handle producers. The verifier checks the matching capture or
 direct-call consumer. The serialized format version is incremented when this
 contract changes because old code may rely on implicit handle copying.
 
+**A3.2a read-return contract (format 11):** a read-only slice uses the
+`ReadSlice` type tag (10), distinct from `Any` and `ExclusiveSlice`. Function
+records include an optional zero-based runtime parameter index after the return
+type (presence byte 0 or 1, then a little-endian u32 when present). A defined
+function returning `ReadSlice` must identify a non-exclusive read-slice
+parameter. The verifier checks that each reachable return preserves that
+origin through loads, stores, subviews and direct calls; CFG merges retain only
+proven origins. Unknown aggregate projections and indirect return ABIs cannot
+establish the proof. This gate does not yet establish all dynamic read-loan
+lifetimes or change the physical `Rc`-backed runtime representation. Exclusive
+slice return/downgrade remains unsupported. The instruction IDs are unchanged.
+
 ### 3.3 Arithmetic — existing v0 families
 
 | Type | Add | Sub | Mul | Div |
@@ -292,3 +304,100 @@ Future native Tempra Native/LLVM AOT must preserve the **same language semantics
 ---
 
 **Invariant:** *Bytecode may change; Tempra's checked semantics must not.*
+
+### A3.2b.1 — Direct downgrade (format 12)
+
+Format 12 extends the read-return contract to an incoming `ExclusiveSlice`
+parameter with matching `inout` metadata. Opcode 63 (`ReadInoutSlice`, u32
+local index) pops two Int64 bounds (start then end in stack order) and pushes
+one `ReadSlice` value. It requires an incoming exclusive slice parameter, not
+an ordinary owner or arbitrary local. Bounds are relative to that parameter.
+The produced frame read loan owns no `Rc` and preserves the original owner
+frame, slot and absolute subrange. Returning it releases the callee's
+transient exclusive acquisition, where applicable; it does not release an
+ancestor's enclosing exclusive access. A live read loan blocks incompatible
+writes and reborrows; CFG last-use checks avoid retaining dead SSA aliases.
+
+The existing format-11 descriptions above document the previous gate. This
+extension covers direct scalar slice downgrade and typed read descriptors.
+Legacy ordinary slices/bytes and untyped aggregate/foreign/callable lifetime
+contracts are not certified by this gate.
+
+### A3.2b.2 — Frame-owned scalar array read loans
+
+`BorrowReadArray(LocalId)` (opcode 64; format 13, semantic revision 21)
+consumes no stack operands and pushes a `ReadSlice` descriptor for the entire
+initialized array local or a verified incoming whole-array `inout` parameter.
+For a parameter, the VM validates the active exclusive handle and resolves its
+original caller-frame array. `BorrowSliceMut` may reborrow that same whole
+place with explicit bounds, without acquiring a second exclusive owner token.
+The following `Slice` narrows the absolute read interval. Returning a read
+slice directly from an `inout Array` remains outside the read-return ABI.
+The owner is borrowed before either bound is evaluated. The descriptor does
+not acquire an `Rc` of the underlying buffer. A symbolic owner and the current
+value's liveness are checked before a conflicting write or exclusive borrow.
+Because array locals still use `Any`, the VM also validates the actual value.
+Typed incoming `ReadSlice` parameters are checked as potential frame loans.
+This gate does not migrate temporary, static, projected or non-scalar array
+views or string bytes. Opaque aggregate storage of frame loans is rejected
+until a structural provenance contract exists.
+
+### A4.1a.1 — Read loans for explicit owned element shapes
+
+Format 13 and opcode 64 are unchanged; compiler semantic revision advances to
+22. `BorrowReadArray` now supports local arrays whose TIR element type is
+recursively composed of scalars, Unit, String, Array, Tuple, Option and
+Result. Nominal structs/enums, callables and all Slice element types remain
+outside this increment. The exclusive array/slice ABI remains scalar-only.
+
+`GetIndex` on a frame read loan validates the actual selected element before
+cloning it: nested legacy slices, frame loans, exclusive handles, callables
+and uncertified nominal layouts are rejected, even inside arrays, tuples or
+builtin enum payloads. This is a dynamic shape check, not a static shape
+proof for bytecode `Any`. It does not scan the owner when creating a loan;
+`Len` and subview creation do not inspect element values. Symbolic loan
+provenance, owner invalidation and aggregate/ABI escape checks remain
+independent of the dynamic guard. The extracted value owns its own value
+semantics; a nested array can share its own COW buffer, not the outer view.
+
+### Certified owned struct layouts (A4.1a.2a)
+
+Format 14 adds a canonical owned-layout table after the function table.
+The table is encoded as a u32 layout count, followed by each layout's name,
+field count (u32), and field name/shape pairs, sorted by name. Shape tags
+0–6 are Unit, Bool, Int64, UInt64, UInt8, Float64 and String; 7 is Array
+(one shape), 8 Tuple (u32 length and shapes), 9 Option (one shape), 10 Result
+(two shapes), 11 Struct (layout name). Strings use the existing u32 byte
+length and UTF-8 encoding. Unknown tags, duplicate names/fields, unresolved
+nominal references, recursive layouts and nesting of 64 or more are rejected
+by decoding or verification. The metadata does not encode an ownership flag.
+
+The verifier checks certified MakeStruct field sets and visible primitive
+stack types. Any still erases aggregate shapes; before cloning a nominal
+read element the VM checks its concrete field set and recursively checks the
+field values against the serialized layout. The shape check does not establish
+that a forged Any value has the nominal type expected by source code. It does
+ensure that a successfully extracted value has no hidden slice, handle or
+callable under the certified layout. No opcode changes. Semantic revision 23.
+
+#### Concrete generic nominal keys (A4.1a.2b)
+
+The existing nominal name and certified layout fields can carry reserved
+`@nominal:` keys for concrete generic struct instances. These keys are opaque
+identities to bytecode consumers; runtime validation checks the complete
+layout associated with the actual key. The encoding does not itself certify
+ownership. Format 14 and opcode count 65 are unchanged; semantic revision 24
+invalidates previous compiler cache artifacts. General static nominal identity
+checking for erased `Any` values remains out of scope.
+
+### Format 15 — concrete owned enum layouts
+
+After the existing struct layout table, format 15 appends an enum table:
+`u32 enum_count`, then each name string, `u32 variant_count`, each variant
+name string, `u32 payload_count`, and that many ordered owned shapes. Names
+are canonically ordered; duplicate names or variants are rejected by the decoder.
+Owned shape tag 12 references an enum by name. Layout verification checks mixed
+struct/enum graphs; Option and Result remain built-in reserved enum names.
+MakeEnum retains its opcode and validates known certified payload types; VM
+checks actual erased payloads. Read-loan extraction checks the selected variant
+and all of its payloads recursively. No general typed Any ABI is introduced.

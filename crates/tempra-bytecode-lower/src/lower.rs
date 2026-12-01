@@ -11,6 +11,26 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
         .map_err(|errors| BytecodeLowerError::TirVerification(format!("{:?}", errors)))?;
 
     let mut bc_module = BytecodeModule::new();
+    for (name, fields) in &module.owned_struct_layouts {
+        let fields = fields
+            .iter()
+            .map(|(field, ty)| Ok((field.clone(), map_owned_shape(ty)?)))
+            .collect::<Result<_, BytecodeLowerError>>()?;
+        bc_module.owned_struct_layouts.insert(name.clone(), fields);
+    }
+    for (name, variants) in &module.owned_enum_layouts {
+        let variants = variants
+            .iter()
+            .map(|(variant, payloads)| {
+                let shapes = payloads
+                    .iter()
+                    .map(map_owned_shape)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((variant.clone(), shapes))
+            })
+            .collect::<Result<_, BytecodeLowerError>>()?;
+        bc_module.owned_enum_layouts.insert(name.clone(), variants);
+    }
     let mut ordered_functions: Vec<_> = module.functions.iter().collect();
     ordered_functions.sort_by_key(|function| function.id.0);
 
@@ -54,6 +74,15 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
         let ret = map_type(&tir_func.return_type, &bc_module)?;
         let mut bc_func = BytecodeFunction::new(tir_func.name.clone(), params, ret);
         bc_func.is_extern = tir_func.is_extern;
+        bc_func.return_borrow = tir_func
+            .return_borrow
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| {
+                BytecodeLowerError::UnsupportedType(
+                    "return borrow parameter index exceeds u32".into(),
+                )
+            })?;
         bc_func.inout_params = if tir_func.inout_params.is_empty() {
             vec![false; tir_func.params.len()]
         } else {
@@ -88,6 +117,40 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
     Ok(bc_module)
 }
 
+fn map_owned_shape(
+    ty: &TirType,
+) -> Result<tempra_bytecode::owned_layout::OwnedReadShape, BytecodeLowerError> {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    Ok(match ty {
+        TirType::Unit => Shape::Unit,
+        TirType::Bool => Shape::Bool,
+        TirType::Int64 => Shape::Int64,
+        TirType::UInt64 => Shape::UInt64,
+        TirType::UInt8 => Shape::UInt8,
+        TirType::Float64 => Shape::Float64,
+        TirType::String => Shape::String,
+        TirType::Array(inner) => Shape::Array(Box::new(map_owned_shape(inner)?)),
+        TirType::Tuple(elements) => Shape::Tuple(
+            elements
+                .iter()
+                .map(map_owned_shape)
+                .collect::<Result<_, _>>()?,
+        ),
+        TirType::Option(inner) => Shape::Option(Box::new(map_owned_shape(inner)?)),
+        TirType::Result(ok, err) => Shape::Result(
+            Box::new(map_owned_shape(ok)?),
+            Box::new(map_owned_shape(err)?),
+        ),
+        TirType::Struct(name) => Shape::Struct(name.clone()),
+        TirType::Enum(name) => Shape::Enum(name.clone()),
+        _ => {
+            return Err(BytecodeLowerError::UnsupportedType(
+                "uncertified owned read shape".into(),
+            ))
+        }
+    })
+}
+
 fn lower_function(
     tir_func: &TirFunction,
     bc_module: &mut BytecodeModule,
@@ -104,6 +167,13 @@ fn lower_function(
 
     let mut bc_func = BytecodeFunction::new(tir_func.name.clone(), params, ret);
     bc_func.is_extern = tir_func.is_extern;
+    bc_func.return_borrow = tir_func
+        .return_borrow
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| {
+            BytecodeLowerError::UnsupportedType("return borrow parameter index exceeds u32".into())
+        })?;
     bc_func.inout_params = if tir_func.inout_params.is_empty() {
         vec![false; tir_func.params.len()]
     } else {
@@ -326,6 +396,20 @@ impl<'a> FunctionLowerer<'a> {
                 self.load_val(*index)?;
                 self.load_val(*value)?;
                 self.emit(BytecodeInstr::InoutSliceSet(LocalId(*parameter as u32)));
+            }
+            TirInstr::BorrowReadArray(res, slot) => {
+                let local = *self
+                    .slot_to_local
+                    .get(slot)
+                    .ok_or_else(|| BytecodeLowerError::UnknownSlot(format!("${}", slot.0)))?;
+                self.emit(BytecodeInstr::BorrowReadArray(local));
+                self.store_res(*res)?;
+            }
+            TirInstr::ReadInoutSlice(res, parameter, start, end) => {
+                self.load_val(*start)?;
+                self.load_val(*end)?;
+                self.emit(BytecodeInstr::ReadInoutSlice(LocalId(*parameter as u32)));
+                self.store_res(*res)?;
             }
             TirInstr::InoutSliceLen(res, parameter) => {
                 self.emit(BytecodeInstr::InoutSliceLen(LocalId(*parameter as u32)));
@@ -599,6 +683,7 @@ impl<'a> FunctionLowerer<'a> {
                         let enum_name = match ty {
                             tempra_tir::ir::TirType::Option(_) => "Option",
                             tempra_tir::ir::TirType::Result(_, _) => "Result",
+                            TirType::Enum(name) => name.as_str(),
                             _ => "Enum",
                         };
                         let enum_id = self
@@ -882,10 +967,12 @@ impl<'a> FunctionLowerer<'a> {
             TirInstr::Tag(_, _) => Ok(BytecodeType::String),
             TirInstr::Unwrap(_, _, _, _) => Ok(BytecodeType::Any),
             TirInstr::GetIndex(_, _, _) => Ok(BytecodeType::Any),
-            TirInstr::Slice(_, _, _, _) => Ok(BytecodeType::Any),
+            TirInstr::Slice(_, _, _, _)
+            | TirInstr::ReadInoutSlice(_, _, _, _)
+            | TirInstr::BorrowReadArray(_, _) => Ok(BytecodeType::ReadSlice),
             TirInstr::Len(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Size(_, _) => Ok(BytecodeType::Int64),
-            TirInstr::Bytes(_, _) => Ok(BytecodeType::Any),
+            TirInstr::Bytes(_, _) => Ok(BytecodeType::ReadSlice),
             TirInstr::ArrayPush(_, _, _) => Ok(BytecodeType::Any),
             _ => Err(BytecodeLowerError::UnsupportedInstr(format!(
                 "Cannot infer type for {:?}",
@@ -925,6 +1012,8 @@ fn get_instr_res_id(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::Tag(id, _)
         | TirInstr::Unwrap(id, _, _, _)
         | TirInstr::GetIndex(id, _, _)
+        | TirInstr::ReadInoutSlice(id, _, _, _)
+        | TirInstr::BorrowReadArray(id, _)
         | TirInstr::Slice(id, _, _, _)
         | TirInstr::Len(id, _)
         | TirInstr::Size(id, _)
@@ -978,7 +1067,7 @@ fn map_type(ty: &TirType, module: &BytecodeModule) -> Result<BytecodeType, Bytec
         TirType::Result(_, _) => Ok(BytecodeType::Any),
         TirType::Option(_) => Ok(BytecodeType::Any),
         TirType::Array(_) => Ok(BytecodeType::Any),
-        TirType::Slice(_) => Ok(BytecodeType::Any),
+        TirType::Slice(_) => Ok(BytecodeType::ReadSlice),
         TirType::Tuple(_) => Ok(BytecodeType::Any),
         TirType::Struct(_) => Ok(BytecodeType::Any),
         TirType::Enum(_) => Ok(BytecodeType::Any),

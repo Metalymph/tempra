@@ -13,6 +13,7 @@ use tempra_tir::ir::{
     TirBlockId, TirConst, TirFunction, TirFunctionId, TirInstr, TirKey, TirModule, TirSlotId,
     TirType, TirValueId,
 };
+use tempra_tir::verifier::{verify_module_with_types, VerifiedTypes};
 
 /// A stable structural position within a TIR function body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,11 +58,11 @@ pub enum DirectCapabilitySource {
     IntegerSubtraction,
     /// A potentially overflowing `Int64` multiplication.
     IntegerMultiplication,
-    /// A potentially failing enum payload unwrap.
+    /// A potentially failing payload projection, possibly allocating for nominal or unknown types.
     Unwrap,
     /// A constant-index `Get` operation.
     ConstantIndexGet,
-    /// A dynamic-index `GetIndex` operation.
+    /// A dynamic-index `GetIndex` operation, including possible element-copy allocation.
     DynamicIndexGet,
     /// Exclusive slice element write: bounds check and possible COW allocation.
     ExclusiveSliceWrite,
@@ -680,7 +681,29 @@ fn infer_parameter_closure_targets(
 /// Analyzes direct and transitive capability requirements of a TIR module.
 ///
 /// Resolves provable closure targets conservatively and rejects unresolved indirect calls.
+/// When payload projections are present, obtains verified type facts. If verification
+/// fails, the standalone analysis retains its legacy structural diagnostics but
+/// classifies every unresolved payload projection conservatively.
 pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnalysisError> {
+    analyze_impl(module, None)
+}
+
+/// Analyzes a module using type facts already produced by the TIR verifier.
+///
+/// `verified` must come from successful verification of this exact, unchanged
+/// module. This is an internal compiler integration API, not a verification
+/// boundary for externally supplied type facts.
+pub fn analyze_with_verified_types(
+    module: &TirModule,
+    verified: &VerifiedTypes,
+) -> Result<CapabilityAnalysis, CapabilityAnalysisError> {
+    analyze_impl(module, Some(verified))
+}
+
+fn analyze_impl(
+    module: &TirModule,
+    verified: Option<&VerifiedTypes>,
+) -> Result<CapabilityAnalysis, CapabilityAnalysisError> {
     let mut functions: Vec<&TirFunction> = module.functions.iter().collect();
     functions.sort_by_key(|function| function.id.0);
 
@@ -704,6 +727,24 @@ pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnaly
             }
         }
     }
+
+    // Standalone callers may use hand-built TIR for structural effect analysis.
+    // Only successful verification establishes eligibility for the legacy builtin
+    // projection contract. The driver passes its existing facts and never re-verifies here.
+    let computed_types = if verified.is_none()
+        && functions.iter().any(|function| {
+            function.blocks.iter().any(|block| {
+                block
+                    .instrs
+                    .iter()
+                    .any(|instr| matches!(instr, TirInstr::Unwrap(_, _, _, _)))
+            })
+        }) {
+        verify_module_with_types(module).ok()
+    } else {
+        None
+    };
+    let verified = verified.or(computed_types.as_ref());
 
     let function_by_id: HashMap<TirFunctionId, &TirFunction> = functions
         .iter()
@@ -742,6 +783,7 @@ pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnaly
         .filter(|function| !function.is_extern && !function.blocks.is_empty())
     {
         let state_index = state_indices[&function.id];
+        let verified_value_types = verified.and_then(|types| types.functions.get(&function.id));
         let mut value_types: HashMap<TirValueId, TirType> =
             function.params.iter().cloned().collect();
         let mut slot_types: HashMap<TirSlotId, TirType> = HashMap::new();
@@ -760,7 +802,7 @@ pub fn analyze(module: &TirModule) -> Result<CapabilityAnalysis, CapabilityAnaly
                 };
 
                 if let Some((capabilities, source)) =
-                    classify_instruction(instruction, &value_types)
+                    classify_instruction(instruction, &value_types, verified_value_types)
                 {
                     record_origin(
                         &mut states[state_index],
@@ -1098,6 +1140,7 @@ fn local_fact_order(fact: &LocalEffectFact) -> (usize, usize, usize, u8, u8) {
 fn classify_instruction(
     instruction: &TirInstr,
     value_types: &HashMap<TirValueId, TirType>,
+    verified_value_types: Option<&HashMap<TirValueId, TirType>>,
 ) -> Option<(CapabilitySet, DirectCapabilitySource)> {
     if matches!(instruction, TirInstr::BorrowSliceInout(_, _, _, _)) {
         return Some((
@@ -1132,7 +1175,20 @@ fn classify_instruction(
             (Capability::Panic, DirectCapabilitySource::ConstantIndexGet)
         }
         TirInstr::Get(_, _, TirKey::Field(_)) | TirInstr::Set(_, _, _, _) => return None,
-        TirInstr::Unwrap(_, _, _, _) => (Capability::Panic, DirectCapabilitySource::Unwrap),
+        TirInstr::Unwrap(_, target, _, _) => {
+            // Preserve the established builtin Option/Result effect contract only
+            // for verified operand types. Nominal and unresolved payload projections
+            // may clone allocating values; a missing fact is not a builtin proof.
+            let target_type = verified_value_types.and_then(|types| types.get(target));
+            let mut capabilities = CapabilitySet::singleton(Capability::Panic);
+            if !matches!(
+                target_type,
+                Some(TirType::Option(_) | TirType::Result(_, _))
+            ) {
+                capabilities.insert(Capability::Alloc);
+            }
+            return Some((capabilities, DirectCapabilitySource::Unwrap));
+        }
         TirInstr::Add(_, operand, _)
             if matches!(
                 value_types.get(operand),
@@ -1164,10 +1220,35 @@ fn classify_instruction(
             )
         }
         TirInstr::Div(_, _, _) => (Capability::Panic, DirectCapabilitySource::Division),
-        TirInstr::GetIndex(_, _, _) | TirInstr::InoutSliceGet(_, _, _) => {
+        TirInstr::GetIndex(_, object, _) => {
+            // GetIndex materializes a value. A String/tuple/enum/struct clone may
+            // allocate; an array clone only retains its Rc. Missing type facts
+            // are not proof of allocation-free execution.
+            let non_allocating = match value_types.get(object) {
+                Some(TirType::Array(inner) | TirType::Slice(inner)) => matches!(
+                    inner.as_ref(),
+                    TirType::Unit
+                        | TirType::Bool
+                        | TirType::Int64
+                        | TirType::UInt64
+                        | TirType::UInt8
+                        | TirType::Float64
+                        | TirType::Array(_)
+                        | TirType::Slice(_)
+                ),
+                Some(TirType::String) => true,
+                _ => false,
+            };
+            let mut capabilities = CapabilitySet::singleton(Capability::Panic);
+            if !non_allocating {
+                capabilities.insert(Capability::Alloc);
+            }
+            return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
+        }
+        TirInstr::InoutSliceGet(_, _, _) => {
             (Capability::Panic, DirectCapabilitySource::DynamicIndexGet)
         }
-        TirInstr::BorrowSliceInout(_, _, _, _) => {
+        TirInstr::BorrowSliceInout(_, _, _, _) | TirInstr::ReadInoutSlice(_, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::InoutSliceSet(_, _, _) | TirInstr::InoutSliceLen(_, _) => return None,
@@ -1179,6 +1260,7 @@ fn classify_instruction(
         | TirInstr::BindInout(_, _)
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
+        | TirInstr::BorrowReadArray(_, _)
         | TirInstr::Store(_, _)
         | TirInstr::Call(_, _, _)
         | TirInstr::Add(_, _, _)
@@ -1260,9 +1342,31 @@ fn record_instruction_type(
         | TirInstr::Size(result, _)
         | TirInstr::InoutSliceLen(result, _) => Some((*result, TirType::Int64)),
         TirInstr::Bytes(result, _) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
+        TirInstr::Slice(result, object, _, _) => match value_types.get(object) {
+            Some(TirType::Array(inner) | TirType::Slice(inner)) => {
+                Some((*result, TirType::Slice(inner.clone())))
+            }
+            Some(TirType::String) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
+            _ => None,
+        },
+        TirInstr::GetIndex(result, object, _) => match value_types.get(object) {
+            Some(TirType::Array(inner) | TirType::Slice(inner)) => {
+                Some((*result, (**inner).clone()))
+            }
+            Some(TirType::String) => Some((*result, TirType::UInt8)),
+            _ => None,
+        },
         TirInstr::ArrayPush(result, array, _) => {
             value_types.get(array).cloned().map(|ty| (*result, ty))
         }
+        TirInstr::BorrowReadArray(result, slot) => match slot_types.get(slot) {
+            Some(TirType::Array(inner)) => Some((*result, TirType::Slice(inner.clone()))),
+            _ => None,
+        },
+        TirInstr::ReadInoutSlice(result, parameter, _, _) => function
+            .params
+            .get(*parameter)
+            .map(|(_, ty)| (*result, ty.clone())),
         TirInstr::InoutSliceGet(result, parameter, _) => match function.params.get(*parameter) {
             Some((_, TirType::Slice(inner))) => Some((*result, (**inner).clone())),
             _ => None,
@@ -1275,8 +1379,6 @@ fn record_instruction_type(
         | TirInstr::Unwrap(_, _, _, _)
         | TirInstr::BindInout(_, _)
         | TirInstr::Store(_, _)
-        | TirInstr::GetIndex(_, _, _)
-        | TirInstr::Slice(_, _, _, _)
         | TirInstr::BorrowSliceInout(_, _, _, _)
         | TirInstr::InoutSliceSet(_, _, _) => None,
     };

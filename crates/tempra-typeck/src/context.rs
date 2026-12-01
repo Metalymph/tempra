@@ -204,7 +204,213 @@ impl Default for TypeContext {
     }
 }
 
+/// Work limit for one concrete-layout ownership proof. Each materialized
+/// type node is charged before cloning, including repeated generic arguments.
+/// Exhaustion is conservative: no owned-layout proof is produced.
+#[derive(Debug)]
+pub struct TypeExpansionBudget {
+    remaining_nodes: usize,
+}
+
+impl Default for TypeExpansionBudget {
+    fn default() -> Self {
+        Self {
+            remaining_nodes: 4096,
+        }
+    }
+}
+
+impl TypeExpansionBudget {
+    /// Consume one unit of traversal or construction work.
+    pub fn charge_node(&mut self) -> Option<()> {
+        self.remaining_nodes = self.remaining_nodes.checked_sub(1)?;
+        Some(())
+    }
+
+    /// Charge the complete concrete type tree before a deep clone or hash.
+    /// Repeated subtrees count separately; unresolved types cannot certify.
+    pub fn charge_type(&mut self, ty: &Type) -> Option<()> {
+        self.charge_type_at(ty, 0)
+    }
+
+    fn charge_type_at(&mut self, ty: &Type, depth: usize) -> Option<()> {
+        if depth >= 64 {
+            return None;
+        }
+        self.charge_node()?;
+        match ty {
+            Type::GenericParam { .. }
+            | Type::Projection { .. }
+            | Type::Associated(_, _)
+            | Type::SelfType
+            | Type::Unknown
+            | Type::Error => return None,
+            Type::Array(inner)
+            | Type::Slice(inner)
+            | Type::Option(inner)
+            | Type::ArrayIter(inner)
+            | Type::SliceIter(inner)
+            | Type::Meta(inner) => self.charge_type_at(inner, depth + 1)?,
+            Type::Tuple(items) | Type::Struct(_, items) | Type::Enum(_, items) => {
+                for item in items {
+                    self.charge_type_at(item, depth + 1)?;
+                }
+            }
+            Type::Result(ok, err) => {
+                self.charge_type_at(ok, depth + 1)?;
+                self.charge_type_at(err, depth + 1)?;
+            }
+            Type::Function(params, ret) => {
+                for param in params {
+                    self.charge_type_at(param, depth + 1)?;
+                }
+                self.charge_type_at(ret, depth + 1)?;
+            }
+            _ => {}
+        }
+        Some(())
+    }
+}
+
 impl TypeContext {
+    /// Return the complete ordered layout of a non-generic enum, charging
+    /// every payload before cloning it. Generic enum specialization is deferred.
+    pub fn concrete_enum_variants_with_budget(
+        &self,
+        name: &str,
+        budget: &mut TypeExpansionBudget,
+    ) -> Option<std::collections::BTreeMap<String, Vec<Type>>> {
+        let info = self.enums.get(name)?;
+        if !info.generic_params.is_empty()
+            || info.variants.is_empty()
+            || name.is_empty()
+            || name.starts_with('$')
+            || matches!(name, "Option" | "Result")
+        {
+            return None;
+        }
+        let mut variants: Vec<_> = info.variants.iter().collect();
+        variants.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut result = std::collections::BTreeMap::new();
+        for (variant, payloads) in variants {
+            budget.charge_node()?;
+            if variant.is_empty() || payloads.len() > u16::MAX as usize {
+                return None;
+            }
+            for payload in payloads {
+                budget.charge_type(payload)?;
+            }
+            result.insert(variant.clone(), payloads.clone());
+        }
+        Some(result)
+    }
+
+    /// Instantiate fields of a concrete struct using its declared generic IDs.
+    /// Unresolved projections and generic parameters are not ownership proofs.
+    /// This read-only subset deliberately does not perform interface solving.
+    pub fn concrete_struct_fields(
+        &self,
+        name: &str,
+        args: &[Type],
+    ) -> Option<std::collections::BTreeMap<String, Type>> {
+        self.concrete_struct_fields_with_budget(name, args, &mut TypeExpansionBudget::default())
+    }
+
+    /// Instantiate fields within a caller's cumulative ownership-proof budget.
+    /// The substitution map borrows arguments rather than cloning them eagerly.
+    pub fn concrete_struct_fields_with_budget(
+        &self,
+        name: &str,
+        args: &[Type],
+        budget: &mut TypeExpansionBudget,
+    ) -> Option<std::collections::BTreeMap<String, Type>> {
+        fn substitute(
+            ty: &Type,
+            args: &HashMap<GenericParamId, &Type>,
+            budget: &mut TypeExpansionBudget,
+            depth: usize,
+        ) -> Option<Type> {
+            if depth >= 64 {
+                return None;
+            }
+            budget.charge_node()?;
+            fn list(
+                items: &[Type],
+                args: &HashMap<GenericParamId, &Type>,
+                budget: &mut TypeExpansionBudget,
+                depth: usize,
+            ) -> Option<Vec<Type>> {
+                items
+                    .iter()
+                    .map(|ty| substitute(ty, args, budget, depth))
+                    .collect()
+            }
+            Some(match ty {
+                Type::GenericParam { id, .. } => {
+                    let concrete = *args.get(id)?;
+                    budget.charge_type_at(concrete, depth)?;
+                    (*concrete).clone()
+                }
+                Type::Projection { .. }
+                | Type::Associated(_, _)
+                | Type::SelfType
+                | Type::Unknown
+                | Type::Error => return None,
+                Type::Array(t) => Type::Array(Box::new(substitute(t, args, budget, depth + 1)?)),
+                Type::Slice(t) => Type::Slice(Box::new(substitute(t, args, budget, depth + 1)?)),
+                Type::Option(t) => Type::Option(Box::new(substitute(t, args, budget, depth + 1)?)),
+                Type::ArrayIter(t) => {
+                    Type::ArrayIter(Box::new(substitute(t, args, budget, depth + 1)?))
+                }
+                Type::SliceIter(t) => {
+                    Type::SliceIter(Box::new(substitute(t, args, budget, depth + 1)?))
+                }
+                Type::Meta(t) => Type::Meta(Box::new(substitute(t, args, budget, depth + 1)?)),
+                Type::Result(a, b) => Type::Result(
+                    Box::new(substitute(a, args, budget, depth + 1)?),
+                    Box::new(substitute(b, args, budget, depth + 1)?),
+                ),
+                Type::Tuple(ts) => Type::Tuple(list(ts, args, budget, depth + 1)?),
+                Type::Function(ps, r) => Type::Function(
+                    list(ps, args, budget, depth + 1)?,
+                    Box::new(substitute(r, args, budget, depth + 1)?),
+                ),
+                Type::Struct(n, ts) => Type::Struct(n.clone(), list(ts, args, budget, depth + 1)?),
+                Type::Enum(n, ts) => Type::Enum(n.clone(), list(ts, args, budget, depth + 1)?),
+                other => other.clone(),
+            })
+        }
+        let info = self.structs.get(name)?;
+        if info.generic_params.len() != args.len() {
+            return None;
+        }
+        for arg in args {
+            budget.charge_type(arg)?;
+        }
+        let substitutions = info
+            .generic_params
+            .iter()
+            .zip(args)
+            .map(|(p, t)| (p.id, t))
+            .collect();
+        let mut fields = std::collections::BTreeMap::new();
+        // Charge before collecting field references; sort by field name so
+        // budget consumption and failure are independent of HashMap order.
+        for (name, field) in &info.fields {
+            budget.charge_node()?;
+            fields.insert(name, field);
+        }
+        fields
+            .into_iter()
+            .map(|(field, info)| {
+                Some((
+                    (*field).clone(),
+                    substitute(&info.ty, &substitutions, budget, 0)?,
+                ))
+            })
+            .collect()
+    }
+
     pub fn new() -> Self {
         let mut ctx = Self {
             functions: HashMap::new(),
@@ -1236,5 +1442,114 @@ impl TypeContext {
                 span,
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod concrete_expansion_tests {
+    use super::*;
+
+    pub(crate) fn parameter() -> Type {
+        Type::GenericParam {
+            id: GenericParamId(700),
+            name: "T".into(),
+            constraint: None,
+        }
+    }
+
+    pub(crate) fn register(ctx: &mut TypeContext, name: &str, field: Type) {
+        ctx.structs.insert(
+            name.into(),
+            StructInfo {
+                visibility: Visibility::Private,
+                generic_params: vec![GenericParam {
+                    id: GenericParamId(700),
+                    name: "T".into(),
+                    constraint: None,
+                }],
+                fields: HashMap::from([(
+                    "value".into(),
+                    StructFieldInfo {
+                        visibility: Visibility::Private,
+                        ty: field,
+                        is_mutable: false,
+                        has_default: false,
+                    },
+                )]),
+                field_order: vec!["value".into()],
+            },
+        );
+    }
+
+    #[test]
+    fn a4_1a2b_f01_budget_charges_each_repeated_argument_before_copy() {
+        let mut ctx = TypeContext::new();
+        register(
+            &mut ctx,
+            "Pair",
+            Type::Tuple(vec![parameter(), parameter()]),
+        );
+        let arg = Type::Tuple(vec![Type::Int, Type::Int]);
+        let mut budget = TypeExpansionBudget {
+            remaining_nodes: 12,
+        };
+        assert!(ctx
+            .concrete_struct_fields_with_budget("Pair", std::slice::from_ref(&arg), &mut budget)
+            .is_none());
+        assert!(budget.charge_node().is_none());
+
+        let mut budget = TypeExpansionBudget {
+            remaining_nodes: 13,
+        };
+        let fields = ctx
+            .concrete_struct_fields_with_budget("Pair", std::slice::from_ref(&arg), &mut budget)
+            .unwrap();
+        assert_eq!(fields["value"], Type::Tuple(vec![arg.clone(), arg.clone()]));
+        assert!(ctx
+            .concrete_struct_fields_with_budget("Pair", &[arg], &mut budget)
+            .is_none());
+    }
+
+    #[test]
+    fn a4_1a2b_f01_cumulative_budget_bounds_expanding_specializations() {
+        let mut ctx = TypeContext::new();
+        register(
+            &mut ctx,
+            "Grow",
+            Type::Array(Box::new(Type::Struct(
+                "Grow".into(),
+                vec![Type::Tuple(vec![parameter(), parameter()])],
+            ))),
+        );
+        let mut budget = TypeExpansionBudget::default();
+        let mut args = vec![Type::Int];
+        // The first small instance is valid, but the chain must exhaust
+        // its shared budget well before the nominal depth limit of 64.
+        for step in 0..16 {
+            let Some(mut fields) =
+                ctx.concrete_struct_fields_with_budget("Grow", &args, &mut budget)
+            else {
+                assert!(step > 0);
+                assert!(budget.charge_node().is_none());
+                return;
+            };
+            let Type::Array(inner) = fields.remove("value").unwrap() else {
+                panic!("array field")
+            };
+            let Type::Struct(name, next) = *inner else {
+                panic!("nominal element")
+            };
+            assert_eq!(name, "Grow");
+            args = next;
+        }
+        panic!("expanding layout escaped its budget");
+    }
+
+    #[test]
+    fn a4_1a2b_f01_rejects_unresolved_arguments_inside_iterators() {
+        let mut ctx = TypeContext::new();
+        register(&mut ctx, "Phantom", Type::Int);
+        let arg = Type::ArrayIter(Box::new(parameter()));
+        assert!(ctx.concrete_struct_fields("Phantom", &[arg]).is_none());
     }
 }

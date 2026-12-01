@@ -585,6 +585,8 @@ fn opcode_ids_are_unique_and_within_bounds() {
         BytecodeInstr::InoutSliceGet(LocalId(0)),
         BytecodeInstr::InoutSliceSet(LocalId(0)),
         BytecodeInstr::InoutSliceLen(LocalId(0)),
+        BytecodeInstr::ReadInoutSlice(LocalId(0)),
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
         BytecodeInstr::AddI64LL(
             tempra_bytecode::function::LocalId(0),
             tempra_bytecode::function::LocalId(0),
@@ -1449,4 +1451,529 @@ fn a1_verifier_rejects_pending_exclusive_fused_local_reads() {
         let error = tempra_bytecode::verify::verify_module(&invalid).unwrap_err();
         assert!(error.to_string().contains("exclusive argument is pending"));
     }
+}
+
+#[test]
+fn a3_2a_read_slice_boundary_checks_descriptor() {
+    use std::rc::Rc;
+    let mut module = BytecodeModule::new();
+    let mut function = BytecodeFunction::new(
+        "observe".into(),
+        vec![BytecodeType::ReadSlice],
+        BytecodeType::Int64,
+    );
+    function.locals = function.params.clone();
+    function.max_stack = 1;
+    function.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::Len,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(function);
+    let parent = Rc::new(vec![VmValue::Int64(7), VmValue::Int64(8)]);
+    let valid = VmValue::Slice {
+        parent: parent.clone(),
+        start: 1,
+        end: 2,
+    };
+    assert_eq!(
+        run_function(&module, "observe", vec![valid]).unwrap(),
+        VmValue::Int64(1)
+    );
+    let wrong_type = VmValue::Array(parent.clone());
+    assert!(matches!(
+        run_function(&module, "observe", vec![wrong_type]),
+        Err(VmError::TypeMismatch { .. })
+    ));
+    let wrong_bounds = VmValue::Slice {
+        parent,
+        start: 1,
+        end: 3,
+    };
+    assert!(matches!(
+        run_function(&module, "observe", vec![wrong_bounds]),
+        Err(VmError::InvalidSliceRange { .. })
+    ));
+}
+
+fn a3_2b1_vm_downgrade_module() -> BytecodeModule {
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let two = module.add_constant(BytecodeConstant::Int64(2));
+    let three = module.add_constant(BytecodeConstant::Int64(3));
+    let ten = module.add_constant(BytecodeConstant::Int64(10));
+    let twenty = module.add_constant(BytecodeConstant::Int64(20));
+    let thirty = module.add_constant(BytecodeConstant::Int64(30));
+    let ninety_nine = module.add_constant(BytecodeConstant::Int64(99));
+    let forty_two = module.add_constant(BytecodeConstant::Int64(42));
+    let mut normalize = BytecodeFunction::new(
+        "normalize".into(),
+        vec![BytecodeType::ExclusiveSlice],
+        BytecodeType::ReadSlice,
+    );
+    normalize.inout_params[0] = true;
+    normalize.return_borrow = Some(0);
+    normalize.locals = normalize.params.clone();
+    normalize.max_stack = 2;
+    normalize.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(ninety_nine),
+        BytecodeInstr::InoutSliceSet(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(two),
+        BytecodeInstr::ReadInoutSlice(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    let normalize_id = module.add_function(normalize);
+    let mut overwrite = BytecodeFunction::new(
+        "overwrite".into(),
+        vec![BytecodeType::ExclusiveSlice],
+        BytecodeType::Unit,
+    );
+    overwrite.inout_params[0] = true;
+    overwrite.locals = overwrite.params.clone();
+    overwrite.max_stack = 2;
+    overwrite.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(forty_two),
+        BytecodeInstr::InoutSliceSet(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    let overwrite_id = module.add_function(overwrite);
+    let mut main = BytecodeFunction::new("main".into(), vec![], BytecodeType::Int64);
+    main.locals = vec![
+        BytecodeType::Any,
+        BytecodeType::ReadSlice,
+        BytecodeType::Int64,
+    ];
+    main.max_stack = 3;
+    main.code = vec![
+        BytecodeInstr::ConstI64(ten),
+        BytecodeInstr::ConstI64(twenty),
+        BytecodeInstr::ConstI64(thirty),
+        BytecodeInstr::MakeArray(3),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(three),
+        BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        BytecodeInstr::Call(normalize_id, 1),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::GetIndex,
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        BytecodeInstr::Call(overwrite_id, 1),
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::GetIndex,
+        BytecodeInstr::AddI64,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(main);
+    module
+}
+
+#[test]
+fn a3_2b1_vm_downgrade_releases_exclusive_loan_and_honors_last_use() {
+    let module = a3_2b1_vm_downgrade_module();
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    assert_eq!(
+        run_function(&module, "main", vec![]).unwrap(),
+        VmValue::Int64(141)
+    );
+    let bytes = tempra_bytecode::serialize::encode_module(&module).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(141)
+    );
+}
+
+#[test]
+fn a3_2b1_vm_rejects_reborrow_with_live_returned_read_loan() {
+    let mut module = a3_2b1_vm_downgrade_module();
+    let main = &mut module.functions[2];
+    main.code.splice(
+        18..18,
+        [
+            BytecodeInstr::LoadLocal(LocalId(1)),
+            BytecodeInstr::Len,
+            BytecodeInstr::Pop,
+        ],
+    );
+    let error = tempra_bytecode::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan is live"));
+}
+
+#[test]
+fn a3_2b1_vm_rejects_laundering_read_loan_into_any_slot() {
+    let mut module = a3_2b1_vm_downgrade_module();
+    module.functions[2].locals[1] = BytecodeType::Any;
+    let error = tempra_bytecode::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("unsupported operation or ABI"));
+}
+
+#[test]
+fn a3_2b1_vm_checks_downgrade_bounds() {
+    let mut module = a3_2b1_vm_downgrade_module();
+    let four = module.add_constant(BytecodeConstant::Int64(4));
+    module.functions[0].code[4] = BytecodeInstr::ConstI64(four);
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    assert!(matches!(
+        run_function(&module, "main", vec![]),
+        Err(VmError::InvalidSliceRange { .. })
+    ));
+}
+
+#[test]
+fn a3_2b1_vm_rejects_forged_host_read_loan() {
+    use crate::value::VmBorrow;
+    let mut module = BytecodeModule::new();
+    let mut observe = BytecodeFunction::new(
+        "observe".into(),
+        vec![BytecodeType::ReadSlice],
+        BytecodeType::Int64,
+    );
+    observe.locals = observe.params.clone();
+    observe.max_stack = 1;
+    observe.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::Len,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(observe);
+    let forged = VmValue::ReadLoan(VmBorrow {
+        owner_frame: 1,
+        local_id: LocalId(0),
+        mutable: false,
+        range: Some((0, 1)),
+    });
+    let error = run_function(&module, "observe", vec![forged]).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("cannot enter the VM from the host"));
+}
+
+#[test]
+fn a3_2b1_vm_checks_opaque_escape_in_legacy_read_parameter_callee() {
+    let mut module = a3_2b1_vm_downgrade_module();
+    let mut pack = BytecodeFunction::new(
+        "pack".into(),
+        vec![BytecodeType::ReadSlice],
+        BytecodeType::Unit,
+    );
+    pack.locals = pack.params.clone();
+    pack.max_stack = 1;
+    pack.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::MakeTuple(1),
+        BytecodeInstr::Pop,
+        BytecodeInstr::Return,
+    ];
+    let pack_id = module.add_function(pack);
+    module.functions[2].code.splice(
+        10..10,
+        [
+            BytecodeInstr::LoadLocal(LocalId(1)),
+            BytecodeInstr::Call(pack_id, 1),
+        ],
+    );
+    // An ordinary read parameter can carry a frame loan from its caller.
+    // This escape is now rejected before execution, independently of the caller.
+    let error = tempra_bytecode::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan escapes"));
+    assert!(run_function(&module, "main", vec![]).is_err());
+}
+
+fn a3_2b2_read_array_module() -> BytecodeModule {
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let mut f = BytecodeFunction::new(
+        "observe".into(),
+        vec![BytecodeType::Any],
+        BytecodeType::Int64,
+    );
+    f.locals = f.params.clone();
+    f.max_stack = 3;
+    f.code = vec![
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::Slice,
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::GetIndex,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(f);
+    module
+}
+
+#[test]
+fn a3_2b2_vm_reads_original_array() {
+    let module = a3_2b2_read_array_module();
+    let data = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(7)]));
+    assert_eq!(
+        run_function(&module, "observe", vec![data]).unwrap(),
+        VmValue::Int64(7)
+    );
+}
+
+#[test]
+fn a3_2b2_vm_rejects_non_array_owner() {
+    let module = a3_2b2_read_array_module();
+    assert!(matches!(
+        run_function(&module, "observe", vec![VmValue::Int64(7)]),
+        Err(VmError::ExpectedArrayOrSlice)
+    ));
+}
+
+fn a3_2b2_f01_vm_array_reborrow_fixture() -> BytecodeModule {
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].inout_params[0] = true;
+    let mut main =
+        BytecodeFunction::new("main".into(), vec![BytecodeType::Any], BytecodeType::Int64);
+    // BorrowLocalMut requires an actual non-repeating owner initialization,
+    // not a by-value incoming parameter. Store the host value into a new local.
+    main.locals = vec![BytecodeType::Any, BytecodeType::Any];
+    main.max_stack = 1;
+    main.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::BorrowLocalMut(LocalId(1)),
+        BytecodeInstr::Call(FunctionId(0), 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(main);
+    module
+}
+
+#[test]
+fn a3_2b2_f01_vm_resolves_original_owner_and_releases_frames() {
+    let module = a3_2b2_f01_vm_array_reborrow_fixture();
+    let buffer = std::rc::Rc::new(vec![VmValue::Int64(7)]);
+    assert_eq!(
+        run_function(&module, "main", vec![VmValue::Array(buffer.clone())]).unwrap(),
+        VmValue::Int64(7)
+    );
+    assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
+}
+
+#[test]
+fn a3_2b2_f01_vm_rejects_non_array_exclusive_owner() {
+    let module = a3_2b2_f01_vm_array_reborrow_fixture();
+    assert!(matches!(
+        run_function(&module, "main", vec![VmValue::Int64(7)]),
+        Err(VmError::ExpectedArrayOrSlice)
+    ));
+}
+
+#[test]
+fn a4_1a_vm_materializes_only_explicit_owned_values() {
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    for value in [
+        VmValue::String("owned".into()),
+        VmValue::Array(std::rc::Rc::new(vec![VmValue::String("nested".into())])),
+        VmValue::Tuple(vec![VmValue::Int64(7), VmValue::String("tuple".into())]),
+        VmValue::Enum(
+            "Option".into(),
+            "Some".into(),
+            vec![VmValue::String("some".into())],
+        ),
+        VmValue::Enum("Option".into(), "None".into(), vec![]),
+        VmValue::Enum("Result".into(), "Ok".into(), vec![VmValue::Int64(7)]),
+        VmValue::Enum(
+            "Result".into(),
+            "Err".into(),
+            vec![VmValue::String("error".into())],
+        ),
+    ] {
+        let data = VmValue::Array(std::rc::Rc::new(vec![value.clone()]));
+        assert_eq!(run_function(&module, "observe", vec![data]).unwrap(), value);
+    }
+}
+
+#[test]
+fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
+    use crate::value::VmBorrow;
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    let legacy_slice = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(7)]),
+        start: 0,
+        end: 1,
+    };
+    let handle = VmValue::BorrowedLocal(VmBorrow {
+        owner_frame: 99,
+        local_id: LocalId(0),
+        mutable: false,
+        range: None,
+    });
+    for value in [
+        legacy_slice.clone(),
+        VmValue::Array(std::rc::Rc::new(vec![legacy_slice.clone()])),
+        VmValue::Tuple(vec![VmValue::Int64(7), legacy_slice.clone()]),
+        VmValue::Enum("Option".into(), "Some".into(), vec![legacy_slice]),
+        VmValue::Tuple(vec![handle]),
+        VmValue::Struct {
+            name: "Uncertified".into(),
+            fields: vec![],
+        },
+        VmValue::Enum("Option".into(), "Some".into(), vec![]),
+    ] {
+        let data = VmValue::Array(std::rc::Rc::new(vec![value]));
+        assert!(matches!(
+            run_function(&module, "observe", vec![data]),
+            Err(VmError::Message(message)) if message.contains("not an explicitly owned value")
+        ));
+    }
+}
+
+#[test]
+fn a4_1a2_vm_checks_concrete_struct_layout_before_copy() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_struct_layouts.insert(
+        "Record".into(),
+        [
+            ("label".into(), Shape::String),
+            (
+                "points".into(),
+                Shape::Array(Box::new(Shape::Struct("Point".into()))),
+            ),
+        ]
+        .into(),
+    );
+    let point = |name: &str, value: VmValue| VmValue::Struct {
+        name: name.into(),
+        fields: vec![("x".into(), value)],
+    };
+    let record = |points: Vec<VmValue>| VmValue::Struct {
+        name: "Record".into(),
+        fields: vec![
+            ("points".into(), VmValue::Array(std::rc::Rc::new(points))),
+            ("label".into(), VmValue::String("owned".into())),
+        ],
+    };
+    let value = record(vec![point("Point", VmValue::Int64(42))]);
+    let buffer = std::rc::Rc::new(vec![value.clone()]);
+    assert_eq!(
+        run_function(&module, "observe", vec![VmValue::Array(buffer.clone())]).unwrap(),
+        value
+    );
+    assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
+    let legacy = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(1)]),
+        start: 0,
+        end: 1,
+    };
+    for value in [
+        point("Unknown", VmValue::Int64(1)),
+        point("Point", VmValue::String("wrong".into())),
+        record(vec![point("Point", legacy)]),
+        record(vec![point("Unknown", VmValue::Int64(1))]),
+        VmValue::Struct {
+            name: "Point".into(),
+            fields: vec![],
+        },
+        VmValue::Struct {
+            name: "Point".into(),
+            fields: vec![("y".into(), VmValue::Int64(1))],
+        },
+    ] {
+        assert!(
+            matches!(run_function(&module, "observe", vec![VmValue::Array(std::rc::Rc::new(vec![value]))]), Err(VmError::Message(message)) if message.contains("not an explicitly owned value"))
+        );
+    }
+}
+
+#[test]
+fn a4_1a2c_vm_enum_read_loan_checks_all_concrete_payloads() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b2_read_array_module();
+    module.functions[0].ret = BytecodeType::Any;
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            (
+                "Value".into(),
+                vec![Shape::Struct("Point".into()), Shape::String],
+            ),
+        ]
+        .into(),
+    );
+    let point = VmValue::Struct {
+        name: "Point".into(),
+        fields: vec![("x".into(), VmValue::Int64(42))],
+    };
+    let owned = VmValue::Enum(
+        "Choice".into(),
+        "Value".into(),
+        vec![point.clone(), VmValue::String("ok".into())],
+    );
+    let buffer = std::rc::Rc::new(vec![owned.clone()]);
+    assert_eq!(
+        run_function(&module, "observe", vec![VmValue::Array(buffer.clone())]).unwrap(),
+        owned
+    );
+    assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
+    let legacy = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(1)]),
+        start: 0,
+        end: 1,
+    };
+    for value in [
+        VmValue::Enum("Choice".into(), "Missing".into(), vec![]),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![point.clone()]),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![point, legacy]),
+        VmValue::Enum("Unknown".into(), "Empty".into(), vec![]),
+    ] {
+        let data = VmValue::Array(std::rc::Rc::new(vec![value]));
+        assert!(
+            matches!(run_function(&module, "observe", vec![data]), Err(VmError::Message(message)) if message.contains("not an explicitly owned value"))
+        );
+    }
+}
+
+#[test]
+fn a4_1a2c_vm_certified_constructor_checks_erased_argument() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [("Value".into(), vec![Shape::Int64])].into(),
+    );
+    let name = module.add_constant(BytecodeConstant::String("Choice".into()));
+    let variant = module.add_constant(BytecodeConstant::String("Value".into()));
+    let mut f = BytecodeFunction::new("make".into(), vec![BytecodeType::Any], BytecodeType::Any);
+    f.locals = f.params.clone();
+    f.max_stack = 1;
+    f.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::MakeEnum(name, variant, 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(f);
+    let good = VmValue::Int64(7);
+    assert_eq!(
+        run_function(&module, "make", vec![good.clone()]).unwrap(),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![good])
+    );
+    assert!(
+        matches!(run_function(&module, "make", vec![VmValue::String("bad".into())]), Err(VmError::Message(message)) if message.contains("invalid certified enum payload"))
+    );
 }

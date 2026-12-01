@@ -1,0 +1,128 @@
+//! Owned read-element layouts retained independently of erased bytecode types.
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Closed shape language: no borrowed or callable variant can be certified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedReadShape {
+    Unit,
+    Bool,
+    Int64,
+    UInt64,
+    UInt8,
+    Float64,
+    String,
+    Array(Box<Self>),
+    Tuple(Vec<Self>),
+    Option(Box<Self>),
+    Result(Box<Self>, Box<Self>),
+    Struct(String),
+    Enum(String),
+}
+
+/// Canonically ordered concrete nominal fields. Names reference this table.
+pub type OwnedStructLayouts = BTreeMap<String, BTreeMap<String, OwnedReadShape>>;
+
+/// Canonically ordered variants with ordered concrete payload shapes.
+pub type OwnedEnumLayouts = BTreeMap<String, BTreeMap<String, Vec<OwnedReadShape>>>;
+
+/// Maximum nesting of a certified shape, including nominal references.
+pub const MAX_OWNED_LAYOUT_DEPTH: usize = 64;
+
+/// Reject unknown names, internal names, empty field names and recursive layouts.
+/// The verifier does not trust a serialized ownership flag.
+pub fn validate_owned_layouts(layouts: &OwnedStructLayouts) -> bool {
+    validate_nominal_layouts(layouts, &OwnedEnumLayouts::new())
+}
+
+/// Validate both tables in one traversal so mixed nominal cycles are rejected.
+pub fn validate_nominal_layouts(layouts: &OwnedStructLayouts, enums: &OwnedEnumLayouts) -> bool {
+    fn check(
+        ty: &OwnedReadShape,
+        layouts: &OwnedStructLayouts,
+        enums: &OwnedEnumLayouts,
+        active: &mut HashSet<String>,
+        checked: &mut HashMap<String, usize>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_OWNED_LAYOUT_DEPTH {
+            return false;
+        }
+        match ty {
+            OwnedReadShape::Struct(name) | OwnedReadShape::Enum(name) => {
+                if name.is_empty()
+                    || name.starts_with('$')
+                    || (matches!(name.as_str(), "Option" | "Result")
+                        && matches!(ty, OwnedReadShape::Enum(_)))
+                    || (layouts.contains_key(name) && enums.contains_key(name))
+                    || !active.insert(name.clone())
+                {
+                    return false;
+                }
+                if (matches!(ty, OwnedReadShape::Struct(_)) && !layouts.contains_key(name))
+                    || (matches!(ty, OwnedReadShape::Enum(_)) && !enums.contains_key(name))
+                {
+                    active.remove(name);
+                    return false;
+                }
+                if checked.get(name).is_some_and(|previous| *previous >= depth) {
+                    active.remove(name);
+                    return true;
+                }
+                let valid = match ty {
+                    OwnedReadShape::Struct(_) => layouts.get(name).is_some_and(|fields| {
+                        fields.iter().all(|(field, ty)| {
+                            !field.is_empty()
+                                && check(ty, layouts, enums, active, checked, depth + 1)
+                        })
+                    }),
+                    OwnedReadShape::Enum(_) => enums.get(name).is_some_and(|variants| {
+                        !variants.is_empty()
+                            && variants.iter().all(|(variant, payloads)| {
+                                !variant.is_empty()
+                                    && payloads.iter().all(|ty| {
+                                        check(ty, layouts, enums, active, checked, depth + 1)
+                                    })
+                            })
+                    }),
+                    _ => unreachable!(),
+                };
+                active.remove(name);
+                if valid {
+                    checked.insert(name.clone(), depth);
+                }
+                valid
+            }
+            OwnedReadShape::Array(inner) | OwnedReadShape::Option(inner) => {
+                check(inner, layouts, enums, active, checked, depth + 1)
+            }
+            OwnedReadShape::Tuple(elements) => elements
+                .iter()
+                .all(|ty| check(ty, layouts, enums, active, checked, depth + 1)),
+            OwnedReadShape::Result(ok, err) => {
+                check(ok, layouts, enums, active, checked, depth + 1)
+                    && check(err, layouts, enums, active, checked, depth + 1)
+            }
+            _ => true,
+        }
+    }
+    let mut checked = HashMap::new();
+    layouts.keys().all(|name| {
+        check(
+            &OwnedReadShape::Struct(name.clone()),
+            layouts,
+            enums,
+            &mut HashSet::new(),
+            &mut checked,
+            0,
+        )
+    }) && enums.keys().all(|name| {
+        check(
+            &OwnedReadShape::Enum(name.clone()),
+            layouts,
+            enums,
+            &mut HashSet::new(),
+            &mut checked,
+            0,
+        )
+    })
+}

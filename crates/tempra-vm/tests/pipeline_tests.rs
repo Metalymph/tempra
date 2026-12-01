@@ -912,3 +912,382 @@ fn test_experimental_vm_for_expr_complex_body() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(11));
 }
+
+#[test]
+fn a3_2b2_cursor_zip_same_owner_and_empty_slice() {
+    let source = r#"
+        fn main() -> Int64 {
+            let xs = [10, 20, 30]
+            let left = xs[0..2]
+            let right = xs[1..3]
+            let empty = xs[1..1]
+            let pairs = left.zip(right)
+            let total = match pairs[1] {
+                (a, b) => a + b,
+                _ => 0,
+            }
+            total + pairs.len() + empty.zip(right).len()
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(52));
+}
+
+#[test]
+fn a3_2b2_cursor_slice_take_skip_boundaries() {
+    let source = r#"
+        fn main() -> Int64 {
+            let xs = [10, 20, 30, 40]
+            let view = xs[1..3]
+            let empty = xs[2..2]
+            let taken = view.take(1)
+            let skipped = view.skip(1)
+            taken[0] + skipped[0]
+                + view.take(0).len() + view.take(-1).len()
+                + view.take(10).len() + view.skip(-1).len()
+                + view.skip(10).len() + empty.take(1).len()
+                + empty.skip(1).len()
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(54));
+}
+
+#[test]
+fn a3_2b2_cursor_materialization_releases_source_loan() {
+    let source = r#"
+        fn overwrite(inout data: Slice(Int)) { data[0] = 42 }
+        fn main() -> Int64 {
+            var data = [10, 20, 30]
+            let before = data
+            let view = data[1..3]
+            let values = view.take(2)
+            overwrite(inout data[1..2])
+            values[0] + values[1] + data[1] + before[1]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(112));
+}
+
+#[test]
+fn a3_2b2_cursor_receiver_evaluated_once_and_fold_order() {
+    let source = r#"
+        fn digits(a: Int, b: Int) -> Int { a * 10 + b }
+        fn make(inout calls: Int) -> [Int] {
+            calls = calls + 1
+            return [2, 3, 4]
+        }
+        fn main() -> Int64 {
+            var calls = 0
+            let folded = make(inout calls).fold(0, digits)
+            folded + calls * 1000
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(1234));
+}
+
+#[test]
+fn a3_2b2_cursor_scalar_slice_functional_helpers() {
+    let source = r#"
+        fn twice(x: Int) -> Int { x * 2 }
+        fn large(x: Int) -> Bool { x > 2 }
+        fn visit(x: Int) {}
+        fn digits(a: Int, b: Int) -> Int { a * 10 + b }
+        fn main() -> Int64 {
+            let xs = [1, 2, 3, 4]
+            let view = xs[1..4]
+            let empty = xs[0..0]
+            let mapped = view.map(twice)
+            let filtered = view.filter(large)
+            view.for_each(visit)
+            if !view.any(large) || view.all(large) || !empty.all(large) || empty.any(large) {
+                return 0
+            }
+            let empty_reduced = empty.reduce(digits)
+            if empty_reduced is Some(v) { return v }
+            let found = view.find(large)
+            let first = match found {
+                Some(v) => v,
+                None => 0,
+            }
+            let reduction = view.reduce(digits)
+            let reduced = match reduction {
+                Some(v) => v,
+                None => 0,
+            }
+            mapped[0] + mapped[2] + filtered[0] + filtered.len() + first
+                + view.count() + reduced + empty.fold(7, digits)
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(264));
+}
+
+#[test]
+fn a3_2b2_f01_array_reborrow_then_replace() {
+    let source = r#"
+        fn inspect(inout data: Array(Int)) -> Int {
+            let view = data[0..2]
+            let old = view[0] + view[1]
+            data = [7, 8]
+            let current = data[0..1]
+            old + current[0]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let before = data
+            let result = inspect(inout data)
+            result + data[0] + before[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(54));
+}
+
+#[test]
+fn a3_2b2_f01_nested_array_forwarding_and_slice_mutation() {
+    let source = r#"
+        fn read(data: Slice(Int)) -> Int { data[0] }
+        fn overwrite(inout data: Slice(Int)) { data[0] = 42 }
+        fn step(inout data: Array(Int)) -> Int {
+            let view = data[0..3]
+            let sub = view[1..2]
+            let first = read(sub)
+            overwrite(inout data[1..2])
+            let second = data[1..2]
+            first + read(second)
+        }
+        fn forward(inout data: Array(Int)) -> Int { step(inout data) }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let before = data
+            let result = forward(inout data)
+            result + data[1] + before[1]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(124));
+}
+
+#[test]
+fn a4_1a_string_subview_materializes_before_owner_replacement() {
+    let source = r#"
+        fn main() -> String {
+            var data = ["first", "second", "third"]
+            let view = data[0..3]
+            let sub = view[1..2]
+            let copied = sub[0]
+            data = ["replacement"]
+            copied
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("second".into())
+    );
+}
+
+#[test]
+fn a4_1a_nested_array_extraction_is_an_owned_value() {
+    let source = r#"
+        fn main() -> Int {
+            var data = [[10, 20], [30, 40]]
+            let view = data[0..2]
+            let copied = view[1]
+            data = [[7, 8]]
+            copied[0] + data[0][0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(37));
+}
+
+#[test]
+fn a4_1a_tuple_element_materializes_without_loan() {
+    let source = r#"
+        fn main() -> (Int, String) {
+            let data = [(1, "first"), (2, "second")]
+            let view = data[1..2]
+            view[0]
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::Tuple(vec![VmValue::Int64(2), VmValue::String("second".into()),])
+    );
+}
+
+#[test]
+fn a4_1a_option_element_materializes_without_loan() {
+    let source = r#"
+        fn main() -> Int {
+            let one: Int? = Some(7)
+            let two: Int? = Some(9)
+            let data = [one, two]
+            let view = data[1..2]
+            let result = view[0]
+            match result {
+                Some(v) => v,
+                None => 0,
+            }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(9));
+}
+
+#[test]
+fn a4_1a2_struct_view_copy_survives_owner_replacement() {
+    let source = r#"
+        struct Point { x: Int, y: Int }
+        fn main() -> Int {
+            var data = [Point { x: 10, y: 20 }, Point { x: 30, y: 40 }]
+            let view = data[0..2]
+            let sub = view[1..2]
+            let copied = sub[0]
+            data = [Point { x: 1, y: 2 }]
+            copied.x + copied.y + data[0].x
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(71));
+}
+
+#[test]
+fn a4_1a2_nested_owned_struct_read_element() {
+    let source = r#"
+        struct Point { x: Int }
+        struct Record { label: String, points: Array(Point) }
+        fn main() -> Int {
+            let data = [Record { label: "owned", points: [Point { x: 42 }] }]
+            let view = data[0..1]
+            let record = view[0]
+            record.points[0].x
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2b_distinct_generic_instances_and_owned_copy() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        fn number(b: Box(Int)) -> Int { b.value }
+        fn main() -> String {
+            var numbers = [Box(Int) { value: 42 }]
+            let labels = [Box(String) { value: "ok" }]
+            let view = numbers[0..1]
+            let label_view = labels[0..1]
+            let copied = view[0]
+            numbers = [Box(Int) { value: 0 }]
+            if number(copied) == 42 { return label_view[0].value }
+            return "bad"
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("ok".into())
+    );
+}
+
+#[test]
+fn a4_1a2b_nested_same_base_generic_layouts() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Box(Int)) { value: Box(Int) { value: 42 } }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Box(Box(Int)) { value: Box(Int) { value: 0 } }]
+            copied.value.value
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_owned_enum_copy_survives_owner_replacement() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Vacant]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_multi_payload_and_nominal_function_boundary() {
+    let source = r#"
+        enum Message { Empty, Pair(Int, Int) }
+        fn make() -> Message { Pair(20, 22) }
+        fn total(message: Message) -> Int {
+            match message { Pair(left, right) => left + right, Empty => 0 }
+        }
+        fn main() -> Int { total(make()) }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_is_narrowing_binds_nominal_payload() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            let choice = Stored(42)
+            if choice is Stored(value) {
+                return value
+            } else {
+                return 0
+            }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_mixed_struct_enum_layout_and_payload_projection() {
+    let source = r#"
+        struct Point { x: Int }
+        enum Choice { Vacant, Stored(Point) }
+        struct Record { choice: Choice }
+        fn main() -> Int {
+            var data = [Record { choice: Stored(Point { x: 42 }) }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Record { choice: Vacant }]
+            match copied.choice { Stored(point) => point.x, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_f01_pattern_bindings_preserve_source_array_type() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Array(Int)) }
+        fn main() -> Int {
+            let fallback: Array(Int) = [0]
+            let data: Array(Int) = [42]
+            let choice = Stored(data)
+            let selected = match choice {
+                Stored(values) => values,
+                Vacant => fallback
+            }
+            selected[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1a2c2_f01_pattern_bindings_preserve_source_integer_width() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int32) }
+        fn main(input: Int32) -> Int32 {
+            let fallback: Int32 = input
+            let choice = Stored(input)
+            match choice { Stored(value) => value, Vacant => fallback }
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![VmValue::Int64(42)]),
+        VmValue::Int64(42)
+    );
+}

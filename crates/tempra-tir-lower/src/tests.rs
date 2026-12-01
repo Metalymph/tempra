@@ -802,3 +802,75 @@ fn implicit_return_in_nested_block_ok() {
     );
     lower_and_verify(&func);
 }
+
+#[test]
+fn a4_1a2b_concrete_nominal_keys_are_injective_and_reversible() {
+    let instance = |name: &str, args: Vec<Type>| Type::Struct(name.into(), args);
+    let types = vec![
+        instance("Box", vec![Type::Int]),
+        instance("Box", vec![Type::Int64]),
+        instance("Box", vec![Type::String]),
+        instance("Box", vec![Type::Slice(Box::new(Type::Int))]),
+        instance("Box", vec![instance("Box", vec![Type::String])]),
+        instance("Box", vec![Type::Tuple(vec![Type::Int, Type::String])]),
+        instance("Box", vec![Type::Int, Type::String]),
+        instance("module.Box", vec![Type::Int]),
+        instance("Box_Int", vec![]),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for ty in types {
+        let mapped = map_type(&ty).unwrap();
+        assert!(seen.insert(mapped.clone()));
+        assert_eq!(map_type(&ty).unwrap(), mapped);
+        assert_eq!(unmap_type(&mapped).unwrap(), ty);
+    }
+}
+
+#[test]
+fn a4_1a2b_unresolved_or_malformed_nominal_identity_is_rejected() {
+    let ty = Type::Struct("Box".into(), vec![Type::Unknown]);
+    assert!(map_type(&ty).is_err());
+    let ty = Type::Struct(
+        "Box".into(),
+        vec![Type::GenericParam {
+            id: GenericParamId(0),
+            name: "T".into(),
+            constraint: None,
+        }],
+    );
+    assert!(map_type(&ty).is_err());
+    for key in [
+        "@nominal:",
+        "@nominal:N3:Box1:",
+        "@nominal:N3:Box0:",
+        "@nominal:N03:Box1:i",
+        "@nominal:N3:Box1:ix",
+    ] {
+        assert!(unmap_type(&TirType::Struct(key.into())).is_err());
+    }
+}
+
+#[test]
+fn a4_1a2b_tir_rejects_cross_instance_store_even_with_equal_field_shape() {
+    let first = map_type(&Type::Struct("Box".into(), vec![Type::Int])).unwrap();
+    let second = map_type(&Type::Struct("Box".into(), vec![Type::Int64])).unwrap();
+    let TirType::Struct(first_name) = &first else {
+        unreachable!()
+    };
+    let mut module = ModuleBuilder::new();
+    let mut builder = module.new_function("main", TirType::Unit);
+    let entry = builder.new_block();
+    builder.set_current_block(entry);
+    let value = builder.build_const(TirConst::Int64(1)).unwrap();
+    let instance = builder
+        .build_make_struct(first_name.clone(), vec![("value".into(), value)])
+        .unwrap();
+    let slot = builder.build_slot(second, None).unwrap();
+    builder.build_store(slot, instance).unwrap();
+    builder.build_ret(None).unwrap();
+    module.add_function(builder.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|e| matches!(e, tempra_tir::verifier::VerifierError::TypeMismatch { .. })));
+}

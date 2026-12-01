@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TirValueId(pub usize);
@@ -31,6 +31,127 @@ pub enum TirType {
     Option(Box<TirType>),
     Result(Box<TirType>, Box<TirType>),
     Function(Vec<TirType>, Box<TirType>),
+}
+
+impl TirType {
+    /// Whether a value has a fully explicit, owned, duplicable shape for
+    /// read-loan element extraction. Nominal layouts, callables and views
+    /// require separate ownership contracts and are deliberately excluded.
+    pub fn is_owned_read_element(&self) -> bool {
+        match self {
+            Self::Unit
+            | Self::Bool
+            | Self::Int64
+            | Self::UInt64
+            | Self::UInt8
+            | Self::Float64
+            | Self::String => true,
+            Self::Array(inner) | Self::Option(inner) => inner.is_owned_read_element(),
+            Self::Tuple(elements) => elements.iter().all(Self::is_owned_read_element),
+            Self::Result(ok, err) => ok.is_owned_read_element() && err.is_owned_read_element(),
+            _ => false,
+        }
+    }
+}
+
+/// Canonical, concrete field layouts for certified struct instances.
+/// Layouts contain only owned shapes; recursive nominal cycles are excluded.
+pub type OwnedStructLayouts = BTreeMap<String, BTreeMap<String, TirType>>;
+
+/// Certified enum variants and their ordered concrete payload types.
+pub type OwnedEnumLayouts = BTreeMap<String, BTreeMap<String, Vec<TirType>>>;
+
+impl TirType {
+    /// Certify a read element against concrete nominal layouts. Unknown,
+    /// recursive and borrowed layouts are rejected conservatively.
+    pub fn is_owned_read_element_with_layouts(&self, layouts: &OwnedStructLayouts) -> bool {
+        self.is_owned_read_element_with_nominal_layouts(layouts, &OwnedEnumLayouts::new())
+    }
+
+    /// Validate the complete mixed nominal graph, including enum payloads.
+    pub fn is_owned_read_element_with_nominal_layouts(
+        &self,
+        layouts: &OwnedStructLayouts,
+        enums: &OwnedEnumLayouts,
+    ) -> bool {
+        fn check(
+            ty: &TirType,
+            layouts: &OwnedStructLayouts,
+            enums: &OwnedEnumLayouts,
+            active: &mut HashSet<String>,
+            checked: &mut HashMap<String, usize>,
+            depth: usize,
+        ) -> bool {
+            if depth >= 64 {
+                return false;
+            }
+            match ty {
+                TirType::Struct(name) | TirType::Enum(name) => {
+                    if name.is_empty()
+                        || name.starts_with('$')
+                        || (matches!(name.as_str(), "Option" | "Result")
+                            && matches!(ty, TirType::Enum(_)))
+                        || (layouts.contains_key(name) && enums.contains_key(name))
+                        || !active.insert(name.clone())
+                    {
+                        return false;
+                    }
+                    if (matches!(ty, TirType::Struct(_)) && !layouts.contains_key(name))
+                        || (matches!(ty, TirType::Enum(_)) && !enums.contains_key(name))
+                    {
+                        active.remove(name);
+                        return false;
+                    }
+                    if checked.get(name).is_some_and(|previous| *previous >= depth) {
+                        active.remove(name);
+                        return true;
+                    }
+                    let valid = match ty {
+                        TirType::Struct(_) => layouts.get(name).is_some_and(|fields| {
+                            fields.iter().all(|(field, ty)| {
+                                !field.is_empty()
+                                    && check(ty, layouts, enums, active, checked, depth + 1)
+                            })
+                        }),
+                        TirType::Enum(_) => enums.get(name).is_some_and(|variants| {
+                            !variants.is_empty()
+                                && variants.iter().all(|(variant, payloads)| {
+                                    !variant.is_empty()
+                                        && payloads.iter().all(|ty| {
+                                            check(ty, layouts, enums, active, checked, depth + 1)
+                                        })
+                                })
+                        }),
+                        _ => unreachable!(),
+                    };
+                    active.remove(name);
+                    if valid {
+                        checked.insert(name.clone(), depth);
+                    }
+                    valid
+                }
+                TirType::Array(inner) | TirType::Option(inner) => {
+                    check(inner, layouts, enums, active, checked, depth + 1)
+                }
+                TirType::Tuple(elements) => elements
+                    .iter()
+                    .all(|ty| check(ty, layouts, enums, active, checked, depth + 1)),
+                TirType::Result(ok, err) => {
+                    check(ok, layouts, enums, active, checked, depth + 1)
+                        && check(err, layouts, enums, active, checked, depth + 1)
+                }
+                _ => ty.is_owned_read_element(),
+            }
+        }
+        check(
+            self,
+            layouts,
+            enums,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            0,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +202,12 @@ pub enum TirInstr {
     InoutSliceGet(TirValueId, usize, TirValueId),
     InoutSliceSet(usize, TirValueId, TirValueId),
     InoutSliceLen(TirValueId, usize),
+    /// Read-only subview of an incoming exclusive slice; bounds relative to it.
+    ReadInoutSlice(TirValueId, usize, TirValueId, TirValueId),
+    /// Non-owning read view of an initialized array of explicitly owned elements,
+    /// including a verified scalar-array BindInout alias. Bounds are applied
+    /// separately with Slice, preserving operand evaluation order.
+    BorrowReadArray(TirValueId, TirSlotId),
     Store(TirSlotId, TirValueId),
 
     Call(TirValueId, TirFunctionId, Vec<TirValueId>),
@@ -139,6 +266,9 @@ pub struct TirFunction {
     pub params: Vec<(TirValueId, TirType)>,
     /// Access modes, one per runtime parameter. Never a user-visible type.
     pub inout_params: Vec<bool>,
+    /// Runtime parameter supplying the read-only returned slice, if any.
+    /// The verifier must prove this contract on every reachable return.
+    pub return_borrow: Option<usize>,
     pub return_type: TirType,
     pub is_extern: bool,
     pub blocks: Vec<TirBlock>,
@@ -150,5 +280,9 @@ pub struct TirFunction {
 
 #[derive(Debug, Clone, Default)]
 pub struct TirModule {
+    /// Concrete owned struct layouts required by non-owning read elements.
+    pub owned_struct_layouts: OwnedStructLayouts,
+    /// Concrete owned enum payload layouts.
+    pub owned_enum_layouts: OwnedEnumLayouts,
     pub functions: Vec<TirFunction>,
 }

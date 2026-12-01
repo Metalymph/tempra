@@ -183,3 +183,174 @@ The ownership row describes a **future gate**, not a passed implementation miles
 The currently accessible source is the GitHub `main` snapshot, not the local `feature/k5-compiler-timings` branch. Before merging the documentation PR, compare this specification with the active `tempra-bytecode-lower` and verifier implementations, record the exact tested commit and revise any remaining historical status statements.
 
 **Principle:** the lowering stage schedules and encodes computation; it does not define who owns memory.
+
+### A3.2a — Typed read-return provenance
+
+`TirFunction::return_borrow` identifies a runtime parameter, not a source
+parameter or SSA value. The source `BorrowSummary` index is translated when
+compile-time type parameters are omitted. The TIR verifier independently
+checks reachable return paths with a must-provenance CFG analysis. Only aliases,
+subviews and direct calls with a proven return contract preserve the origin.
+Storage exposed to exclusive writes cannot establish the proof. Bytecode
+lowering preserves this index and maps ordinary `Slice(T)` to `ReadSlice`,
+including the result of `Slice` and `Bytes`. Exclusive parameter slots remain
+`ExclusiveSlice`. Format 11 and semantic revision 19 replace older artifacts.
+
+The bytecode verifier repeats the return-provenance check across its own stack,
+locals and CFG. The VM checks the physical slice descriptor at typed boundaries.
+This is the typed direct-return foundation, not the final non-owning slice
+representation or a complete read-loan liveness verifier. `Any` aggregates,
+static/temporary byte views and Exclusive-to-Read execution remain follow-up
+work. No new opcode is introduced by this gate.
+
+### A3.2b.1 — Direct exclusive-to-read downgrade
+
+`ReadInoutSlice(result, parameter, start, end)` creates a non-owning read
+subview of an incoming scalar `inout Slice(T)` parameter. Bounds are relative
+to the incoming interval; execution preserves the original owner frame and
+slot and converts the interval to absolute bounds. The result maps to
+`ReadSlice`, not to an exclusive handle or an owned array. The opcode is
+`ReadInoutSlice` (63); format 12 and semantic revision 20 are required.
+
+The declared read-return source may be an exclusive slice parameter. TIR and
+bytecode independently prove the return source and perform may-provenance
+checks for locally created frame read loans and direct downgrade results.
+A write or exclusive reborrow conflicts with a still-live read loan of that
+owner, including aliases in slots/SSA temporaries and live operand-stack
+values. Last use follows reachable CFG paths, not the physical lifetime of
+an SSA slot. Nested reborrows preserve the original owner. The runtime also
+checks the live owner, bounds, return source and local/stack liveness.
+
+This is a deliberately bounded direct-descriptor gate: legacy `Slice` and
+`Bytes` still use their prior representation, and frame-derived read loans
+are not admitted into opaque aggregates, closure captures, indirect calls,
+extern/native or host ABIs, or untyped slots. The HIR reference interpreter
+supports the corresponding source behavior with its existing slice storage.
+General non-owning read loans, aggregate provenance, temporary/static byte
+views and full lifetime certification remain follow-up work.
+
+### A3.2b.2 — Direct array read loans
+
+`BorrowReadArray(value, slot)` produces a full non-owning scalar array view,
+lowers to opcode 64, and is followed by `Slice` to restrict the range.
+The original initialized slot, not an SSA copy of the array, is the owner.
+A verified `BindInout` array slot denotes its caller's whole place. The same
+symbolic slot identifies reads, whole-place stores and exclusive reborrows;
+the VM resolves the actual original owner without retaining its buffer.
+Direct calls support mutable scalar arrays in addition to scalar places;
+a slice reborrow from such a parameter uses the existing slice ABI. Returning
+a slice derived from the whole-array parameter remains unsupported. Whole
+array replacement and mutation via the existing exclusive slice ABI are
+covered; direct array-index assignment and mixed whole-array/exclusive-slice
+parameter signatures are not added by this gate. Direct whole-array inout
+calls remain unsupported in the legacy HIR reference interpreter: enabling
+them requires a separate audit of its mutable array value semantics. This
+VM gate does not certify same-source HIR/VM parity for those new calls.
+Both TIR and bytecode check symbolic read provenance and liveness; direct
+read-only parameters may carry a caller's frame loan. Slice `for` lowering
+retains a typed slice value and an independent index slot instead of hiding
+the view inside an opaque iterator struct. Eager Array/Slice collection helpers
+use the same separation: a lowering-only cursor holds the collection SSA ID
+and an independent index slot; two-input helpers use two cursors. No iterator
+aggregate, new opcode, or ownership promotion is required. Results are still
+materialized as specified. Explicit `iter()` / `next()` and other legacy slice
+creation paths are not migrated by this change. Aggregate and indirect/native ABI support
+for frame loans remains conservative and is not certified by this gate.
+
+### A4.1a.1 — Explicit owned read elements
+
+The lowering and TIR verifier share `TirType::is_owned_read_element` for the
+non-exclusive local-array path. String, Unit, scalar values, nested arrays,
+tuples, Option and Result are admitted recursively; Slice, callable and
+nominal layouts are not. The existing scalar-only exclusive ABI is not
+expanded. `GetIndex` materializes an owned element, and may allocate for
+String or aggregate copies. The effect analysis classifies unknown dynamic
+index types conservatively and propagates Slice/GetIndex type facts. Creating
+a view is still not an Alloc effect. The VM guards concrete extracted values
+because the erased bytecode Any type does not certify element shape.
+Nominal layout certification, static/temporary/projected views, structural
+borrow provenance and legacy slice removal remain subsequent gates.
+
+### A4.1a.2a — Concrete non-generic struct read elements
+
+The TIR module carries canonical complete owned struct field layouts for
+non-owning array reads. Lowering derives them from the checked type context,
+not from a partial set of constructors. The verifier checks layout closure,
+rejects borrowed/unknown/recursive shapes, and verifies certified constructors
+and field updates. Bytecode format 14 retains a separate closed shape table;
+Any remains the ordinary aggregate stack type. Runtime extraction checks the
+actual nominal fields and recursively validates payloads before cloning.
+
+This increment excludes erased generic struct identities, user-defined enum
+layouts, recursive nominal types, and layouts containing slices or callables.
+Exclusive array/slice ABI stays scalar-only. Uncertified source shapes retain
+the existing legacy slicing path until its dedicated removal gate. The
+previous conservative GetIndex Alloc classification already covers structs.
+
+### A4.1a.2b — Concrete generic struct identities (candidate)
+
+Explicit concrete struct applications preserve their ordered semantic type
+arguments in `TirType::Struct` and `MakeStruct` names. A reserved `@nominal:`
+key uses tagged type trees, length-prefixed nominal names and argument counts;
+it is reversible, deterministic, and distinct from source identifiers. The
+key preserves source numeric identities even when their runtime scalar types
+coincide. Non-generic and internal iterator names are unchanged. The codec
+rejects unresolved arguments and bounds depth (64) and key size (64 KiB).
+
+Concrete fields are substituted using declared generic parameter IDs. The
+same read-only field-instantiation helper is used by borrow flow and layout
+collection. Owned certification and recursion checks are per concrete
+instance, not per generic base name. Borrowed fields, unresolved projections,
+recursive layout graphs and unsupported shapes remain uncertified. Generic
+callable specialization naming and generic receiver dispatch are unchanged.
+This increment does not implement user-defined enum lowering or structural
+borrow provenance. Bytecode keeps nominal keys opaque and checks their
+concrete layouts, not the source type-argument encoding. `Any` is not a proof
+of exact nominal identity. No bytecode format or opcode change is needed.
+
+F01 bounds generic layout certification with a cumulative 4096-unit type-node
+work budget per proof. Concrete arguments are borrowed by the substitution
+map; repeated argument trees are charged before each deep clone. Borrow flow
+and TIR layout collection each share their budget across recursive visits.
+Field instantiation outside a proof receives a fresh per-call budget. The
+existing depth, concrete-cycle and nominal-key limits still apply. Exhaustion
+is not an ownership proof: source provenance is retained and lowering does not
+publish the uncertified layout. Existing uncertified slicing paths remain
+until their separate removal gate. This is a local certification bound, not
+a global resource limit for all compiler phases.
+
+### Owned enum artifact layouts (A4.1a.2c.1)
+
+Concrete enum names reference a canonical map of variant names to ordered
+payload types. The same nominal closure traversal as structs rejects unknown
+references, mixed nominal cycles, borrowed types and reserved enum names
+`Option`/`Result`. TIR Make checks variant, arity and payload types; Unwrap
+resolves the selected payload type. Bytecode lowering preserves the nominal
+name instead of the previous fallback `Enum`. Format 15 retains both tables.
+Known constructor payload mismatches are rejected by the bytecode verifier;
+erased values are dynamically checked before construction and read extraction.
+Nominal Unwrap is conservatively Alloc + Panic. F01 classifies payload
+projections using the exact module's verified TIR value types, including types
+resolved through field access, nested Unwrap and indexing. Only a verified
+builtin Option/Result operand retains the existing Panic-only contract; absent
+type facts conservatively require Alloc + Panic. The driver reuses the result
+of its existing TIR verification phase. Other opcode classifications and the
+legacy builtin effect contract are unchanged. Source lowering and general
+nominal identity validation for erased ABI values are not enabled by this gate.
+
+### Concrete source enums (A4.1a.2c.2)
+
+Checked non-generic enum constructors now lower to nominal `Make` instructions;
+variant payloads and names come from the complete TypeContext declaration.
+The borrow flow and the TIR collector use the bounded, ordered declaration
+lookup, with a cumulative type-expansion budget and mixed nominal cycle checks.
+The collector registers the entire owned closure transactionally. A borrowed,
+unsupported or recursive variant prevents certification even when the selected
+variant has no payload. Explicit enum types in ordinary function signatures
+also require certification; the extern ABI is not extended. Simple variant
+matches (identifier/wildcard payload bindings) and single-binding `is` narrowing
+use the existing typed projections. Nested refutable patterns, guarded matches,
+generic enums and general erased ABI identity validation remain outside this
+increment. Semantic revision 26; bytecode format 15 and the instruction set
+remain unchanged. Source-level conformance requires the accompanying regression
+and workspace validation gates.

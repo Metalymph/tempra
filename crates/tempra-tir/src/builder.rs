@@ -59,6 +59,7 @@ impl ModuleBuilder {
                 return_type,
                 is_extern: false,
                 inout_params: Vec::new(),
+                return_borrow: None,
                 blocks: Vec::new(),
                 next_value_id: 0,
                 next_block_id: 0,
@@ -84,6 +85,7 @@ impl FunctionBuilder {
                 return_type,
                 is_extern: false,
                 inout_params: Vec::new(),
+                return_borrow: None,
                 blocks: Vec::new(),
                 next_value_id: 0,
                 next_block_id: 0,
@@ -148,6 +150,27 @@ impl FunctionBuilder {
     pub fn build_inout_slice_len(&mut self, parameter: usize) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
         self.push_instr(TirInstr::InoutSliceLen(id, parameter))?;
+        Ok(id)
+    }
+
+    pub fn build_read_inout_slice(
+        &mut self,
+        parameter: usize,
+        start: TirValueId,
+        end: TirValueId,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::ReadInoutSlice(id, parameter, start, end))?;
+        Ok(id)
+    }
+
+    /// Acquire a read-only view of an array's original owner or verified inout place.
+    pub fn build_borrow_read_array(
+        &mut self,
+        slot: TirSlotId,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowReadArray(id, slot))?;
         Ok(id)
     }
 

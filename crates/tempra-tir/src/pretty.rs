@@ -2,6 +2,20 @@ use crate::ir::*;
 
 pub fn format_tir_module(module: &TirModule) -> String {
     let mut out = String::new();
+    for (name, fields) in &module.owned_struct_layouts {
+        out.push_str(&format!(
+            "owned struct {} {{ {} }}\n",
+            name,
+            fields
+                .iter()
+                .map(|(field, ty)| format!("{}: {}", field, format_type(ty)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (name, variants) in &module.owned_enum_layouts {
+        out.push_str(&format!("owned enum {name} {{ {variants:?} }}\n"));
+    }
     for func in &module.functions {
         out.push_str(&format_tir_function(func));
         out.push('\n');
@@ -23,6 +37,12 @@ pub fn format_tir_function(func: &TirFunction) -> String {
         params.join(", "),
         format_type(&func.return_type)
     ));
+
+    if let Some(parameter) = func.return_borrow {
+        out.push_str(&format!(
+            "  // return borrow: parameter {parameter} (read)\n"
+        ));
+    }
 
     let mut sorted_slots: Vec<_> = func.debug_slots.iter().collect();
     sorted_slots.sort_by_key(|(id, _)| id.0);
@@ -128,6 +148,13 @@ pub fn format_instr(instr: &TirInstr) -> String {
         ),
         TirInstr::InoutSliceLen(res, parameter) => {
             format!("%{} = inout_slice_len arg{}", res.0, parameter)
+        }
+        TirInstr::ReadInoutSlice(res, parameter, start, end) => format!(
+            "%{} = read_inout_slice arg{}, %{}, %{}",
+            res.0, parameter, start.0, end.0
+        ),
+        TirInstr::BorrowReadArray(res, slot) => {
+            format!("%{} = borrow_read_array ${}", res.0, slot.0)
         }
         TirInstr::Store(slot, val) => format!("store ${}, %{}", slot.0, val.0),
         TirInstr::Call(res, func, args) => {

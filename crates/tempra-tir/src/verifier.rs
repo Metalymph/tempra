@@ -34,10 +34,36 @@ pub fn verify_module_with_types(module: &TirModule) -> Result<VerifiedTypes, Vec
         functions.insert(func.id, func);
     }
 
-    // Struct field types are not carried explicitly by TIR. Infer them from
-    // typed constructions and propagate until stable so field access in a
-    // different function (for example an `extend` method) is still typed.
-    let mut struct_fields: StructFieldTypes = HashMap::new();
+    // Certified owned layouts provide complete declared field types. Other
+    // nominal structs retain legacy inference from typed constructions.
+    let layouts = &module.owned_struct_layouts;
+    let enums = &module.owned_enum_layouts;
+    if layouts.keys().any(|name| {
+        !TirType::Struct(name.clone()).is_owned_read_element_with_nominal_layouts(layouts, enums)
+    }) {
+        return Err(vec![VerifierError::GenericError(
+            "invalid certified owned struct layout".into(),
+        )]);
+    }
+    if enums.keys().any(|name| {
+        !TirType::Enum(name.clone()).is_owned_read_element_with_nominal_layouts(layouts, enums)
+    }) {
+        return Err(vec![VerifierError::GenericError(
+            "invalid certified owned enum layout".into(),
+        )]);
+    }
+    let mut struct_fields: StructFieldTypes = layouts
+        .iter()
+        .map(|(name, fields)| {
+            (
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field, ty)| (field.clone(), ty.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
     let max_passes = 128;
     for pass in 0..max_passes {
         let known_fields = struct_fields.clone();
@@ -46,7 +72,14 @@ pub fn verify_module_with_types(module: &TirModule) -> Result<VerifiedTypes, Vec
         let mut function_types = HashMap::new();
 
         for func in &module.functions {
-            match verify_function_inner(func, &functions, &known_fields, &mut discovered) {
+            match verify_function_inner(
+                func,
+                &functions,
+                &known_fields,
+                &mut discovered,
+                layouts,
+                enums,
+            ) {
                 Ok(value_types) => {
                     let known_types = value_types
                         .into_iter()
@@ -84,7 +117,15 @@ pub fn verify_function(
     functions: &HashMap<TirFunctionId, &TirFunction>,
 ) -> Result<(), Vec<VerifierError>> {
     let mut discovered = HashMap::new();
-    verify_function_inner(func, functions, &HashMap::new(), &mut discovered).map(|_| ())
+    verify_function_inner(
+        func,
+        functions,
+        &HashMap::new(),
+        &mut discovered,
+        &OwnedStructLayouts::new(),
+        &OwnedEnumLayouts::new(),
+    )
+    .map(|_| ())
 }
 
 type StructFieldTypes = HashMap<String, HashMap<String, TirType>>;
@@ -139,6 +180,8 @@ fn verify_function_inner(
     functions: &HashMap<TirFunctionId, &TirFunction>,
     struct_fields: &StructFieldTypes,
     discovered_struct_fields: &mut StructFieldTypes,
+    owned_struct_layouts: &OwnedStructLayouts,
+    owned_enum_layouts: &OwnedEnumLayouts,
 ) -> Result<HashMap<TirValueId, Option<TirType>>, Vec<VerifierError>> {
     let mut errors = Vec::new();
 
@@ -148,7 +191,12 @@ fn verify_function_inner(
         )]);
     }
     if func.blocks.is_empty() {
-        // Declaration only, nothing more to verify here
+        // Declarations cannot certify executable borrowed return contracts.
+        if func.return_borrow.is_some() {
+            return Err(vec![VerifierError::GenericError(
+                "read slice return requires an executable body".into(),
+            )]);
+        }
         return Ok(HashMap::new());
     }
 
@@ -178,16 +226,55 @@ fn verify_function_inner(
                     };
                     value_types.insert(*res, Some(ty));
                 }
-                TirInstr::Make(res, ty, _variant, args) => {
+                TirInstr::Make(res, ty, variant, args) => {
                     for arg in args {
                         if !value_types.contains_key(arg) {
                             errors.push(VerifierError::UndeclaredValue(*arg));
+                        }
+                    }
+                    if let TirType::Enum(name) = ty {
+                        let payloads = owned_enum_layouts
+                            .get(name)
+                            .and_then(|variants| variants.get(variant.as_ref()?));
+                        if !payloads.is_some_and(|payloads| {
+                            payloads.len() == args.len()
+                                && payloads.iter().zip(args).all(|(ty, arg)| {
+                                    value_types.get(arg).and_then(|ty| ty.as_ref()) == Some(ty)
+                                })
+                        }) {
+                            errors.push(VerifierError::GenericError(
+                                "certified enum construction must match its variant payload layout"
+                                    .into(),
+                            ));
                         }
                     }
                     value_types.insert(*res, Some(ty.clone()));
                 }
                 TirInstr::MakeStruct(res, name, fields) => {
                     let internal = name.starts_with('$');
+                    if let Some(layout) = owned_struct_layouts.get(name) {
+                        let names: HashSet<_> =
+                            fields.iter().map(|(field, _)| field.as_str()).collect();
+                        if fields.len() != layout.len()
+                            || names.len() != layout.len()
+                            || !layout.keys().all(|name| names.contains(name.as_str()))
+                        {
+                            errors.push(VerifierError::GenericError(
+                                "certified struct construction must match its complete layout"
+                                    .into(),
+                            ));
+                        }
+                        for (field, value) in fields {
+                            if value_types.get(value).and_then(|ty| ty.as_ref())
+                                != layout.get(field)
+                                || !layout.contains_key(field)
+                            {
+                                errors.push(VerifierError::GenericError(
+                                    "certified struct field type mismatch".into(),
+                                ));
+                            }
+                        }
+                    }
                     // Start from the current pass's accumulated layout so a
                     // later construction cannot discard fields discovered by
                     // an earlier construction in the same pass. `discovered`
@@ -251,7 +338,22 @@ fn verify_function_inner(
                     let target_ty = value_types.get(target).and_then(|ty| ty.as_ref());
                     value_types.insert(*res, resolve_get_type(target_ty, key, struct_fields));
                 }
-                TirInstr::Set(res, target, _key, val) => {
+                TirInstr::Set(res, target, key, val) => {
+                    if let Some(Some(TirType::Struct(name))) = value_types.get(target) {
+                        if let Some(layout) = owned_struct_layouts.get(name) {
+                            let expected = match key {
+                                TirKey::Field(field) => layout.get(field),
+                                _ => None,
+                            };
+                            if expected.is_none()
+                                || expected != value_types.get(val).and_then(|ty| ty.as_ref())
+                            {
+                                errors.push(VerifierError::GenericError(
+                                    "certified struct update must preserve its field type".into(),
+                                ));
+                            }
+                        }
+                    }
                     if !value_types.contains_key(target) {
                         errors.push(VerifierError::UndeclaredValue(*target));
                     }
@@ -275,6 +377,19 @@ fn verify_function_inner(
                     }
                     let target_ty = value_types.get(target).cloned().flatten();
                     let unwrapped_ty = match target_ty {
+                        Some(TirType::Enum(name)) => {
+                            let payload = owned_enum_layouts
+                                .get(&name)
+                                .and_then(|variants| variants.get(variant))
+                                .and_then(|payloads| payloads.get(usize::from(*index)))
+                                .cloned();
+                            if payload.is_none() {
+                                errors.push(VerifierError::GenericError(
+                                    "invalid certified enum payload projection".into(),
+                                ));
+                            }
+                            payload
+                        }
                         Some(TirType::Option(inner)) => Some(*inner),
                         Some(TirType::Result(ok, err)) => match variant.as_str() {
                             "Ok" => Some(*ok),
@@ -320,6 +435,39 @@ fn verify_function_inner(
                     {
                         errors.push(VerifierError::GenericError(
                             "invalid exclusive slice source or bounds".into(),
+                        ));
+                    }
+                    value_types.insert(*res, element.map(|ty| TirType::Slice(Box::new(ty))));
+                }
+                TirInstr::BorrowReadArray(res, slot) => {
+                    let element = match slot_types.get(slot) {
+                        Some(TirType::Array(inner))
+                            if inner.is_owned_read_element()
+                                || inner.is_owned_read_element_with_nominal_layouts(
+                                    owned_struct_layouts,
+                                    owned_enum_layouts,
+                                ) =>
+                        {
+                            Some(inner.clone())
+                        }
+                        _ => None,
+                    };
+                    if element.is_none() {
+                        errors.push(VerifierError::GenericError(
+                            "read array borrow requires an array place with explicitly owned elements".into(),
+                        ));
+                    }
+                    value_types.insert(*res, element.map(TirType::Slice));
+                }
+                TirInstr::ReadInoutSlice(res, parameter, start, end) => {
+                    let element = exclusive_slice_element(func, *parameter);
+                    if element.is_none()
+                        || [start, end]
+                            .iter()
+                            .any(|v| value_types.get(*v) != Some(&Some(TirType::Int64)))
+                    {
+                        errors.push(VerifierError::GenericError(
+                            "invalid read subview of exclusive slice".into(),
                         ));
                     }
                     value_types.insert(*res, element.map(|ty| TirType::Slice(Box::new(ty))));
@@ -418,6 +566,11 @@ fn verify_function_inner(
                 }
                 TirInstr::MakeClosure(res, target_func, captures) => {
                     if let Some(f) = functions.get(target_func) {
+                        if matches!(&f.return_type, TirType::Slice(_)) {
+                            errors.push(VerifierError::GenericError(
+                                "indirect slice return requires a provenance contract".into(),
+                            ));
+                        }
                         if f.inout_params.iter().any(|access| *access) {
                             errors.push(VerifierError::GenericError(
                                 "ordinary closure target cannot have inout parameters".into(),
@@ -469,6 +622,11 @@ fn verify_function_inner(
                         ));
                         value_types.insert(*res, None);
                     } else if let Some(f) = functions.get(target_func) {
+                        if matches!(&f.return_type, TirType::Slice(_)) {
+                            errors.push(VerifierError::GenericError(
+                                "indirect slice return requires a provenance contract".into(),
+                            ));
+                        }
                         if f.is_extern || f.blocks.is_empty() {
                             errors.push(VerifierError::GenericError(format!(
                                 "make_closure_ref requires a defined target: {:?}",
@@ -533,6 +691,11 @@ fn verify_function_inner(
                             value_types.insert(*res, None);
                         }
                         Some(Some(TirType::Function(params, ret))) => {
+                            if matches!(ret.as_ref(), TirType::Slice(_)) {
+                                errors.push(VerifierError::GenericError(
+                                    "indirect slice return requires a provenance contract".into(),
+                                ));
+                            }
                             if args.len() != params.len() {
                                 errors.push(VerifierError::GenericError(format!(
                                     "closure call arity mismatch: expected {}, found {}",
@@ -813,12 +976,681 @@ fn verify_function_inner(
     errors.extend(verify_borrowed_closure_frame_lifetimes(func, functions));
     errors.extend(verify_exclusive_call_borrows(func, functions));
     errors.extend(verify_inout_bindings(func));
+    if let Err(error) = verify_read_return_provenance(func, functions) {
+        errors.push(error);
+    }
 
+    if errors.is_empty() {
+        if let Err(error) = verify_tir_frame_read_loans(func, functions, &slot_types) {
+            errors.push(error);
+        }
+    }
     if errors.is_empty() {
         Ok(value_types)
     } else {
         Err(errors)
     }
+}
+
+/// Must-provenance for the declared read-only return parameter. Unknown origins
+/// never become proven at a join. This checks return provenance, not full loan
+/// liveness; the latter is still enforced at source level in this tranche.
+fn verify_read_return_provenance(
+    func: &TirFunction,
+    functions: &HashMap<TirFunctionId, &TirFunction>,
+) -> Result<(), VerifierError> {
+    let error = || {
+        VerifierError::GenericError(
+            "read slice return must derive from its declared parameter on every path".into(),
+        )
+    };
+    let Some(parameter) = func.return_borrow else {
+        return if matches!(&func.return_type, TirType::Slice(_)) {
+            Err(error())
+        } else {
+            Ok(())
+        };
+    };
+    let Some((source, ty)) = func.params.get(parameter) else {
+        return Err(error());
+    };
+    if !matches!(ty, TirType::Slice(_))
+        || ty != &func.return_type
+        || func.is_extern
+        || (func.inout_params.get(parameter).copied().unwrap_or(false)
+            && exclusive_slice_element(func, parameter).is_none())
+    {
+        return Err(error());
+    }
+    let entry = func.blocks.first().ok_or_else(error)?.id;
+
+    // Storage whose address can be exposed to a writer is not a reliable
+    // origin-preserving alias. This is deliberately conservative.
+    let mut exposed = HashSet::new();
+    for block in &func.blocks {
+        for instr in &block.instrs {
+            match instr {
+                TirInstr::BorrowInout(_, slot) | TirInstr::BindInout(slot, _) => {
+                    exposed.insert(*slot);
+                }
+                TirInstr::BorrowSliceInout(_, TirSliceSource::Owner(slot), _, _) => {
+                    exposed.insert(*slot);
+                }
+                TirInstr::MakeClosureInout(_, _, slots) => exposed.extend(slots.iter().copied()),
+                _ => {}
+            }
+        }
+    }
+    #[derive(Clone)]
+    struct State {
+        values: HashSet<TirValueId>,
+        slots: HashSet<TirSlotId>,
+    }
+    let mut states = HashMap::from([(
+        entry,
+        State {
+            values: HashSet::from([*source]),
+            slots: HashSet::new(),
+        },
+    )]);
+    let mut pending = std::collections::VecDeque::from([entry]);
+    while let Some(id) = pending.pop_front() {
+        let block = func.blocks.iter().find(|b| b.id == id).ok_or_else(error)?;
+        let mut state = states[&id].clone();
+        for instr in &block.instrs {
+            let result = match instr {
+                TirInstr::Slot(slot, _) | TirInstr::BindInout(slot, _) => {
+                    state.slots.remove(slot);
+                    None
+                }
+                TirInstr::Store(slot, value) => {
+                    if state.values.contains(value) && !exposed.contains(slot) {
+                        state.slots.insert(*slot);
+                    } else {
+                        state.slots.remove(slot);
+                    }
+                    None
+                }
+                TirInstr::Load(value, slot) => Some((*value, state.slots.contains(slot))),
+                TirInstr::Slice(value, object, _, _) => {
+                    Some((*value, state.values.contains(object)))
+                }
+                TirInstr::ReadInoutSlice(value, index, _, _) => Some((*value, *index == parameter)),
+                TirInstr::BorrowSliceInout(value, TirSliceSource::Parameter(index), _, _) => {
+                    Some((*value, *index == parameter))
+                }
+                TirInstr::Call(value, target, args) => {
+                    let proven = functions
+                        .get(target)
+                        .and_then(|callee| {
+                            if !matches!(&callee.return_type, TirType::Slice(_)) {
+                                return None;
+                            }
+                            let parameter = callee.return_borrow?;
+                            args.get(parameter)
+                        })
+                        .is_some_and(|arg| state.values.contains(arg));
+                    Some((*value, proven))
+                }
+                // All other producers lose the proof, including aggregate
+                // projections, bytes(), and indirect calls without contracts.
+                TirInstr::Const(v, _)
+                | TirInstr::Make(v, _, _, _)
+                | TirInstr::MakeStruct(v, _, _)
+                | TirInstr::Get(v, _, _)
+                | TirInstr::Set(v, _, _, _)
+                | TirInstr::Tag(v, _)
+                | TirInstr::Unwrap(v, _, _, _)
+                | TirInstr::BorrowInout(v, _)
+                | TirInstr::BorrowReadArray(v, _)
+                | TirInstr::BorrowSliceInout(v, _, _, _)
+                | TirInstr::InoutSliceGet(v, _, _)
+                | TirInstr::InoutSliceLen(v, _)
+                | TirInstr::MakeClosure(v, _, _)
+                | TirInstr::MakeClosureRef(v, _, _)
+                | TirInstr::MakeClosureInout(v, _, _)
+                | TirInstr::CallClosure(v, _, _)
+                | TirInstr::Add(v, _, _)
+                | TirInstr::Sub(v, _, _)
+                | TirInstr::Mul(v, _, _)
+                | TirInstr::Div(v, _, _)
+                | TirInstr::Eq(v, _, _)
+                | TirInstr::Lt(v, _, _)
+                | TirInstr::Gt(v, _, _)
+                | TirInstr::And(v, _, _)
+                | TirInstr::Or(v, _, _)
+                | TirInstr::Not(v, _)
+                | TirInstr::GetIndex(v, _, _)
+                | TirInstr::Len(v, _)
+                | TirInstr::Size(v, _)
+                | TirInstr::Bytes(v, _)
+                | TirInstr::ArrayPush(v, _, _) => Some((*v, false)),
+                TirInstr::InoutSliceSet(_, _, _) => None,
+            };
+            if let Some((value, proven)) = result {
+                if proven {
+                    state.values.insert(value);
+                } else {
+                    state.values.remove(&value);
+                }
+            }
+        }
+        let successors = match &block.terminator {
+            Some(TirTerminator::Ret(Some(value))) if state.values.contains(value) => vec![],
+            Some(TirTerminator::Ret(_)) => return Err(error()),
+            Some(TirTerminator::Br(target)) => vec![*target],
+            Some(TirTerminator::CondBr(_, yes, no)) => vec![*yes, *no],
+            Some(TirTerminator::Unreachable) => vec![],
+            None => return Err(error()),
+        };
+        for next in successors {
+            if let Some(existing) = states.get_mut(&next) {
+                let before = existing.values.len() + existing.slots.len();
+                existing.values.retain(|value| state.values.contains(value));
+                existing.slots.retain(|slot| state.slots.contains(slot));
+                if before != existing.values.len() + existing.slots.len() {
+                    pending.push_back(next);
+                }
+            } else {
+                states.insert(next, state.clone());
+                pending.push_back(next);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whole-place loans use their symbolic slot, including verified BindInout
+/// aliases. Incoming slice parameters have their own parameter namespace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TirReadOrigin {
+    read: HashSet<TirSliceSource>,
+    exclusive: HashSet<TirSliceSource>,
+}
+
+#[derive(Clone, Copy)]
+enum TirReadLocation {
+    Value(TirValueId),
+    Slot(TirSlotId),
+}
+
+fn read_value_def(instr: &TirInstr) -> Option<TirValueId> {
+    match instr {
+        TirInstr::Const(v, _)
+        | TirInstr::Make(v, _, _, _)
+        | TirInstr::MakeStruct(v, _, _)
+        | TirInstr::Get(v, _, _)
+        | TirInstr::Set(v, _, _, _)
+        | TirInstr::Tag(v, _)
+        | TirInstr::Unwrap(v, _, _, _)
+        | TirInstr::Load(v, _)
+        | TirInstr::BorrowInout(v, _)
+        | TirInstr::BorrowSliceInout(v, _, _, _)
+        | TirInstr::ReadInoutSlice(v, _, _, _)
+        | TirInstr::BorrowReadArray(v, _)
+        | TirInstr::InoutSliceGet(v, _, _)
+        | TirInstr::InoutSliceLen(v, _)
+        | TirInstr::Call(v, _, _)
+        | TirInstr::MakeClosure(v, _, _)
+        | TirInstr::MakeClosureRef(v, _, _)
+        | TirInstr::MakeClosureInout(v, _, _)
+        | TirInstr::CallClosure(v, _, _)
+        | TirInstr::Add(v, _, _)
+        | TirInstr::Sub(v, _, _)
+        | TirInstr::Mul(v, _, _)
+        | TirInstr::Div(v, _, _)
+        | TirInstr::Eq(v, _, _)
+        | TirInstr::Lt(v, _, _)
+        | TirInstr::Gt(v, _, _)
+        | TirInstr::And(v, _, _)
+        | TirInstr::Or(v, _, _)
+        | TirInstr::Not(v, _)
+        | TirInstr::GetIndex(v, _, _)
+        | TirInstr::Slice(v, _, _, _)
+        | TirInstr::Len(v, _)
+        | TirInstr::Size(v, _)
+        | TirInstr::Bytes(v, _)
+        | TirInstr::ArrayPush(v, _, _) => Some(*v),
+        TirInstr::Slot(_, _)
+        | TirInstr::BindInout(_, _)
+        | TirInstr::Store(_, _)
+        | TirInstr::InoutSliceSet(_, _, _) => None,
+    }
+}
+
+fn read_value_used(instr: &TirInstr, value: TirValueId) -> bool {
+    match instr {
+        TirInstr::Const(_, _)
+        | TirInstr::Slot(_, _)
+        | TirInstr::BindInout(_, _)
+        | TirInstr::Load(_, _)
+        | TirInstr::BorrowInout(_, _)
+        | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::MakeClosureRef(_, _, _)
+        | TirInstr::MakeClosureInout(_, _, _)
+        | TirInstr::InoutSliceLen(_, _) => false,
+        TirInstr::Make(_, _, _, args)
+        | TirInstr::MakeClosure(_, _, args)
+        | TirInstr::Call(_, _, args) => args.contains(&value),
+        TirInstr::CallClosure(_, target, args) => *target == value || args.contains(&value),
+        TirInstr::MakeStruct(_, _, fields) => fields.iter().any(|(_, v)| *v == value),
+        TirInstr::Get(_, v, _)
+        | TirInstr::Tag(_, v)
+        | TirInstr::Unwrap(_, v, _, _)
+        | TirInstr::Store(_, v)
+        | TirInstr::Not(_, v)
+        | TirInstr::Len(_, v)
+        | TirInstr::Size(_, v)
+        | TirInstr::Bytes(_, v)
+        | TirInstr::InoutSliceGet(_, _, v) => *v == value,
+        TirInstr::Set(_, a, _, b)
+        | TirInstr::Add(_, a, b)
+        | TirInstr::Sub(_, a, b)
+        | TirInstr::Mul(_, a, b)
+        | TirInstr::Div(_, a, b)
+        | TirInstr::Eq(_, a, b)
+        | TirInstr::Lt(_, a, b)
+        | TirInstr::Gt(_, a, b)
+        | TirInstr::And(_, a, b)
+        | TirInstr::Or(_, a, b)
+        | TirInstr::GetIndex(_, a, b)
+        | TirInstr::ArrayPush(_, a, b)
+        | TirInstr::BorrowSliceInout(_, _, a, b)
+        | TirInstr::ReadInoutSlice(_, _, a, b)
+        | TirInstr::InoutSliceSet(_, a, b) => *a == value || *b == value,
+        TirInstr::Slice(_, a, b, c) => *a == value || *b == value || *c == value,
+    }
+}
+
+fn read_slot_used(instr: &TirInstr, slot: TirSlotId) -> bool {
+    match instr {
+        TirInstr::Load(_, id) | TirInstr::BorrowInout(_, id) | TirInstr::BorrowReadArray(_, id) => {
+            *id == slot
+        }
+        TirInstr::BorrowSliceInout(_, TirSliceSource::Owner(id), _, _) => *id == slot,
+        TirInstr::MakeClosureRef(_, _, captures) | TirInstr::MakeClosureInout(_, _, captures) => {
+            captures.contains(&slot)
+        }
+        _ => false,
+    }
+}
+
+fn tir_read_successors(term: Option<&TirTerminator>) -> Vec<TirBlockId> {
+    match term {
+        Some(TirTerminator::Br(target)) => vec![*target],
+        Some(TirTerminator::CondBr(_, a, b)) => vec![*a, *b],
+        _ => vec![],
+    }
+}
+
+/// Last-use proof for an SSA value or slot, accounting for redefinition at a
+/// loop backedge. Only normalized TIR is analyzed here.
+fn tir_read_location_live(
+    func: &TirFunction,
+    block: TirBlockId,
+    index: usize,
+    location: TirReadLocation,
+) -> bool {
+    let mut pending = vec![(block, index)];
+    let mut seen = HashSet::new();
+    while let Some((id, start)) = pending.pop() {
+        if !seen.insert((id, start)) {
+            continue;
+        }
+        let Some(block) = func.blocks.iter().find(|b| b.id == id) else {
+            continue;
+        };
+        let mut killed = false;
+        for instr in block.instrs.iter().skip(start) {
+            match location {
+                TirReadLocation::Value(value) => {
+                    if read_value_used(instr, value) {
+                        return true;
+                    }
+                    if read_value_def(instr) == Some(value) {
+                        killed = true;
+                        break;
+                    }
+                }
+                TirReadLocation::Slot(slot) => {
+                    if read_slot_used(instr, slot) {
+                        return true;
+                    }
+                    if matches!(instr, TirInstr::Store(id, _) | TirInstr::Slot(id, _) | TirInstr::BindInout(id, _) if *id == slot)
+                    {
+                        killed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if killed {
+            continue;
+        }
+        if let TirReadLocation::Value(value) = location {
+            if matches!(&block.terminator, Some(TirTerminator::Ret(Some(v))) | Some(TirTerminator::CondBr(v, _, _)) if *v == value)
+            {
+                return true;
+            }
+        }
+        pending.extend(
+            tir_read_successors(block.terminator.as_ref())
+                .into_iter()
+                .map(|next| (next, 0)),
+        );
+    }
+    false
+}
+
+/// Verify frame read loans and incoming read parameters independently of
+/// bytecode lowering. The may-analysis detects any reachable conflicting live origin;
+/// the separate read-return must-analysis proves the declared return source.
+fn verify_tir_frame_read_loans(
+    func: &TirFunction,
+    functions: &HashMap<TirFunctionId, &TirFunction>,
+    slot_types: &HashMap<TirSlotId, TirType>,
+) -> Result<(), VerifierError> {
+    if !func.params.iter().enumerate().any(|(i, (_, ty))| {
+        matches!(ty, TirType::Slice(_)) && !func.inout_params.get(i).copied().unwrap_or(false)
+    }) && !func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .any(|instr| match instr {
+            TirInstr::ReadInoutSlice(_, _, _, _) | TirInstr::BorrowReadArray(_, _) => true,
+            TirInstr::Call(_, target, _) => functions.get(target).is_some_and(|target| {
+                target
+                    .return_borrow
+                    .is_some_and(|i| exclusive_slice_element(target, i).is_some())
+            }),
+            _ => false,
+        })
+    {
+        return Ok(());
+    }
+    let unsupported = || {
+        VerifierError::GenericError(
+            "frame read loan escapes through an unsupported TIR operation or ABI".into(),
+        )
+    };
+    let conflict = || {
+        VerifierError::GenericError(
+            "conflicting write or exclusive borrow while a frame read loan is live".into(),
+        )
+    };
+    let entry = func.blocks.first().ok_or_else(unsupported)?.id;
+    #[derive(Clone, Default)]
+    struct State {
+        values: HashMap<TirValueId, TirReadOrigin>,
+        slots: HashMap<TirSlotId, TirReadOrigin>,
+        initialized: HashSet<TirSlotId>,
+        captured_exclusive: HashSet<TirSlotId>,
+    }
+    fn merge<K: std::hash::Hash + Eq + Copy>(
+        old: &mut HashMap<K, TirReadOrigin>,
+        new: &HashMap<K, TirReadOrigin>,
+    ) -> bool {
+        let mut changed = false;
+        for (key, value) in new {
+            let entry = old.entry(*key).or_default();
+            let before = entry.read.len() + entry.exclusive.len();
+            entry.read.extend(value.read.iter().copied());
+            entry.exclusive.extend(value.exclusive.iter().copied());
+            changed |= before != entry.read.len() + entry.exclusive.len();
+        }
+        changed
+    }
+    let bound_slots: HashSet<_> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .filter_map(|instr| match instr {
+            TirInstr::BindInout(slot, _) => Some(*slot),
+            _ => None,
+        })
+        .collect();
+    let mut initial = State::default();
+    for (index, (value, ty)) in func.params.iter().enumerate() {
+        if matches!(ty, TirType::Slice(_))
+            && !func.inout_params.get(index).copied().unwrap_or(false)
+        {
+            initial.values.insert(
+                *value,
+                TirReadOrigin {
+                    read: HashSet::from([TirSliceSource::Parameter(index)]),
+                    exclusive: HashSet::new(),
+                },
+            );
+        }
+    }
+    let mut states = HashMap::from([(entry, initial)]);
+    let mut pending = std::collections::VecDeque::from([entry]);
+    while let Some(id) = pending.pop_front() {
+        let block = func
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(unsupported)?;
+        let mut state = states[&id].clone();
+        for (index, instr) in block.instrs.iter().enumerate() {
+            let owner_is_read = |owner: TirSliceSource, state: &State| {
+                state.values.iter().any(|(value, origin)| {
+                    origin.read.contains(&owner)
+                        && (read_value_used(instr, *value)
+                            || tir_read_location_live(
+                                func,
+                                id,
+                                index + 1,
+                                TirReadLocation::Value(*value),
+                            ))
+                }) || state.slots.iter().any(|(slot, origin)| {
+                    origin.read.contains(&owner)
+                        && (read_slot_used(instr, *slot)
+                            || tir_read_location_live(
+                                func,
+                                id,
+                                index + 1,
+                                TirReadLocation::Slot(*slot),
+                            ))
+                })
+            };
+            match instr {
+                TirInstr::Store(slot, _)
+                | TirInstr::Slot(slot, _)
+                | TirInstr::BindInout(slot, _)
+                    if owner_is_read(TirSliceSource::Owner(*slot), &state) =>
+                {
+                    return Err(conflict())
+                }
+                TirInstr::InoutSliceSet(parameter, _, _)
+                    if owner_is_read(TirSliceSource::Parameter(*parameter), &state) =>
+                {
+                    return Err(conflict())
+                }
+                _ => {}
+            }
+            let mut result = TirReadOrigin::default();
+            match instr {
+                TirInstr::Slot(slot, _) => {
+                    state.slots.remove(slot);
+                    state.initialized.remove(slot);
+                }
+                TirInstr::BindInout(slot, _) => {
+                    // The separate binding verifier has proved a unique entry
+                    // binding to an incoming exclusive whole-place parameter.
+                    // Use this same symbolic slot for reads, stores and reborrows.
+                    state.slots.remove(slot);
+                    state.initialized.insert(*slot);
+                }
+                TirInstr::Store(slot, value) => {
+                    state.initialized.insert(*slot);
+                    let origin = state.values.get(value).cloned().unwrap_or_default();
+                    if !origin.read.is_empty()
+                        && !matches!(slot_types.get(slot), Some(TirType::Slice(_)))
+                    {
+                        return Err(unsupported());
+                    }
+                    if origin == TirReadOrigin::default() {
+                        state.slots.remove(slot);
+                    } else {
+                        state.slots.insert(*slot, origin);
+                    }
+                }
+                TirInstr::Load(_, slot) => {
+                    result = state.slots.get(slot).cloned().unwrap_or_default()
+                }
+                TirInstr::BorrowInout(_, slot) => {
+                    if state.slots.get(slot).is_some_and(|o| !o.read.is_empty()) {
+                        return Err(unsupported());
+                    }
+                    result.exclusive.insert(TirSliceSource::Owner(*slot));
+                }
+                TirInstr::BorrowSliceInout(_, source, _, _) => {
+                    result.exclusive.insert(*source);
+                }
+                TirInstr::BorrowReadArray(_, slot) => {
+                    if !state.initialized.contains(slot) {
+                        return Err(unsupported());
+                    }
+                    if bound_slots.contains(slot)
+                        && !matches!(slot_types.get(slot), Some(TirType::Array(inner)) if is_slice_scalar(inner))
+                    {
+                        return Err(unsupported());
+                    }
+                    let owner = TirSliceSource::Owner(*slot);
+                    if state.captured_exclusive.contains(slot)
+                        || state.values.iter().any(|(value, origin)| {
+                            origin.exclusive.contains(&owner)
+                                && tir_read_location_live(
+                                    func,
+                                    id,
+                                    index + 1,
+                                    TirReadLocation::Value(*value),
+                                )
+                        })
+                    {
+                        return Err(conflict());
+                    }
+                    result.read.insert(owner);
+                }
+                TirInstr::ReadInoutSlice(_, parameter, _, _) => {
+                    result.read.insert(TirSliceSource::Parameter(*parameter));
+                }
+                TirInstr::Slice(_, object, start, end) => {
+                    if [start, end]
+                        .iter()
+                        .any(|v| state.values.get(*v).is_some_and(|o| !o.read.is_empty()))
+                    {
+                        return Err(unsupported());
+                    }
+                    if let Some(origin) = state.values.get(object) {
+                        result.read = origin.read.clone();
+                    }
+                }
+                TirInstr::Call(_, target, args) => {
+                    let target = functions.get(target).ok_or_else(unsupported)?;
+                    for (index, value) in args.iter().enumerate() {
+                        let Some(origin) = state.values.get(value) else {
+                            continue;
+                        };
+                        if !origin.read.is_empty()
+                            && (target.is_extern
+                                || !matches!(
+                                    target.params.get(index),
+                                    Some((_, TirType::Slice(_)))
+                                )
+                                || target.inout_params.get(index) != Some(&false))
+                        {
+                            return Err(unsupported());
+                        }
+                        for owner in &origin.exclusive {
+                            if owner_is_read(*owner, &state) {
+                                return Err(conflict());
+                            }
+                        }
+                    }
+                    if let Some(source) = target
+                        .return_borrow
+                        .and_then(|index| args.get(index))
+                        .and_then(|v| state.values.get(v))
+                    {
+                        result.read.extend(source.read.iter().copied());
+                        result.read.extend(source.exclusive.iter().copied());
+                    }
+                }
+                TirInstr::MakeClosureRef(_, _, slots) | TirInstr::MakeClosureInout(_, _, slots) => {
+                    for slot in slots {
+                        if state.slots.get(slot).is_some_and(|o| !o.read.is_empty()) {
+                            return Err(unsupported());
+                        }
+                        if matches!(instr, TirInstr::MakeClosureInout(_, _, _)) {
+                            if owner_is_read(TirSliceSource::Owner(*slot), &state) {
+                                return Err(conflict());
+                            }
+                            state.captured_exclusive.insert(*slot);
+                        }
+                    }
+                }
+                TirInstr::GetIndex(_, _, index) => {
+                    if state.values.get(index).is_some_and(|o| !o.read.is_empty()) {
+                        return Err(unsupported());
+                    }
+                }
+                TirInstr::Len(_, _) => {}
+                _ => {
+                    if state
+                        .values
+                        .iter()
+                        .any(|(v, origin)| !origin.read.is_empty() && read_value_used(instr, *v))
+                    {
+                        return Err(unsupported());
+                    }
+                }
+            }
+            if let Some(value) = read_value_def(instr) {
+                if result == TirReadOrigin::default() {
+                    state.values.remove(&value);
+                } else {
+                    state.values.insert(value, result);
+                }
+            }
+        }
+        if let Some(TirTerminator::Ret(Some(value))) = &block.terminator {
+            if state
+                .values
+                .get(value)
+                .is_some_and(|origin| !origin.read.is_empty())
+                && !matches!(&func.return_type, TirType::Slice(_))
+            {
+                return Err(unsupported());
+            }
+        }
+        for next in tir_read_successors(block.terminator.as_ref()) {
+            if let Some(existing) = states.get_mut(&next) {
+                let changed_values = merge(&mut existing.values, &state.values);
+                let changed_slots = merge(&mut existing.slots, &state.slots);
+                let old_init = existing.initialized.len();
+                existing
+                    .initialized
+                    .retain(|slot| state.initialized.contains(slot));
+                let old_captures = existing.captured_exclusive.len();
+                existing
+                    .captured_exclusive
+                    .extend(state.captured_exclusive.iter().copied());
+                if changed_values
+                    || changed_slots
+                    || old_init != existing.initialized.len()
+                    || old_captures != existing.captured_exclusive.len()
+                {
+                    pending.push_back(next);
+                }
+            } else {
+                states.insert(next, state.clone());
+                pending.push_back(next);
+            }
+        }
+    }
+    Ok(())
 }
 
 // VM Parity 2B.1d: frame-bound borrowed closures.
@@ -957,6 +1789,10 @@ fn verify_exclusive_call_borrows(
     if !slice_parameters.is_empty()
         && !is_slice_scalar(&func.return_type)
         && func.return_type != TirType::Unit
+        && !func.return_borrow.is_some_and(|index| {
+            exclusive_slice_element(func, index)
+                .is_some_and(|ty| func.return_type == TirType::Slice(Box::new(ty)))
+        })
     {
         invalid = true;
     }
@@ -969,10 +1805,12 @@ fn verify_exclusive_call_borrows(
                 | TirInstr::BindInout(_, _)
                 | TirInstr::Load(_, _)
                 | TirInstr::BorrowInout(_, _)
+                | TirInstr::BorrowReadArray(_, _)
                 | TirInstr::MakeClosureRef(_, _, _)
                 | TirInstr::MakeClosureInout(_, _, _)
                 | TirInstr::InoutSliceLen(_, _) => {}
-                TirInstr::BorrowSliceInout(_, _, start, end) => operands.extend([*start, *end]),
+                TirInstr::BorrowSliceInout(_, _, start, end)
+                | TirInstr::ReadInoutSlice(_, _, start, end) => operands.extend([*start, *end]),
                 TirInstr::InoutSliceGet(_, _, index) => operands.push(*index),
                 TirInstr::InoutSliceSet(_, index, value) => operands.extend([*index, *value]),
                 TirInstr::Make(_, _, _, args) | TirInstr::MakeClosure(_, _, args) => {
@@ -1334,11 +2172,13 @@ fn instruction_escapes_borrowed_closure(
         | TirInstr::BindInout(_, _)
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
+        | TirInstr::BorrowReadArray(_, _)
         | TirInstr::Store(_, _)
         | TirInstr::MakeClosureRef(_, _, _)
         | TirInstr::MakeClosureInout(_, _, _)
         | TirInstr::InoutSliceLen(_, _) => false,
-        TirInstr::BorrowSliceInout(_, _, start, end) => contains(start) || contains(end),
+        TirInstr::BorrowSliceInout(_, _, start, end)
+        | TirInstr::ReadInoutSlice(_, _, start, end) => contains(start) || contains(end),
         TirInstr::InoutSliceGet(_, _, index) => contains(index),
         TirInstr::InoutSliceSet(_, index, value) => contains(index) || contains(value),
         TirInstr::Call(_, target, args) => {

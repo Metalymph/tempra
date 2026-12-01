@@ -12,6 +12,18 @@ pub fn disassemble_module(module: &BytecodeModule) -> String {
         out.push_str(&format!("  #{}: {}\n", i, c));
     }
 
+    if !module.owned_struct_layouts.is_empty() {
+        out.push_str("\nOwned struct layouts:\n");
+        for (name, fields) in &module.owned_struct_layouts {
+            out.push_str(&format!("  {name}: {fields:?}\n"));
+        }
+    }
+    if !module.owned_enum_layouts.is_empty() {
+        out.push_str("\nOwned enum layouts:\n");
+        for (name, variants) in &module.owned_enum_layouts {
+            out.push_str(&format!("  {name}: {variants:?}\n"));
+        }
+    }
     out.push_str("\nFunctions:\n");
     for (i, _) in module.functions.iter().enumerate() {
         if let Ok(s) = disassemble_function(module, FunctionId(i as u32)) {
@@ -41,6 +53,9 @@ pub fn disassemble_function(
         out.push_str(&format!("{}", p));
     }
     out.push_str(&format!(") -> {}\n", func.ret));
+    if let Some(parameter) = func.return_borrow {
+        out.push_str(&format!("  return borrow: parameter {parameter} (read)\n"));
+    }
     out.push_str(&format!("  max_stack: {}\n", func.max_stack));
     out.push_str("  locals:\n");
     for (i, l) in func.locals.iter().enumerate() {
@@ -95,7 +110,9 @@ pub fn disassemble_function(
             BytecodeInstr::BorrowSliceMut(id)
             | BytecodeInstr::InoutSliceGet(id)
             | BytecodeInstr::InoutSliceSet(id)
-            | BytecodeInstr::InoutSliceLen(id) => {
+            | BytecodeInstr::InoutSliceLen(id)
+            | BytecodeInstr::ReadInoutSlice(id)
+            | BytecodeInstr::BorrowReadArray(id) => {
                 out.push_str(&format!("{} ${}\n", instr.opcode_name(), id.0));
             }
             BytecodeInstr::BorrowLocalMut(id) => {

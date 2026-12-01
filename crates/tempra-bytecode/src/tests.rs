@@ -461,7 +461,7 @@ fn closure_isa_roundtrip_reserves_stable_opcode_ids() {
 
     assert_eq!(BytecodeInstr::MakeClosure(target, 0).opcode_id(), 53);
     assert_eq!(BytecodeInstr::CallClosure(signature_id, 1).opcode_id(), 54);
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 63);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 65);
     let bytes = encode_module(&module).unwrap();
     assert_eq!(bytes, encode_module(&module).unwrap());
     let decoded = decode_artifact(&bytes).unwrap();
@@ -835,7 +835,7 @@ fn borrowed_closure_bytecode_opcode_identity_and_fail_closed() {
         BytecodeInstr::MakeClosureRef(FunctionId(0), 1).opcode_id(),
         56
     );
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 63);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 65);
     assert!(matches!(
         verify_module(&module),
         Err(BytecodeVerifyError::Unsupported(_))
@@ -1459,7 +1459,7 @@ fn mutable_slice_isa_reserves_stable_opcode_ids() {
     assert_eq!(BytecodeInstr::InoutSliceGet(LocalId(0)).opcode_id(), 60);
     assert_eq!(BytecodeInstr::InoutSliceSet(LocalId(0)).opcode_id(), 61);
     assert_eq!(BytecodeInstr::InoutSliceLen(LocalId(0)).opcode_id(), 62);
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 63);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 65);
 }
 
 /// Construct a typed closure with independently chosen target access metadata.
@@ -1571,10 +1571,668 @@ fn a1_raw_borrow_cannot_be_stored_as_ordinary_value() {
 fn a1_previous_loadlocal_format_is_rejected() {
     let module = a1_callable_access_fixture(2, vec![true, false]);
     let mut bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &10_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
     assert!(matches!(
         decode_artifact(&bytes),
         Err(BytecodeSerializeError::UnsupportedVersion)
     ));
+}
+
+fn a3_2a_read_return_join_fixture(other_owner: bool) -> BytecodeModule {
+    use crate::opcode::InstrOffset;
+    let mut module = BytecodeModule::new();
+    let mut function = BytecodeFunction::new(
+        "select".into(),
+        vec![
+            BytecodeType::ReadSlice,
+            BytecodeType::ReadSlice,
+            BytecodeType::Bool,
+        ],
+        BytecodeType::ReadSlice,
+    );
+    function.return_borrow = Some(0);
+    function.locals = function.params.clone();
+    function.locals.push(BytecodeType::ReadSlice);
+    function.max_stack = 1;
+    function.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::JumpIfFalse(InstrOffset(5)),
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(3)),
+        BytecodeInstr::Jump(InstrOffset(7)),
+        BytecodeInstr::LoadLocal(LocalId(if other_owner { 1 } else { 0 })),
+        BytecodeInstr::StoreLocal(LocalId(3)),
+        BytecodeInstr::LoadLocal(LocalId(3)),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(function);
+    module
+}
+
+#[test]
+fn a3_2a_read_return_contract_roundtrip_and_format() {
+    let module = a3_2a_read_return_join_fixture(false);
+    let encoded = encode_module(&module).unwrap();
+    let artifact = decode_and_verify_artifact(&encoded).unwrap();
+    let function = &artifact.module.functions[0];
+    assert_eq!(function.return_borrow, Some(0));
+    assert_eq!(function.ret, BytecodeType::ReadSlice);
+    assert_eq!(function.params[0], BytecodeType::ReadSlice);
+    assert_eq!(function.locals[3], BytecodeType::ReadSlice);
+    assert_eq!(encode_module(&artifact.module).unwrap(), encoded);
+    assert_eq!(&encoded[4..8], &15_u32.to_le_bytes());
+    let mut old = encoded;
+    old[4..8].copy_from_slice(&11_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&old),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+}
+
+#[test]
+fn a3_2a_read_return_different_origin_at_join_is_rejected() {
+    let module = a3_2a_read_return_join_fixture(true);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("read slice return must derive"));
+    let bytes = encode_module(&module).unwrap();
+    assert!(matches!(
+        decode_and_verify_artifact(&bytes),
+        Err(BytecodeSerializeError::VerifyError(_))
+    ));
+}
+
+#[test]
+fn a3_2a_read_return_missing_or_forged_metadata_is_rejected() {
+    let mut module = a3_2a_read_return_join_fixture(false);
+    for contract in [None, Some(1), Some(2), Some(u32::MAX)] {
+        module.functions[0].return_borrow = contract;
+        let error = crate::verify::verify_module(&module).unwrap_err();
+        assert!(error.to_string().contains("read slice return must derive"));
+    }
+}
+
+#[test]
+fn a3_2a_read_return_any_cannot_manufacture_origin() {
+    let mut module = a3_2a_read_return_join_fixture(false);
+    let function = &mut module.functions[0];
+    function.params[1] = BytecodeType::Any;
+    function.locals[1] = BytecodeType::Any;
+    function.code = vec![BytecodeInstr::LoadLocal(LocalId(1)), BytecodeInstr::Return];
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("read slice return must derive"));
+}
+
+#[test]
+fn a3_2a_read_return_local_array_cannot_manufacture_origin() {
+    let mut module = a3_2a_read_return_join_fixture(false);
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let function = &mut module.functions[0];
+    function.max_stack = 3;
+    function.code = vec![
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::Slice,
+        BytecodeInstr::Return,
+    ];
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("read slice return must derive"));
+}
+
+#[test]
+fn a3_2a_read_return_direct_call_uses_declared_argument() {
+    let mut module = a3_2a_read_return_join_fixture(false);
+    let mut forward = BytecodeFunction::new(
+        "forward".into(),
+        vec![BytecodeType::ReadSlice, BytecodeType::ReadSlice],
+        BytecodeType::ReadSlice,
+    );
+    forward.return_borrow = Some(1);
+    forward.locals = forward.params.clone();
+    forward.max_stack = 3;
+    forward.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::ConstBool(true),
+        BytecodeInstr::Call(FunctionId(0), 3),
+        BytecodeInstr::Return,
+    ];
+    let id = module.add_function(forward);
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[id.0 as usize].return_borrow = Some(0);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("read slice return must derive"));
+}
+
+fn a3_2b1_downgrade_fixture() -> BytecodeModule {
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let value = module.add_constant(BytecodeConstant::Int64(99));
+    let mut normalize = BytecodeFunction::new(
+        "normalize".into(),
+        vec![BytecodeType::ExclusiveSlice],
+        BytecodeType::ReadSlice,
+    );
+    normalize.inout_params[0] = true;
+    normalize.return_borrow = Some(0);
+    normalize.locals = normalize.params.clone();
+    normalize.max_stack = 3;
+    normalize.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(value),
+        BytecodeInstr::InoutSliceSet(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::ReadInoutSlice(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(normalize);
+    module
+}
+
+#[test]
+fn a3_2b1_downgrade_opcode_roundtrip() {
+    let module = a3_2b1_downgrade_fixture();
+    assert_eq!(BytecodeInstr::ReadInoutSlice(LocalId(0)).opcode_id(), 63);
+    let bytes = encode_module(&module).unwrap();
+    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
+    let decoded = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.module.functions[0].return_borrow, Some(0));
+    assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
+    assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
+}
+
+#[test]
+fn a3_2b1_downgrade_rejects_forged_parameter_provenance() {
+    let mut module = a3_2b1_downgrade_fixture();
+    let f = &mut module.functions[0];
+    f.params.push(BytecodeType::ExclusiveSlice);
+    f.locals.push(BytecodeType::ExclusiveSlice);
+    f.inout_params.push(true);
+    f.code[5] = BytecodeInstr::ReadInoutSlice(LocalId(1));
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("read slice return must derive"));
+}
+
+#[test]
+fn a3_2b1_verifier_rejects_write_while_read_operand_is_live() {
+    let mut module = a3_2b1_downgrade_fixture();
+    let f = &mut module.functions[0];
+    f.code[..6].rotate_left(3);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan is live"));
+    let bytes = encode_module(&module).unwrap();
+    assert!(decode_and_verify_artifact(&bytes).is_err());
+}
+
+#[test]
+fn a3_2b1_verifier_rejects_opaque_aggregate_of_frame_read_loan() {
+    let mut module = a3_2b1_downgrade_fixture();
+    let f = &mut module.functions[0];
+    f.ret = BytecodeType::Unit;
+    f.return_borrow = None;
+    f.code.insert(6, BytecodeInstr::MakeTuple(1));
+    f.code.insert(7, BytecodeInstr::Pop);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("unsupported operation or ABI"));
+}
+
+#[test]
+fn a3_2b1_local_liveness_handles_branches_and_overwrite() {
+    use crate::opcode::InstrOffset;
+    let mut f = BytecodeFunction::new(
+        "liveness".into(),
+        vec![
+            BytecodeType::ReadSlice,
+            BytecodeType::ReadSlice,
+            BytecodeType::Bool,
+        ],
+        BytecodeType::Unit,
+    );
+    f.locals = f.params.clone();
+    f.max_stack = 1;
+    // The current value is read on one reachable branch.
+    f.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::JumpIfFalse(InstrOffset(6)),
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::Len,
+        BytecodeInstr::Pop,
+        BytecodeInstr::Jump(InstrOffset(6)),
+        BytecodeInstr::Return,
+    ];
+    assert!(crate::verify::local_value_is_live(&f, 0, LocalId(0)));
+    assert!(!crate::verify::local_value_is_live(&f, 6, LocalId(0)));
+    // Rebinding before the only read kills the old value.
+    f.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::JumpIfFalse(InstrOffset(8)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::Len,
+        BytecodeInstr::Pop,
+        BytecodeInstr::Jump(InstrOffset(8)),
+        BytecodeInstr::Return,
+    ];
+    assert!(!crate::verify::local_value_is_live(&f, 0, LocalId(0)));
+}
+
+fn a3_2b2_read_array_fixture() -> BytecodeModule {
+    let mut module = BytecodeModule::new();
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let two = module.add_constant(BytecodeConstant::Int64(2));
+    let mut f = BytecodeFunction::new("main".into(), vec![], BytecodeType::Int64);
+    f.locals = vec![
+        BytecodeType::Any,
+        BytecodeType::ReadSlice,
+        BytecodeType::Int64,
+    ];
+    f.max_stack = 1;
+    f.code = vec![
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::Len,
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::ConstI64(two),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(f);
+    module
+}
+
+#[test]
+fn a3_2b2_bytecode_read_array_roundtrip_and_last_use() {
+    let module = a3_2b2_read_array_fixture();
+    assert_eq!(BytecodeInstr::BorrowReadArray(LocalId(0)).opcode_id(), 64);
+    let bytes = encode_module(&module).unwrap();
+    assert_eq!(&bytes[4..8], &15_u32.to_le_bytes());
+    let decoded = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
+}
+
+#[test]
+fn a3_2b2_bytecode_rejects_owner_store_before_last_use() {
+    let mut module = a3_2b2_read_array_fixture();
+    module.functions[0].code.splice(
+        11..11,
+        [
+            BytecodeInstr::LoadLocal(LocalId(1)),
+            BytecodeInstr::Len,
+            BytecodeInstr::Pop,
+        ],
+    );
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan is live"));
+}
+
+#[test]
+fn a3_2b2_bytecode_rejects_invalid_read_array_slot() {
+    let mut module = a3_2b2_read_array_fixture();
+    module.functions[0].code[3] = BytecodeInstr::BorrowReadArray(LocalId(99));
+    assert!(crate::verify::verify_module(&module).is_err());
+}
+
+#[test]
+fn a3_2b2_cursor_bytecode_still_rejects_aggregate_loan() {
+    let mut module = a3_2b2_read_array_fixture();
+    module.functions[0].code.splice(
+        4..4,
+        [
+            BytecodeInstr::MakeTuple(1),
+            BytecodeInstr::Pop,
+            BytecodeInstr::BorrowReadArray(LocalId(0)),
+        ],
+    );
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan escapes"));
+}
+
+fn a3_2b2_f01_bound_array_fixture(conflict: bool, forward: bool) -> BytecodeModule {
+    let mut module = BytecodeModule::new();
+    let mut sink =
+        BytecodeFunction::new("sink".into(), vec![BytecodeType::Any], BytecodeType::Unit);
+    sink.inout_params[0] = true;
+    sink.locals = sink.params.clone();
+    sink.code = vec![BytecodeInstr::Return];
+    let sink_id = module.add_function(sink);
+    let mut f = BytecodeFunction::new(
+        "observe".into(),
+        vec![BytecodeType::Any],
+        BytecodeType::Int64,
+    );
+    f.inout_params[0] = true;
+    f.locals = vec![
+        BytecodeType::Any,
+        BytecodeType::ReadSlice,
+        BytecodeType::Int64,
+    ];
+    f.max_stack = 1;
+    f.code = vec![
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+    ];
+    let read = [
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::Len,
+        BytecodeInstr::StoreLocal(LocalId(2)),
+    ];
+    if !conflict {
+        f.code.extend(read);
+    }
+    if forward {
+        f.code.extend([
+            BytecodeInstr::BorrowLocalMut(LocalId(0)),
+            BytecodeInstr::Call(sink_id, 1),
+        ]);
+    } else {
+        f.code.extend([
+            BytecodeInstr::MakeArray(0),
+            BytecodeInstr::StoreLocal(LocalId(0)),
+        ]);
+    }
+    if conflict {
+        f.code.extend(read);
+    }
+    f.code
+        .extend([BytecodeInstr::LoadLocal(LocalId(2)), BytecodeInstr::Return]);
+    module.add_function(f);
+    module
+}
+
+#[test]
+fn a3_2b2_f01_bytecode_accepts_bound_array_after_last_use() {
+    for forward in [false, true] {
+        let module = a3_2b2_f01_bound_array_fixture(false, forward);
+        let bytes = encode_module(&module).unwrap();
+        decode_and_verify_artifact(&bytes).unwrap();
+    }
+}
+
+#[test]
+fn a3_2b2_f01_bytecode_rejects_bound_array_conflicts() {
+    for forward in [false, true] {
+        let module = a3_2b2_f01_bound_array_fixture(true, forward);
+        let error = crate::verify::verify_module(&module).unwrap_err();
+        assert!(error.to_string().contains("frame read loan is live"));
+    }
+}
+
+#[test]
+fn a3_2b2_f01_bytecode_rejects_whole_array_read_return_contract() {
+    let mut module = a3_2b2_f01_bound_array_fixture(false, false);
+    let f = &mut module.functions[1];
+    f.ret = BytecodeType::ReadSlice;
+    f.return_borrow = Some(0);
+    f.code = vec![
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("read slice return must derive"));
+}
+
+#[test]
+fn a3_2b2_f01_bytecode_rejects_exclusive_subview_before_last_use() {
+    let mut module = a3_2b2_f01_bound_array_fixture(true, true);
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    module.functions[0].params[0] = BytecodeType::ExclusiveSlice;
+    module.functions[0].locals[0] = BytecodeType::ExclusiveSlice;
+    let f = &mut module.functions[1];
+    f.max_stack = 2;
+    f.code.splice(
+        2..3,
+        [
+            BytecodeInstr::ConstI64(zero),
+            BytecodeInstr::ConstI64(one),
+            BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        ],
+    );
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan is live"));
+}
+
+#[test]
+fn a4_1a_bytecode_non_scalar_owner_liveness_is_unchanged() {
+    let mut module = a3_2b2_read_array_fixture();
+    let text = module.add_constant(BytecodeConstant::String("owned".into()));
+    module.functions[0].code[0] = BytecodeInstr::ConstString(text);
+    module.functions[0].code[8] = BytecodeInstr::ConstString(text);
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[0].code.splice(
+        11..11,
+        [
+            BytecodeInstr::LoadLocal(LocalId(1)),
+            BytecodeInstr::Len,
+            BytecodeInstr::Pop,
+        ],
+    );
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan is live"));
+}
+
+#[test]
+fn a4_1a_bytecode_owned_index_does_not_authorize_opaque_view_escape() {
+    let mut module = a3_2b2_read_array_fixture();
+    let text = module.add_constant(BytecodeConstant::String("owned".into()));
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let f = &mut module.functions[0];
+    f.ret = BytecodeType::Any;
+    f.max_stack = 2;
+    f.code = vec![
+        BytecodeInstr::ConstString(text),
+        BytecodeInstr::MakeArray(1),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::GetIndex,
+        BytecodeInstr::MakeTuple(1),
+        BytecodeInstr::Return,
+    ];
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[0].code.drain(4..6);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(error.to_string().contains("frame read loan escapes"));
+}
+
+#[test]
+fn a4_1a2_owned_layout_roundtrip_is_canonical() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_struct_layouts.insert(
+        "Record".into(),
+        [
+            (
+                "points".into(),
+                Shape::Array(Box::new(Shape::Struct("Point".into()))),
+            ),
+            ("tag".into(), Shape::Option(Box::new(Shape::String))),
+            (
+                "result".into(),
+                Shape::Result(
+                    Box::new(Shape::Tuple(vec![Shape::Bool, Shape::UInt8])),
+                    Box::new(Shape::String),
+                ),
+            ),
+        ]
+        .into(),
+    );
+    let encoded = encode_module(&module).unwrap();
+    let decoded = decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(
+        decoded.module.owned_struct_layouts,
+        module.owned_struct_layouts
+    );
+    assert_eq!(encode_module(&decoded.module).unwrap(), encoded);
+    let mut previous = encoded;
+    previous[4..8].copy_from_slice(&13_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&previous),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+}
+
+#[test]
+fn a4_1a2_bytecode_rejects_recursive_and_unknown_layouts() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    for name in ["Missing", "Record"] {
+        let mut module = BytecodeModule::new();
+        module.owned_struct_layouts.insert(
+            "Record".into(),
+            [(
+                "field".into(),
+                Shape::Array(Box::new(Shape::Struct(name.into()))),
+            )]
+            .into(),
+        );
+        assert!(matches!(
+            decode_and_verify_artifact(&encode_module(&module).unwrap()),
+            Err(BytecodeSerializeError::VerifyError(_))
+        ));
+    }
+}
+
+#[test]
+fn a4_1a2_bytecode_rejects_forged_certified_constructors() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    for field in ["x", "y"] {
+        let mut module = BytecodeModule::new();
+        module
+            .owned_struct_layouts
+            .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+        let name = module.add_constant(BytecodeConstant::String("Point".into()));
+        let fields = module.add_constant(BytecodeConstant::FieldList(vec![field.into()]));
+        let wrong = module.add_constant(BytecodeConstant::String("wrong".into()));
+        let mut f = BytecodeFunction::new("forge".into(), vec![], BytecodeType::Any);
+        f.max_stack = 1;
+        f.code = vec![
+            BytecodeInstr::ConstString(wrong),
+            BytecodeInstr::MakeStruct(name, fields, 1),
+            BytecodeInstr::Return,
+        ];
+        module.add_function(f);
+        assert!(crate::verify::verify_module(&module).is_err());
+    }
+}
+
+#[test]
+fn a4_1a2_bytecode_rejects_duplicate_wire_layout_names() {
+    let mut module = BytecodeModule::new();
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), Default::default());
+    let mut encoded = encode_module(&module).unwrap();
+    // Tail: layout_count (4), name length (4), name (5), field_count (4), enum_count (4).
+    let start = encoded.len() - 21;
+    let end = encoded.len() - 4;
+    let duplicate = encoded[start + 4..end].to_vec();
+    encoded[start..start + 4].copy_from_slice(&2_u32.to_le_bytes());
+    drop(encoded.splice(end..end, duplicate));
+    assert!(
+        matches!(decode_artifact(&encoded), Err(BytecodeSerializeError::Message(message)) if message.contains("duplicate owned layout name"))
+    );
+}
+
+#[test]
+fn a4_1a2c_enum_layout_roundtrip_and_mixed_cycle_rejection() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            (
+                "Value".into(),
+                vec![Shape::Struct("Point".into()), Shape::String],
+            ),
+        ]
+        .into(),
+    );
+    let encoded = encode_module(&module).unwrap();
+    let decoded = decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(decoded.module.owned_enum_layouts, module.owned_enum_layouts);
+    assert_eq!(encode_module(&decoded.module).unwrap(), encoded);
+    let mut old = encoded;
+    old[4..8].copy_from_slice(&14_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&old),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+    module
+        .owned_struct_layouts
+        .get_mut("Point")
+        .unwrap()
+        .insert("cycle".into(), Shape::Enum("Choice".into()));
+    assert!(crate::verify::verify_module(&module).is_err());
+}
+
+#[test]
+fn a4_1a2c_enum_rejects_invalid_constructor_and_known_wrong_payload() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    for (variant, wrong_type, count, valid) in [
+        ("Value", false, 1, true),
+        ("Missing", false, 1, false),
+        ("Value", true, 1, false),
+        ("Value", false, 0, false),
+    ] {
+        let mut module = BytecodeModule::new();
+        module.owned_enum_layouts.insert(
+            "Choice".into(),
+            [("Value".into(), vec![Shape::Int64])].into(),
+        );
+        let name = module.add_constant(BytecodeConstant::String("Choice".into()));
+        let variant = module.add_constant(BytecodeConstant::String(variant.into()));
+        let n = module.add_constant(BytecodeConstant::Int64(42));
+        let text = module.add_constant(BytecodeConstant::String("bad".into()));
+        let mut f = BytecodeFunction::new("main".into(), vec![], BytecodeType::Any);
+        f.max_stack = 1;
+        if count == 1 {
+            f.code.push(if wrong_type {
+                BytecodeInstr::ConstString(text)
+            } else {
+                BytecodeInstr::ConstI64(n)
+            });
+        }
+        f.code.extend([
+            BytecodeInstr::MakeEnum(name, variant, count),
+            BytecodeInstr::Return,
+        ]);
+        module.add_function(f);
+        assert_eq!(crate::verify::verify_module(&module).is_ok(), valid);
+    }
+}
+
+#[test]
+fn a4_1a2c_enum_wire_rejects_duplicate_variants() {
+    let mut module = BytecodeModule::new();
+    module
+        .owned_enum_layouts
+        .insert("Choice".into(), [("Empty".into(), vec![])].into());
+    let mut encoded = encode_module(&module).unwrap();
+    // Tail: variant_count (4), name length (4), name (5), payload_count (4).
+    let start = encoded.len() - 17;
+    let duplicate = encoded[start + 4..].to_vec();
+    encoded[start..start + 4].copy_from_slice(&2_u32.to_le_bytes());
+    encoded.extend(duplicate);
+    assert!(
+        matches!(decode_artifact(&encoded), Err(BytecodeSerializeError::Message(message)) if message.contains("duplicate owned enum variant"))
+    );
 }

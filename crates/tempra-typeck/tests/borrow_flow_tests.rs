@@ -1197,3 +1197,566 @@ fn a2_slice_assignment_keeps_source_live_during_bounds() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a3_1_mutating_slice_return_summary_has_read_result() {
+    use tempra_typeck::borrow_summary::{BorrowAccess, ReturnBorrow};
+    let source = r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            let count = data.len()
+            data[0..count]
+        }
+    "#;
+    let ast = parse_source(source).unwrap();
+    let mut file = lower_file(source, &ast);
+    let ctx = check_file_with_context(&mut file).unwrap();
+    let summary = &ctx.borrow_summaries["normalize"];
+    assert_eq!(summary.parameter_accesses, vec![BorrowAccess::Exclusive]);
+    assert_eq!(
+        summary.return_borrow,
+        ReturnBorrow {
+            parameter_index: 0,
+            mode: BorrowAccess::Read,
+        }
+    );
+}
+
+#[test]
+fn a3_1_exclusive_return_releases_owner_after_last_use() {
+    accepted(
+        r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..2]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = normalize(inout data[0..3])
+            let first = view[0]
+            data[0] = 42
+            first
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a3_1_exclusive_return_retains_caller_read_loan() {
+    rejected(
+        r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..2]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = normalize(inout data[0..3])
+            data[0] = 42
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_1_exclusive_return_does_not_retain_exclusive_access() {
+    accepted(
+        r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..1]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = normalize(inout data[0..3])
+            data[1] + view[0]
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a3_1_same_owner_early_and_tail_returns() {
+    accepted(
+        r#"
+        fn prefix(data: Slice(Int), flag: Bool) -> Slice(Int) {
+            let count = data.len()
+            if flag { return data[0..1] }
+            data[0..count]
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a3_1_distinct_early_return_owner_is_rejected() {
+    rejected(
+        r#"
+        fn choose(a: Slice(Int), b: Slice(Int), flag: Bool) -> Slice(Int) {
+            if flag { return a[0..1] }
+            b[0..1]
+        }
+    "#,
+        "borrow return contract unavailable",
+    );
+}
+
+#[test]
+fn a3_1_early_return_of_local_owner_is_rejected() {
+    rejected(
+        r#"
+        fn choose(data: Slice(Int), flag: Bool) -> Slice(Int) {
+            if flag {
+                let local = [1, 2, 3]
+                return local[0..1]
+            }
+            data[0..1]
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a3_1_shadowing_cannot_forge_parameter_origin() {
+    rejected(
+        r#"
+        fn invalid(data: Slice(Int)) -> Slice(Int) {
+            let data = [1, 2, 3]
+            data[0..1]
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a3_1_intermediate_owned_binding_does_not_discard_origin() {
+    accepted(
+        r#"
+        fn prefix(data: Slice(Int)) -> Slice(Int) {
+            let alias = data
+            let count = alias.len()
+            alias[0..count]
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a3_1_resolved_named_argument_retains_return_origin() {
+    rejected(
+        r#"
+        fn prefix(data: Slice(Int), count: Int) -> Slice(Int) {
+            let limit = count
+            data[0..limit]
+        }
+        fn forward(data: Slice(Int)) -> Slice(Int) {
+            prefix(count=1, data=data)
+        }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let view = forward(data[0..2])
+            data[0] = 99
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b1_returned_read_loan_conflicts_with_new_exclusive_call() {
+    rejected(
+        r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..2]
+        }
+        fn overwrite(inout data: Slice(Int)) {
+            data[0] = 42
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = normalize(inout data[0..3])
+            overwrite(inout data[0..1])
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b2_rejects_exclusive_call_during_read_slice_bounds() {
+    rejected(
+        r#"
+        fn bound(inout data: Slice(Int)) -> Int {
+            data[0] = 9
+            0
+        }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let view = data[bound(inout data[0..1])..2]
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b2_cursor_materialization_does_not_extend_loan() {
+    accepted(
+        r#"
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = data[0..2]
+            let values = view.take(1)
+            data[0] = 99
+            values[0]
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a3_2b2_cursor_rejects_mutation_before_final_read() {
+    rejected(
+        r#"
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = data[0..2]
+            let values = view.take(1)
+            data[0] = 99
+            values[0] + view.count()
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b2_f01_accepts_array_replacement_after_read() {
+    accepted(
+        r#"
+        fn update(inout data: Array(Int)) -> Int {
+            let view = data[0..1]
+            let old = view[0]
+            data = [7, 8]
+            old + data[0]
+        }
+        fn main() -> Int {
+            var data = [1, 2]
+            update(inout data)
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a3_2b2_f01_rejects_array_replacement_before_last_use() {
+    rejected(
+        r#"
+        fn update(inout data: Array(Int)) -> Int {
+            let view = data[0..1]
+            data = [7, 8]
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b2_f01_rejects_array_forwarding_before_last_use() {
+    rejected(
+        r#"
+        fn replace(inout data: Array(Int)) { data = [7, 8] }
+        fn update(inout data: Array(Int)) -> Int {
+            let view = data[0..1]
+            replace(inout data)
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b2_f01_rejects_array_mutation_during_read_bounds() {
+    rejected(
+        r#"
+        fn bound(inout data: Array(Int)) -> Int {
+            data = [7, 8]
+            0
+        }
+        fn update(inout data: Array(Int)) -> Int {
+            let view = data[bound(inout data)..1]
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a3_2b2_f01_rejects_array_slice_escape() {
+    rejected(
+        r#"
+        fn escape(inout data: Array(Int)) -> Slice(Int) {
+            data[0..1]
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a3_2b2_f01_rejects_exclusive_subview_before_last_use() {
+    rejected(
+        r#"
+        fn overwrite(inout data: Slice(Int)) { data[0] = 42 }
+        fn update(inout data: Array(Int)) -> Int {
+            let view = data[0..1]
+            overwrite(inout data[0..1])
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a_owned_element_copy_does_not_extend_the_source_loan() {
+    accepted(
+        r#"
+        fn main() -> String {
+            var data = ["old", "other"]
+            let view = data[0..2]
+            let value = view[0]
+            data = ["new"]
+            value
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a_owned_element_view_keeps_owner_live_until_indexing() {
+    rejected(
+        r#"
+        fn main() -> String {
+            var data = ["old", "other"]
+            let view = data[0..2]
+            data = ["new"]
+            view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2_owned_struct_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Point { x: Int, y: Int }
+
+        fn main() -> Int {
+            var data = [Point { x: 10, y: 20 }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Point { x: 1, y: 2 }]
+            copied.x + copied.y
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2_nested_owned_struct_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Point { x: Int }
+        struct Record {
+            label: String,
+            points: Array(Point)
+        }
+
+        fn main() -> Int {
+            var data = [
+                Record {
+                    label: "old",
+                    points: [Point { x: 42 }]
+                }
+            ]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [
+                Record {
+                    label: "new",
+                    points: [Point { x: 0 }]
+                }
+            ]
+            copied.points[0].x
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2_owned_struct_view_still_protects_live_owner() {
+    rejected(
+        r#"
+        struct Point { x: Int }
+
+        fn main() -> Int {
+            var data = [Point { x: 10 }]
+            let view = data[0..1]
+            data = [Point { x: 20 }]
+            view[0].x
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2_nested_borrowed_struct_preserves_provenance() {
+    rejected(
+        r#"
+        struct Window { data: Slice(Int) }
+        struct Record { window: Window }
+
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let records = [
+                Record {
+                    window: Window { data: data[0..2] }
+                }
+            ]
+            let copied = records[0]
+            data = [4, 5, 6]
+            copied.window.data[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2b_owned_generic_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Int) { value: 42 }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Box(Int) { value: 0 }]
+            copied.value
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2b_nested_generic_owned_copy_ends_source_loan() {
+    accepted(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Box(Int)) { value: Box(Int) { value: 42 } }]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Box(Box(Int)) { value: Box(Int) { value: 0 } }]
+            copied.value.value
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2b_borrowed_generic_copy_preserves_provenance() {
+    rejected(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let records = [Box(Slice(Int)) { value: data[0..2] }]
+            let copied = records[0]
+            data = [4, 5, 6]
+            copied.value[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2b_generic_view_still_protects_live_owner() {
+    rejected(
+        r#"
+        struct Box(type T) { value: T }
+        fn main() -> Int {
+            var data = [Box(Int) { value: 42 }]
+            let view = data[0..1]
+            data = [Box(Int) { value: 0 }]
+            view[0].value
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2c2_owned_enum_copy_ends_source_loan() {
+    accepted(
+        r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Vacant]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn a4_1a2c2_owned_enum_live_view_protects_owner() {
+    rejected(
+        r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let view = data[0..1]
+            data = [Vacant]
+            match view[0] { Stored(value) => value, Vacant => 0 }
+        }
+        "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2c2_borrowed_enum_copy_preserves_provenance() {
+    rejected(
+        r#"
+        enum Window { Absent, View(Slice(Int)) }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let records = [View(data[0..2])]
+            let copied = records[0]
+            data = [4, 5, 6]
+            match copied { View(view) => view[0], Absent => 0 }
+        }
+        "#,
+        "borrow conflict",
+    );
+}

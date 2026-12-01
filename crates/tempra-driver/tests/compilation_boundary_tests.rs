@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-17");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-26");
 
 struct CacheGuard {
     path: PathBuf,
@@ -603,4 +603,369 @@ fn main() -> Int64 { return k46b2_unclassified_native() }
         EffectQueryError::Compiler(error) => expect_unclassified_extern(error),
         other => panic!("expected inspection to fail closed, got {other:?}"),
     }
+}
+
+#[test]
+fn a3_2a_source_contract_survives_tir_bytecode_and_cache_encoding() {
+    use tempra_bytecode::function::BytecodeType;
+    let source = r#"
+        fn prefix(count: Int, data: Slice(Int)) -> Slice(Int) {
+            let limit = count
+            data[0..limit]
+        }
+        fn forward(data: Slice(Int)) -> Slice(Int) {
+            prefix(1, data)
+        }
+        fn main() -> Int {
+            let data = [10, 20, 30]
+            let view = forward(data[1..3])
+            view[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    for (name, origin) in [("prefix", 1usize), ("forward", 0usize)] {
+        let tir = compilation
+            .tir()
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        assert_eq!(tir.return_borrow, Some(origin));
+        let bytecode = compilation
+            .bytecode()
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        assert_eq!(bytecode.return_borrow, Some(origin as u32));
+        assert_eq!(bytecode.params[origin], BytecodeType::ReadSlice);
+        assert_eq!(bytecode.ret, BytecodeType::ReadSlice);
+    }
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(20)
+    );
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(20));
+}
+
+#[test]
+fn a3_2b1_source_downgrade_contract_survives_encoding() {
+    use tempra_bytecode::function::BytecodeType;
+    use tempra_bytecode::opcode::BytecodeInstr;
+    let source = r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..1]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = normalize(inout data[1..3])
+            view[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let f = compilation
+        .bytecode()
+        .functions
+        .iter()
+        .find(|f| f.name == "normalize")
+        .unwrap();
+    assert_eq!(f.params, vec![BytecodeType::ExclusiveSlice]);
+    assert_eq!(f.ret, BytecodeType::ReadSlice);
+    assert_eq!(f.return_borrow, Some(0));
+    assert!(f
+        .code
+        .iter()
+        .any(|i| matches!(i, BytecodeInstr::ReadInoutSlice(_))));
+    let encoded = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(99)
+    );
+}
+
+#[test]
+fn a3_2b2_source_emits_read_array_loan() {
+    use tempra_bytecode::opcode::BytecodeInstr;
+    let source = "fn main() -> Int { let data = [10, 20, 30]; let view = data[1..3]; view[0] }";
+    let compilation = compile_source(source).unwrap();
+    let f = compilation
+        .bytecode()
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .unwrap();
+    let acquire = f
+        .code
+        .iter()
+        .position(|i| matches!(i, BytecodeInstr::BorrowReadArray(_)))
+        .unwrap();
+    let narrow = f
+        .code
+        .iter()
+        .position(|i| matches!(i, BytecodeInstr::Slice))
+        .unwrap();
+    assert!(acquire < narrow);
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(20)
+    );
+}
+
+#[test]
+fn a3_2b2_f01_source_emits_bound_array_read_loan() {
+    use tempra_bytecode::function::LocalId;
+    use tempra_bytecode::opcode::BytecodeInstr;
+    let source = r#"
+        fn inspect(inout data: Array(Int)) -> Int {
+            let view = data[0..2]
+            view[0] + view[1]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            inspect(inout data)
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let f = compilation
+        .bytecode()
+        .functions
+        .iter()
+        .find(|f| f.name == "inspect")
+        .unwrap();
+    assert_eq!(f.inout_params, vec![true]);
+    assert!(f.code.contains(&BytecodeInstr::BorrowReadArray(LocalId(0))));
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(30)
+    );
+}
+
+#[test]
+fn a4_1a_owned_string_slice_roundtrips_as_frame_loan() {
+    let source = r#"
+        fn main() -> String {
+            let data = ["first", "second"]
+            let view = data[1..2]
+            view[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let main = compilation
+        .bytecode()
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .unwrap();
+    assert!(main.code.iter().any(|i| matches!(
+        i,
+        tempra_bytecode::opcode::BytecodeInstr::BorrowReadArray(_)
+    )));
+    let encoded = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("second".into())
+    );
+}
+
+#[test]
+fn a4_1a2_nominal_layout_survives_verified_artifact_roundtrip() {
+    let source = r#"
+        struct Point { x: Int }
+        fn main() -> Int {
+            let data = [Point { x: 42 }]
+            let view = data[0..1]
+            view[0].x
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    assert!(compilation.tir().owned_struct_layouts.contains_key("Point"));
+    assert!(compilation
+        .bytecode()
+        .owned_struct_layouts
+        .contains_key("Point"));
+    assert!(compilation
+        .bytecode()
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_struct_layouts,
+        compilation.bytecode().owned_struct_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1a2b_generic_layout_keys_survive_verified_roundtrip() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        fn main() -> String {
+            let a = [Box(Int) { value: 42 }]
+            let b = [Box(String) { value: "ok" }]
+            let x = a[0..1]
+            let y = b[0..1]
+            if x[0].value == 42 { return y[0].value }
+            return "bad"
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let layouts = &compilation.tir().owned_struct_layouts;
+    assert_eq!(layouts.len(), 2);
+    assert!(layouts
+        .values()
+        .any(|fields| fields.get("value") == Some(&tempra_tir::ir::TirType::Int64)));
+    assert!(layouts
+        .values()
+        .any(|fields| fields.get("value") == Some(&tempra_tir::ir::TirType::String)));
+    assert_eq!(
+        compilation
+            .bytecode()
+            .functions
+            .iter()
+            .flat_map(|f| &f.code)
+            .filter(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_)))
+            .count(),
+        2
+    );
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_struct_layouts,
+        compilation.bytecode().owned_struct_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("ok".into())
+    );
+}
+
+#[test]
+fn a4_1a2c_typed_enum_read_loan_artifact_roundtrip_executes() {
+    use tempra_tir::builder::ModuleBuilder;
+    use tempra_tir::ir::{TirConst, TirType};
+    let mut module = ModuleBuilder::new();
+    let choice = TirType::Enum("Choice".into());
+    module.module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            ("Value".into(), vec![TirType::Int64]),
+        ]
+        .into(),
+    );
+    let mut f = module.new_function("main", TirType::Int64);
+    let block = f.new_block();
+    f.set_current_block(block);
+    let value = f.build_const(TirConst::Int64(42)).unwrap();
+    let tagged = f
+        .build_make(choice.clone(), Some("Value".into()), vec![value])
+        .unwrap();
+    let array_ty = TirType::Array(Box::new(choice));
+    let array = f.build_make(array_ty.clone(), None, vec![tagged]).unwrap();
+    let owner = f.build_slot(array_ty.clone(), Some("owner")).unwrap();
+    f.build_store(owner, array).unwrap();
+    let view = f.build_borrow_read_array(owner).unwrap();
+    let zero = f.build_const(TirConst::Int64(0)).unwrap();
+    let copied = f.build_get_index(view, zero).unwrap();
+    // The copy survives replacement of the original owner after last-use.
+    let empty = f.build_make(array_ty, None, vec![]).unwrap();
+    f.build_store(owner, empty).unwrap();
+    let result = f.build_unwrap(copied, "Value".into(), 0).unwrap();
+    f.build_ret(Some(result)).unwrap();
+    module.add_function(f.build());
+    let bytecode = tempra_bytecode_lower::lower_tir_module(&module.module).unwrap();
+    let encoded = tempra_bytecode::serialize::encode_module(&bytecode).unwrap();
+    let artifact = tempra_bytecode::serialize::decode_and_verify_artifact(&encoded).unwrap();
+    assert_eq!(
+        tempra_vm::run_function(&artifact.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1a2c2_source_enum_read_loan_roundtrip() {
+    let source = r#"
+        enum Choice { Vacant, Stored(String) }
+        fn main() -> String {
+            var data = [Stored("owned")]
+            let view = data[0..1]
+            let copied = view[0]
+            data = [Vacant]
+            match copied { Stored(value) => value, Vacant => "bad" }
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let variants = compilation.tir().owned_enum_layouts.get("Choice").unwrap();
+    assert_eq!(variants["Stored"], vec![tempra_tir::ir::TirType::String]);
+    assert!(variants["Vacant"].is_empty());
+    assert!(compilation
+        .bytecode()
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::BorrowReadArray(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.owned_enum_layouts,
+        compilation.bytecode().owned_enum_layouts
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::String("owned".into())
+    );
+}
+
+#[test]
+fn a4_1a2c2_non_owned_variant_prevents_nominal_certification() {
+    let source = r#"
+        enum Window { Absent, View(Slice(Int)) }
+        fn main() -> Int {
+            let window = Absent
+            match window { Absent => 0, View(_) => 1 }
+        }
+    "#;
+    let err = compile_source(source)
+        .err()
+        .expect("borrowed variant must prevent certification");
+    assert!(
+        matches!(err, DriverError::UnsupportedExperimentalVm(ref message)
+        if message.contains("has no certified concrete owned layout")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a4_1a2c2_source_enum_projection_respects_deny_alloc() {
+    let source = r#"
+        enum Choice { Stored(String) }
+        @deny(alloc)
+        fn extract(choice: Choice) -> String {
+            match choice { Stored(value) => value }
+        }
+        fn main() -> Int { 0 }
+    "#;
+    let err = compile_source(source)
+        .err()
+        .expect("nominal projection requires alloc");
+    assert!(
+        matches!(err, DriverError::CapabilityContractViolations(ref violations)
+        if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{err:?}"
+    );
 }

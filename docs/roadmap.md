@@ -877,3 +877,77 @@ The Phase 15–18 JIT documents are historical implementation records for an
 opt-in experiment. They are not the normative language roadmap. The same applies
 to phase-numbered lowering, VM and performance records: they document their
 named prototypes and do not override current status here.
+
+## Script ecosystem priority (2026-11-26)
+
+After ownership conformance, final VM parity, ARC NO-CYCLE, VM-only comptime
+and VM-only transition, the following milestones precede Native implementation:
+
+1. **Shell REPL** — interactive scripting environment.
+2. **StdLib rework** — coherent ownership-aware standard library.
+3. **Tooling rework: LSP, fmt, lint, graph** — shared compiler infrastructure.
+4. **Tempra MCP** — agent-facing language and tooling integration.
+
+The Native AOT direction (custom backend + LLVM) remains planned, but the
+complete Script environment takes implementation priority. This ordering
+supersedes earlier sequencing where it conflicts, without changing the
+normative Memory & Ownership v0.4 contracts.
+
+### Ownership conformance A4.1a.1 (candidate)
+
+First increment of A4.1a: non-owning local array views of explicitly owned
+structural element types. The scalar-only exclusive ABI remains unchanged.
+The second increment must certify nominal layouts before migrating their
+views. Bytecode Any remains erased: read-loan extraction is guarded by the
+VM while lifetime and escape checks remain in the verifier. This is not
+closure of A4.1a, P0.7, M5 or the legacy slice representation.
+
+### A4.1a.2a — Nominal owned layout foundation (candidate)
+
+Concrete non-generic, acyclic struct layouts with recursively owned fields
+are retained in TIR and bytecode (format 14, semantic revision 23). Nominal
+read extraction validates actual field sets and shapes before copying. Generic
+identity and user enum lowering remain separate gates; legacy slices and
+structural borrow provenance are not closed by this increment.
+
+### A4.1a.2b — Concrete generic nominal identity (candidate)
+
+Explicit concrete struct instances retain distinct reversible nominal keys and
+specialized field layouts in the existing TIR/bytecode representation. Owned
+read extraction reuses the concrete layout checks introduced in A4.1a.2a.
+The source borrow checker classifies instantiated fields by generic parameter
+ID. Semantic revision 24, bytecode format 14 unchanged. Generic method
+receiver dispatch, user enum lowering, recursive nominal layouts, borrowed
+aggregate provenance and legacy slice removal remain outside this increment.
+
+A4.1a.2b F01 adds a shared type-expansion work budget within each recursive
+ownership proof, charging repeated generic arguments before cloning. Excessive
+expansion stays uncertified without conflating distinct finite instances.
+This does not close recursive layout support or general compiler resource limits.
+
+### A4.1a.2c.1 — Owned enum artifact layouts
+
+TIR and bytecode now carry concrete variant/payload layout tables, with a
+shared mixed struct/enum closure proof at each layer. Format 15, semantic
+revision 25; opcode count unchanged. Certified enum construction and typed TIR
+payload projection are checked; erased bytecode payloads are checked at VM
+construction and read-loan extraction. Source constructor resolution, generic
+enum specialization, source borrow flow and match lowering remain subsequent
+work. Legacy built-in enum behavior is unchanged. This is an artifact-level
+increment, not full source-level enum conformance.
+F01 connects Unwrap effect classification to the driver's verified TIR types;
+nominal or unresolved operand types require Alloc + Panic, including indirect
+projections. Verified Option/Result retain the legacy Panic-only contract.
+This does not change the bytecode format or other effect classifications.
+
+### A4.1a.2c.2 — Concrete source enum conformance
+
+Connect checked non-generic enum declarations, constructors and simple
+variant patterns to the certified artifact layouts from A4.1a.2c.1. Extend
+borrow flow and mixed nominal layout collection under the existing expansion
+budget; verify source-to-bytecode read loans, owned copies after owner
+replacement and conservative exclusion of borrowed variants. Semantic revision
+26; format 15 and the existing opcode set are unchanged. Generic enum
+specialization (A4.1a.2c.3), nested refutable patterns, generalized ABI identity
+and the remaining P0.7 ownership gates stay open. This increment does not
+establish full ownership conformance or a formal proof.

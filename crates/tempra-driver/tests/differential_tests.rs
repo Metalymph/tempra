@@ -83,7 +83,9 @@ fn normalize_vm(val: VmValue) -> NormalizedValue {
         VmValue::Float64(f) => NormalizedValue::Float(f),
         VmValue::String(s) => NormalizedValue::String(s),
         VmValue::Closure(_) => NormalizedValue::Unsupported("vm_closure".into()),
-        VmValue::BorrowedLocal(_) => NormalizedValue::Unsupported("vm_borrow".into()),
+        VmValue::BorrowedLocal(_) | VmValue::ReadLoan(_) => {
+            NormalizedValue::Unsupported("vm_borrow".into())
+        }
         VmValue::Array(arr) => {
             let inner = arr.iter().map(|v| normalize_vm(v.clone())).collect();
             NormalizedValue::Array(inner)
@@ -1234,4 +1236,236 @@ fn vm_parity_a1_ref_capture_copy_mutation() {
     "#;
     assert_differential(source);
     assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(23));
+}
+
+#[test]
+fn vm_parity_a3_1_readonly_return_after_scalar_observation() {
+    let source = r#"
+        fn prefix(data: Slice(Int)) -> Slice(Int) {
+            let count = data.len()
+            data[0..count]
+        }
+        fn overwrite(inout view: Slice(Int)) {
+            view[0] = 42
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = prefix(data[1..3])
+            let first = view[0]
+            overwrite(inout data[1..2])
+            first + data[1]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(62));
+}
+
+// Direct array-index assignment remains a VM parity gap.
+#[test]
+fn hir_a3_1_readonly_return_before_direct_index_assignment() {
+    let source = r#"
+        fn prefix(data: Slice(Int)) -> Slice(Int) {
+            let count = data.len()
+            data[0..count]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let view = prefix(data[1..3])
+            let first = view[0]
+            data[1] = 42
+            first + data[1]
+        }
+    "#;
+    assert_eq!(
+        normalize_hir(run_source_hir(source, &[]).unwrap()),
+        NormalizedValue::Int(62)
+    );
+}
+
+#[test]
+fn vm_parity_a3_2a_transitive_read_return_with_same_owner_branches() {
+    let source = r#"
+        fn choose(data: Slice(Int), flag: Bool) -> Slice(Int) {
+            if flag { return data[0..1] }
+            data[1..2]
+        }
+        fn forward(data: Slice(Int), flag: Bool) -> Slice(Int) {
+            choose(data, flag)
+        }
+        fn main() -> Int {
+            let data = [10, 20, 30]
+            let first = forward(data[0..2], true)
+            let second = forward(data[0..2], false)
+            first[0] + second[0]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(30));
+}
+
+#[test]
+fn vm_parity_a3_2b1_exclusive_to_read_then_reborrow() {
+    let source = r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..2]
+        }
+        fn overwrite(inout data: Slice(Int)) {
+            data[0] = 42
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30, 40]
+            let view = normalize(inout data[0..3])
+            let first = view[0]
+            overwrite(inout data[0..1])
+            first + data[0]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(141));
+}
+
+#[test]
+fn vm_parity_a3_2b1_nested_downgrade_preserves_absolute_range() {
+    let source = r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..2]
+        }
+        fn forward(inout data: Slice(Int)) -> Slice(Int) {
+            normalize(inout data[1..3])
+        }
+        fn narrow(data: Slice(Int)) -> Slice(Int) {
+            data[0..1]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30, 40]
+            let view = forward(inout data[0..4])
+            let first = narrow(view)
+            first[0] + data[0] + data[2]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(139));
+}
+
+#[test]
+fn vm_parity_a3_2b1_downgrade_preserves_independent_owner_copies() {
+    let source = r#"
+        fn normalize(inout data: Slice(Int)) -> Slice(Int) {
+            data[0] = 99
+            data[0..1]
+        }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let before = data
+            let view = normalize(inout data[1..3])
+            view[0] + before[1] + data[0]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(129));
+}
+
+#[test]
+fn vm_parity_a3_2b2_direct_read_loan_then_reborrow() {
+    let source = r#"
+        fn narrow(data: Slice(Int)) -> Slice(Int) { data[1..2] }
+        fn overwrite(inout data: Slice(Int)) { data[0] = 42 }
+        fn main() -> Int {
+            var data = [10, 20, 30]
+            let before = data
+            let view = narrow(data[1..3])
+            let first = view[0]
+            overwrite(inout data[2..3])
+            first + data[2] + before[2]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(102));
+}
+
+#[test]
+fn vm_parity_a3_2b2_slice_for_statement() {
+    let source = r#"
+        fn main() -> Int {
+            let data = [10, 20, 30]
+            let view = data[1..3]
+            var sum = 0
+            for x in view { sum = sum + x }
+            sum
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(50));
+}
+
+#[test]
+fn vm_parity_a3_2b2_slice_for_expression() {
+    let source = r#"
+        fn main() -> [Int] {
+            let data = [10, 20, 30]
+            let view = data[1..3]
+            return for x in view { x * 2 }
+        }
+    "#;
+    assert_differential(source);
+}
+
+#[test]
+fn a3_2b2_cursor_fold_matches_hir_explicit_loop() {
+    // The legacy HIR interpreter does not implement eager collection helpers.
+    // Compare equivalent programs, not the same source on both backends.
+    let vm_source = r#"
+        fn digits(a: Int, b: Int) -> Int { a * 10 + b }
+        fn main() -> Int {
+            let xs = [1, 2, 3, 4]
+            let view = xs[1..4]
+            view.fold(0, digits)
+        }
+    "#;
+    let hir_source = r#"
+        fn main() -> Int {
+            let xs = [1, 2, 3, 4]
+            let view = xs[1..4]
+            var acc = 0
+            for x in view { acc = acc * 10 + x }
+            acc
+        }
+    "#;
+    let hir = normalize_hir(run_source_hir(hir_source, &[]).unwrap());
+    let vm = normalize_vm(run_source_vm(vm_source, &[]).unwrap());
+    assert_eq!(hir, NormalizedValue::Int(234));
+    assert_eq!(vm, hir);
+}
+
+#[test]
+fn vm_parity_a4_1a_owned_string_subview() {
+    let source = r#"
+        fn main() -> String {
+            let data = ["first", "second", "third"]
+            let view = data[0..3]
+            let sub = view[1..2]
+            sub[0]
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::String("second".into())
+    );
+}
+
+#[test]
+fn vm_parity_a4_1a2_owned_struct_view() {
+    let source = r#"
+        struct Point { x: Int }
+        fn main() -> Int {
+            let data = [Point { x: 42 }]
+            let view = data[0..1]
+            view[0].x
+        }
+    "#;
+    assert_differential(source);
+    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Int64(42));
 }

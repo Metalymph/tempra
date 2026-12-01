@@ -206,6 +206,34 @@ fn test_make_get_set_smoke() {
 #[test]
 fn test_tag_unwrap_smoke() {
     let mut builder = ModuleBuilder::new();
+    builder.module.owned_enum_layouts.insert(
+        "MyEnum".into(),
+        [("MyVariant".into(), vec![TirType::Int64])].into(),
+    );
+    let mut func = builder.new_function("main", TirType::Int64);
+    let b1 = func.new_block();
+    func.set_current_block(b1);
+
+    let t = TirType::Enum("MyEnum".to_string());
+    let value = func.build_const(TirConst::Int64(42)).unwrap();
+    let obj = func
+        .build_make(t, Some("MyVariant".into()), vec![value])
+        .unwrap();
+    let tag = func.build_tag(obj).unwrap();
+    let unwrapped = func.build_unwrap(obj, "MyVariant".to_string(), 0).unwrap();
+
+    func.build_ret(Some(unwrapped)).unwrap();
+    let function = func.build();
+    let id = function.id;
+    builder.add_function(function);
+    let verified = verify_module_with_types(&builder.module).unwrap();
+    assert_eq!(verified.functions[&id][&tag], TirType::String);
+    assert_eq!(verified.functions[&id][&unwrapped], TirType::Int64);
+}
+
+#[test]
+fn test_tag_unwrap_rejects_missing_enum_layout() {
+    let mut builder = ModuleBuilder::new();
     let mut func = builder.new_function("main", TirType::Unit);
     let b1 = func.new_block();
     func.set_current_block(b1);
@@ -217,7 +245,13 @@ fn test_tag_unwrap_smoke() {
 
     func.build_ret(None).unwrap();
     builder.add_function(func.build());
-    assert!(verify_module(&builder.module).is_ok());
+    let errors = verify_module(&builder.module).unwrap_err();
+    assert!(errors.contains(&VerifierError::GenericError(
+        "certified enum construction must match its variant payload layout".into(),
+    )));
+    assert!(errors.contains(&VerifierError::GenericError(
+        "invalid certified enum payload projection".into(),
+    )));
 }
 
 #[test]
@@ -1561,4 +1595,552 @@ fn a1_tir_rejects_inout_public_callable_parameter() {
     main.build_ret(None).unwrap();
     module.add_function(main.build());
     assert!(verify_module(&module.module).is_err());
+}
+
+fn a3_2a_tir_join_fixture(other_owner: bool) -> TirModule {
+    let slice = TirType::Slice(Box::new(TirType::Int64));
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("select", slice.clone());
+    let first = function.add_param(slice.clone());
+    let second = function.add_param(slice.clone());
+    let flag = function.add_param(TirType::Bool);
+    function.func.return_borrow = Some(0);
+    let entry = function.new_block();
+    let yes = function.new_block();
+    let no = function.new_block();
+    let join = function.new_block();
+    function.set_current_block(entry);
+    let slot = function.build_slot(slice, Some("selected")).unwrap();
+    function.build_condbr(flag, yes, no).unwrap();
+    function.set_current_block(yes);
+    function.build_store(slot, first).unwrap();
+    function.build_br(join).unwrap();
+    function.set_current_block(no);
+    function
+        .build_store(slot, if other_owner { second } else { first })
+        .unwrap();
+    function.build_br(join).unwrap();
+    function.set_current_block(join);
+    let value = function.build_load(slot).unwrap();
+    function.build_ret(Some(value)).unwrap();
+    module.add_function(function.build());
+    module.module
+}
+
+#[test]
+fn a3_2a_tir_same_origin_at_join_is_valid() {
+    verify_module(&a3_2a_tir_join_fixture(false)).unwrap();
+}
+
+#[test]
+fn a3_2a_tir_different_origin_at_join_is_rejected() {
+    let errors = verify_module(&a3_2a_tir_join_fixture(true)).unwrap_err();
+    assert!(format!("{errors:?}").contains("read slice return must derive"));
+}
+
+#[test]
+fn a3_2a_tir_missing_or_forged_origin_is_rejected() {
+    let mut module = a3_2a_tir_join_fixture(false);
+    for contract in [None, Some(1), Some(2), Some(usize::MAX)] {
+        module.functions[0].return_borrow = contract;
+        let errors = verify_module(&module).unwrap_err();
+        assert!(format!("{errors:?}").contains("read slice return must derive"));
+    }
+}
+
+#[test]
+fn a3_2a_tir_local_array_cannot_satisfy_return_contract() {
+    let mut module = ModuleBuilder::new();
+    let slice = TirType::Slice(Box::new(TirType::Int64));
+    let mut function = module.new_function("escape", slice.clone());
+    function.add_param(slice);
+    function.func.return_borrow = Some(0);
+    let entry = function.new_block();
+    function.set_current_block(entry);
+    let item = function.build_const(TirConst::Int64(7)).unwrap();
+    let array = function
+        .build_make(TirType::Array(Box::new(TirType::Int64)), None, vec![item])
+        .unwrap();
+    let start = function.build_const(TirConst::Int64(0)).unwrap();
+    let end = function.build_const(TirConst::Int64(1)).unwrap();
+    let view = function.build_slice(array, start, end).unwrap();
+    function.build_ret(Some(view)).unwrap();
+    module.add_function(function.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(format!("{errors:?}").contains("read slice return must derive"));
+}
+
+fn a3_2b1_tir_downgrade_fixture(conflict: bool) -> TirModule {
+    let slice = TirType::Slice(Box::new(TirType::Int64));
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("normalize", slice.clone());
+    function.add_inout_param(slice);
+    function.func.return_borrow = Some(0);
+    let block = function.new_block();
+    function.set_current_block(block);
+    let zero = function.build_const(TirConst::Int64(0)).unwrap();
+    let one = function.build_const(TirConst::Int64(1)).unwrap();
+    let value = function.build_const(TirConst::Int64(99)).unwrap();
+    if !conflict {
+        function.build_inout_slice_set(0, zero, value).unwrap();
+    }
+    let view = function.build_read_inout_slice(0, zero, one).unwrap();
+    if conflict {
+        function.build_inout_slice_set(0, zero, value).unwrap();
+    }
+    function.build_ret(Some(view)).unwrap();
+    module.add_function(function.build());
+    module.module
+}
+
+#[test]
+fn a3_2b1_tir_accepts_downgrade_after_mutation() {
+    verify_module(&a3_2b1_tir_downgrade_fixture(false)).unwrap();
+}
+
+#[test]
+fn a3_2b1_tir_rejects_mutation_before_returned_view_last_use() {
+    let errors = verify_module(&a3_2b1_tir_downgrade_fixture(true)).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan is live"));
+}
+
+#[test]
+fn a3_2b1_tir_rejects_nonexclusive_read_inout_source() {
+    let mut module = a3_2b1_tir_downgrade_fixture(false);
+    module.functions[0].inout_params[0] = false;
+    assert!(verify_module(&module).is_err());
+}
+
+fn a3_2b2_read_array_fixture(conflict: bool) -> TirModule {
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("main", TirType::Int64);
+    let block = function.new_block();
+    function.set_current_block(block);
+    let ty = TirType::Array(Box::new(TirType::Int64));
+    let slot = function.build_slot(ty.clone(), Some("data")).unwrap();
+    let item = function.build_const(TirConst::Int64(7)).unwrap();
+    let array = function.build_make(ty, None, vec![item]).unwrap();
+    function.build_store(slot, array).unwrap();
+    let view = function.build_borrow_read_array(slot).unwrap();
+    if conflict {
+        function.build_store(slot, array).unwrap();
+    }
+    let len = function.build_len(view).unwrap();
+    if !conflict {
+        function.build_store(slot, array).unwrap();
+    }
+    function.build_ret(Some(len)).unwrap();
+    module.add_function(function.build());
+    module.module
+}
+
+#[test]
+fn a3_2b2_tir_accepts_owner_store_after_last_use() {
+    verify_module(&a3_2b2_read_array_fixture(false)).unwrap();
+}
+
+#[test]
+fn a3_2b2_tir_rejects_owner_store_before_last_use() {
+    let errors = verify_module(&a3_2b2_read_array_fixture(true)).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan is live"));
+}
+
+#[test]
+fn a3_2b2_cursor_tir_still_rejects_opaque_iterator_loan() {
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("main", TirType::Int64);
+    let block = function.new_block();
+    function.set_current_block(block);
+    let ty = TirType::Array(Box::new(TirType::Int64));
+    let slot = function.build_slot(ty.clone(), Some("data")).unwrap();
+    let item = function.build_const(TirConst::Int64(7)).unwrap();
+    let array = function.build_make(ty, None, vec![item]).unwrap();
+    function.build_store(slot, array).unwrap();
+    let view = function.build_borrow_read_array(slot).unwrap();
+    let zero = function.build_const(TirConst::Int64(0)).unwrap();
+    function
+        .build_make_struct(
+            "$SliceIter".into(),
+            vec![("data".into(), view), ("idx".into(), zero)],
+        )
+        .unwrap();
+    let len = function.build_len(view).unwrap();
+    function.build_ret(Some(len)).unwrap();
+    module.add_function(function.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan escapes"));
+}
+
+fn a3_2b2_f01_tir_bound_array(conflict: bool, forward: bool) -> TirModule {
+    let mut module = ModuleBuilder::new();
+    let ty = TirType::Array(Box::new(TirType::Int64));
+    let mut sink = module.new_function("sink", TirType::Unit);
+    let block = sink.new_block();
+    sink.set_current_block(block);
+    sink.add_inout_param(ty.clone());
+    sink.build_ret(None).unwrap();
+    let sink_id = sink.func.id;
+    module.add_function(sink.build());
+
+    let mut f = module.new_function("observe", TirType::Int64);
+    let block = f.new_block();
+    f.set_current_block(block);
+    f.add_inout_param(ty.clone());
+    let slot = f.build_slot(ty.clone(), Some("data")).unwrap();
+    f.build_bind_inout(slot, 0).unwrap();
+    let view = f.build_borrow_read_array(slot).unwrap();
+    let len = if conflict {
+        None
+    } else {
+        Some(f.build_len(view).unwrap())
+    };
+    if forward {
+        let handle = f.build_borrow_inout(slot).unwrap();
+        f.build_call(sink_id, vec![handle]).unwrap();
+    } else {
+        let replacement = f.build_make(ty, None, vec![]).unwrap();
+        f.build_store(slot, replacement).unwrap();
+    }
+    let len = len.unwrap_or_else(|| f.build_len(view).unwrap());
+    f.build_ret(Some(len)).unwrap();
+    module.add_function(f.build());
+    module.module
+}
+
+#[test]
+fn a3_2b2_f01_tir_accepts_bound_array_after_last_use() {
+    for forward in [false, true] {
+        verify_module(&a3_2b2_f01_tir_bound_array(false, forward)).unwrap();
+    }
+}
+
+#[test]
+fn a3_2b2_f01_tir_rejects_bound_array_conflicts() {
+    for forward in [false, true] {
+        let errors = verify_module(&a3_2b2_f01_tir_bound_array(true, forward)).unwrap_err();
+        assert!(format!("{errors:?}").contains("frame read loan is live"));
+    }
+}
+
+#[test]
+fn a3_2b2_f01_tir_rejects_whole_array_read_return_contract() {
+    let mut module = ModuleBuilder::new();
+    let ty = TirType::Array(Box::new(TirType::Int64));
+    let mut f = module.new_function("escape", TirType::Slice(Box::new(TirType::Int64)));
+    let block = f.new_block();
+    f.set_current_block(block);
+    f.add_inout_param(ty.clone());
+    let slot = f.build_slot(ty, Some("data")).unwrap();
+    f.build_bind_inout(slot, 0).unwrap();
+    let view = f.build_borrow_read_array(slot).unwrap();
+    f.build_ret(Some(view)).unwrap();
+    f.func.return_borrow = Some(0);
+    module.add_function(f.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(format!("{errors:?}").contains("read slice return must derive"));
+}
+
+#[test]
+fn a3_2b2_f01_tir_rejects_exclusive_subview_before_last_use() {
+    let mut module = ModuleBuilder::new();
+    let slice = TirType::Slice(Box::new(TirType::Int64));
+    let mut sink = module.new_function("sink", TirType::Unit);
+    let block = sink.new_block();
+    sink.set_current_block(block);
+    sink.add_inout_param(slice);
+    sink.build_ret(None).unwrap();
+    let sink_id = sink.func.id;
+    module.add_function(sink.build());
+    let mut f = module.new_function("observe", TirType::Int64);
+    let block = f.new_block();
+    f.set_current_block(block);
+    let ty = TirType::Array(Box::new(TirType::Int64));
+    f.add_inout_param(ty.clone());
+    let slot = f.build_slot(ty, Some("data")).unwrap();
+    f.build_bind_inout(slot, 0).unwrap();
+    let view = f.build_borrow_read_array(slot).unwrap();
+    let zero = f.build_const(TirConst::Int64(0)).unwrap();
+    let one = f.build_const(TirConst::Int64(1)).unwrap();
+    let handle = f
+        .build_borrow_slice_inout(TirSliceSource::Owner(slot), zero, one)
+        .unwrap();
+    f.build_call(sink_id, vec![handle]).unwrap();
+    let len = f.build_len(view).unwrap();
+    f.build_ret(Some(len)).unwrap();
+    module.add_function(f.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan is live"));
+}
+
+fn a4_1a_owned_read_fixture(element: TirType, extract: bool, conflict: bool) -> TirModule {
+    let mut module = ModuleBuilder::new();
+    let ret = if extract {
+        element.clone()
+    } else {
+        TirType::Int64
+    };
+    let mut function = module.new_function("observe", ret);
+    let ty = TirType::Array(Box::new(element));
+    let arg = function.add_param(ty.clone());
+    let block = function.new_block();
+    function.set_current_block(block);
+    let slot = function.build_slot(ty, Some("data")).unwrap();
+    function.build_store(slot, arg).unwrap();
+    let view = function.build_borrow_read_array(slot).unwrap();
+    if conflict {
+        function.build_store(slot, arg).unwrap();
+    }
+    let result = if extract {
+        let zero = function.build_const(TirConst::Int64(0)).unwrap();
+        function.build_get_index(view, zero).unwrap()
+    } else {
+        function.build_len(view).unwrap()
+    };
+    if !conflict {
+        function.build_store(slot, arg).unwrap();
+    }
+    function.build_ret(Some(result)).unwrap();
+    module.add_function(function.build());
+    module.module
+}
+
+#[test]
+fn a4_1a_tir_accepts_explicit_owned_shapes() {
+    for ty in [
+        TirType::String,
+        TirType::Array(Box::new(TirType::String)),
+        TirType::Tuple(vec![TirType::Int64, TirType::String]),
+        TirType::Option(Box::new(TirType::String)),
+        TirType::Result(Box::new(TirType::Int64), Box::new(TirType::String)),
+    ] {
+        verify_module(&a4_1a_owned_read_fixture(ty, true, false)).unwrap();
+    }
+}
+
+#[test]
+fn a4_1a_tir_rejects_uncertified_element_shapes() {
+    let slice = TirType::Slice(Box::new(TirType::Int64));
+    for ty in [
+        slice.clone(),
+        TirType::Array(Box::new(slice.clone())),
+        TirType::Tuple(vec![TirType::Int64, slice.clone()]),
+        TirType::Option(Box::new(slice.clone())),
+        TirType::Result(Box::new(TirType::Int64), Box::new(slice)),
+        TirType::Struct("Point".into()),
+        TirType::Enum("Choice".into()),
+        TirType::Function(vec![], Box::new(TirType::Int64)),
+    ] {
+        let errors = verify_module(&a4_1a_owned_read_fixture(ty, false, false)).unwrap_err();
+        assert!(format!("{errors:?}").contains("explicitly owned elements"));
+    }
+}
+
+#[test]
+fn a4_1a_tir_owned_element_does_not_weaken_owner_liveness() {
+    let errors = verify_module(&a4_1a_owned_read_fixture(TirType::String, true, true)).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan is live"));
+}
+
+#[test]
+fn a4_1a_tir_keeps_exclusive_non_scalar_reborrow_unsupported() {
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("observe", TirType::Int64);
+    let ty = TirType::Array(Box::new(TirType::String));
+    function.add_inout_param(ty.clone());
+    let block = function.new_block();
+    function.set_current_block(block);
+    let slot = function.build_slot(ty, Some("data")).unwrap();
+    function.build_bind_inout(slot, 0).unwrap();
+    let view = function.build_borrow_read_array(slot).unwrap();
+    let len = function.build_len(view).unwrap();
+    function.build_ret(Some(len)).unwrap();
+    module.add_function(function.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(format!("{errors:?}").contains("frame read loan escapes"));
+}
+
+#[test]
+fn a4_1a2_tir_certifies_concrete_owned_structs() {
+    let mut module = a4_1a_owned_read_fixture(TirType::Struct("Record".into()), true, false);
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    module.owned_struct_layouts.insert(
+        "Record".into(),
+        [
+            ("label".into(), TirType::String),
+            (
+                "points".into(),
+                TirType::Array(Box::new(TirType::Struct("Point".into()))),
+            ),
+        ]
+        .into(),
+    );
+    verify_module(&module).unwrap();
+    module.owned_struct_layouts.remove("Point");
+    assert!(format!("{:?}", verify_module(&module).unwrap_err())
+        .contains("invalid certified owned struct layout"));
+}
+
+#[test]
+fn a4_1a2_tir_rejects_borrowed_and_recursive_layouts() {
+    for field in [
+        TirType::Option(Box::new(TirType::Slice(Box::new(TirType::Int64)))),
+        TirType::Array(Box::new(TirType::Struct("Record".into()))),
+        TirType::Function(vec![], Box::new(TirType::Unit)),
+    ] {
+        let mut module = a4_1a_owned_read_fixture(TirType::Struct("Record".into()), false, false);
+        module
+            .owned_struct_layouts
+            .insert("Record".into(), [("field".into(), field)].into());
+        assert!(format!("{:?}", verify_module(&module).unwrap_err())
+            .contains("invalid certified owned struct layout"));
+    }
+}
+
+#[test]
+fn a4_1a2_tir_rejects_forged_certified_constructors() {
+    for fields in [
+        vec![],
+        vec![
+            ("x".to_string(), TirValueId(0)),
+            ("x".to_string(), TirValueId(0)),
+        ],
+        vec![("y".to_string(), TirValueId(0))],
+        vec![("x".to_string(), TirValueId(0))],
+    ] {
+        let mut module = ModuleBuilder::new();
+        module
+            .module
+            .owned_struct_layouts
+            .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+        let mut f = module.new_function("forge", TirType::Struct("Point".into()));
+        let block = f.new_block();
+        f.set_current_block(block);
+        let value = f.build_const(TirConst::String("wrong".into())).unwrap();
+        assert_eq!(value, TirValueId(0));
+        let result = f.build_make_struct("Point".into(), fields).unwrap();
+        f.build_ret(Some(result)).unwrap();
+        module.add_function(f.build());
+        assert!(format!("{:?}", verify_module(&module.module).unwrap_err())
+            .contains("certified struct"));
+    }
+}
+
+#[test]
+fn a4_1a2_tir_rejects_wrong_certified_field_update() {
+    let mut module = ModuleBuilder::new();
+    module
+        .module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    let mut f = module.new_function("forge", TirType::Struct("Point".into()));
+    let point = f.add_param(TirType::Struct("Point".into()));
+    let block = f.new_block();
+    f.set_current_block(block);
+    let value = f.build_const(TirConst::String("wrong".into())).unwrap();
+    let result = f
+        .build_set(point, TirKey::Field("x".into()), value)
+        .unwrap();
+    f.build_ret(Some(result)).unwrap();
+    module.add_function(f.build());
+    assert!(format!("{:?}", verify_module(&module.module).unwrap_err())
+        .contains("certified struct update"));
+}
+
+#[test]
+fn a4_1a2c_certified_enum_read_elements_and_mixed_layouts() {
+    let choice = TirType::Enum("Choice".into());
+    let mut module = a4_1a_owned_read_fixture(choice.clone(), true, false);
+    module.owned_enum_layouts.insert(
+        "Choice".into(),
+        [
+            ("Empty".into(), vec![]),
+            ("Point".into(), vec![TirType::Struct("Point".into())]),
+        ]
+        .into(),
+    );
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    verify_module(&module).unwrap();
+    // Even an unselected variant must not contain a borrowed payload.
+    module.owned_enum_layouts.get_mut("Choice").unwrap().insert(
+        "Borrowed".into(),
+        vec![TirType::Slice(Box::new(TirType::Int64))],
+    );
+    assert!(verify_module(&module).is_err());
+    module
+        .owned_enum_layouts
+        .get_mut("Choice")
+        .unwrap()
+        .remove("Borrowed");
+    module
+        .owned_struct_layouts
+        .get_mut("Point")
+        .unwrap()
+        .insert("cycle".into(), choice);
+    assert!(verify_module(&module).is_err());
+}
+
+#[test]
+fn a4_1a2c_enum_constructor_and_projection_are_typed() {
+    for (variant, wrong_type, index, valid) in [
+        ("Value", false, 0, true),
+        ("Missing", false, 0, false),
+        ("Value", true, 0, false),
+        ("Value", false, 1, false),
+        ("Empty", false, 0, false),
+    ] {
+        let mut module = ModuleBuilder::new();
+        module.module.owned_enum_layouts.insert(
+            "Choice".into(),
+            [
+                ("Empty".into(), vec![]),
+                ("Value".into(), vec![TirType::Int64]),
+            ]
+            .into(),
+        );
+        let mut f = module.new_function("main", TirType::Int64);
+        let block = f.new_block();
+        f.set_current_block(block);
+        let value = f
+            .build_const(if wrong_type {
+                TirConst::String("bad".into())
+            } else {
+                TirConst::Int64(42)
+            })
+            .unwrap();
+        let tagged = f
+            .build_make(
+                TirType::Enum("Choice".into()),
+                Some(variant.into()),
+                vec![value],
+            )
+            .unwrap();
+        let payload = f.build_unwrap(tagged, "Value".into(), index).unwrap();
+        f.build_ret(Some(payload)).unwrap();
+        module.add_function(f.build());
+        assert_eq!(
+            verify_module(&module.module).is_ok(),
+            valid,
+            "{variant} {wrong_type} {index}"
+        );
+    }
+}
+
+#[test]
+fn a4_1a2c_enum_layout_rejects_wrong_kind_and_reserved_names() {
+    for (name, payload) in [
+        ("Choice", TirType::Struct("Choice".into())),
+        ("Choice", TirType::Enum("Missing".into())),
+        ("Option", TirType::Int64),
+        ("Result", TirType::Int64),
+    ] {
+        let mut module = TirModule::default();
+        module
+            .owned_enum_layouts
+            .insert(name.into(), [("Value".into(), vec![payload])].into());
+        assert!(verify_module(&module).is_err());
+    }
 }

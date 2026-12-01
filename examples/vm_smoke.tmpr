@@ -1,0 +1,8 @@
+// Exit status 0 on success; no I/O required.
+fn main() -> Int64 {
+    let xs: [Int64] = [10, 20, 30]
+    if xs[1] == 20 {
+        return 0
+    }
+    return 1
+}

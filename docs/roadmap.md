@@ -980,3 +980,17 @@ sequential exclusive calls after a downgraded view's last use are in scope,
 but whole-owner reassignment after an exclusive slice borrow remains a known
 frontend/bytecode conformance gap to resolve in A4.1b/A4.3 before A4.5.
 This is a bounded implementation candidate, not a proof.
+
+### A4.1b.2 — Exclusive aggregate elements (candidate)
+
+Generalize direct exclusive slice loans to concrete owned structural and
+nominal aggregates. Reuse complete nominal closure certification, persist
+exact recursive contracts in format 16, and retain their identity in VM
+handles across equal-shape reborrows and read downgrades. Validate erased
+intervals and replacement values recursively, preserving COW and existing
+liveness restrictions. Ordinary aggregate ABI identity remains erased;
+ownedness is checked at the new direct-call boundaries. Semantic revision
+29; no new opcodes or dependencies. Non-scalar whole-place loans and
+reborrows from them, direct Unit elements, projected owners, the single-write
+restriction, HIR/VM parity, P0.7 and M5 remain open. This candidate requires
+executable validation and final review; it is not a formal proof.

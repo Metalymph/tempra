@@ -2266,7 +2266,7 @@ fn a4_1b1_exclusive_element_contract_is_mandatory_and_closed() {
     ));
     for contracts in [
         [].into(),
-        [(0, Shape::Array(Box::new(Shape::Int64)))].into(),
+        [(0, Shape::Array(Box::new(Shape::Struct("Missing".into()))))].into(),
         [(0, Shape::Int64), (1, Shape::Int64)].into(),
     ] {
         let mut module = fixture.clone();
@@ -2328,6 +2328,137 @@ fn a4_1b1_exclusive_reborrow_cannot_change_even_empty_element_contract() {
         error
             .to_string()
             .contains("reborrow changes element contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b2_aggregate_contract_roundtrip_and_closed_layout() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b1_downgrade_fixture();
+    let shape = Shape::Array(Box::new(Shape::Struct("Point".into())));
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    let target = &mut module.functions[0];
+    target.ret = BytecodeType::Unit;
+    target.return_borrow = None;
+    target.code = vec![BytecodeInstr::Return];
+    target.exclusive_slice_elements.insert(0, shape.clone());
+    let bytes = encode_module(&module).unwrap();
+    let decoded = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(
+        decoded.module.functions[0].exclusive_slice_elements.get(&0),
+        Some(&shape)
+    );
+    assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
+    module.owned_struct_layouts.clear();
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid exclusive slice element contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b2_empty_reborrow_requires_full_shape_not_erased_stack_type() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b1_downgrade_fixture();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let target = &mut module.functions[0];
+    target.ret = BytecodeType::Unit;
+    target.return_borrow = None;
+    target.code = vec![BytecodeInstr::Return];
+    target
+        .exclusive_slice_elements
+        .insert(0, Shape::Array(Box::new(Shape::Int64)));
+    let mut caller = target.clone();
+    caller.name = "forward".into();
+    caller.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        BytecodeInstr::Call(FunctionId(0), 1),
+        BytecodeInstr::Return,
+    ];
+    let id = module.add_function(caller);
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[id.0 as usize]
+        .exclusive_slice_elements
+        .insert(0, Shape::Array(Box::new(Shape::Bool)));
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("reborrow changes element contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b2_exclusive_shape_depth_includes_nominal_root_path() {
+    use crate::owned_layout::{OwnedReadShape as Shape, MAX_OWNED_LAYOUT_DEPTH};
+    let mut module = a3_2b1_downgrade_fixture();
+    module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), Shape::Int64)].into());
+    let target = &mut module.functions[0];
+    target.ret = BytecodeType::Unit;
+    target.return_borrow = None;
+    target.code = vec![BytecodeInstr::Return];
+    let mut shape = Shape::Struct("Point".into());
+    for _ in 0..MAX_OWNED_LAYOUT_DEPTH - 2 {
+        shape = Shape::Array(Box::new(shape));
+    }
+    target.exclusive_slice_elements.insert(0, shape.clone());
+    crate::verify::verify_module(&module).unwrap();
+    module.functions[0]
+        .exclusive_slice_elements
+        .insert(0, Shape::Array(Box::new(shape)));
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid exclusive slice element contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b2_whole_place_aggregate_reborrow_is_not_certified() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = a3_2b1_downgrade_fixture();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let target = &mut module.functions[0];
+    target.ret = BytecodeType::Unit;
+    target.return_borrow = None;
+    target.code = vec![BytecodeInstr::Return];
+    target
+        .exclusive_slice_elements
+        .insert(0, Shape::Array(Box::new(Shape::Int64)));
+    let mut caller = BytecodeFunction::new(
+        "forward".into(),
+        vec![BytecodeType::Any],
+        BytecodeType::Unit,
+    );
+    caller.inout_params[0] = true;
+    caller.locals = caller.params.clone();
+    caller.max_stack = 2;
+    caller.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::BorrowSliceMut(LocalId(0)),
+        BytecodeInstr::Call(FunctionId(0), 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(caller);
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("aggregate slice reborrow from whole-place"),
         "{error}"
     );
 }

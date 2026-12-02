@@ -1,6 +1,6 @@
 use std::fmt;
 use std::rc::Rc;
-use tempra_bytecode::function::{BytecodeType, FunctionId, SignatureId};
+use tempra_bytecode::function::{FunctionId, SignatureId};
 
 /// A non-owning read-only or exclusive handle to an owner in an active VM frame.
 /// No pointer to a frame or `Rc` ownership is kept by the handle.
@@ -12,10 +12,9 @@ pub struct VmBorrow {
     pub mutable: bool,
     /// Absolute half-open interval in the owning array; None for whole-place loans.
     pub range: Option<(usize, usize)>,
-    /// Certified element type, assigned at a direct exclusive slice call.
-    /// Downgraded read loans retain the certificate; ordinary read and
-    /// whole-place loans do not carry one.
-    pub element: Option<BytecodeType>,
+    /// Reference into the verified module's exclusive element contracts.
+    /// Retained across reborrows and read downgrades; no owned shape is copied.
+    pub element: Option<(FunctionId, u32)>,
 }
 
 /// Callable plus ordered captured values. Capture values precede explicit

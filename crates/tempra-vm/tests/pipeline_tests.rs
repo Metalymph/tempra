@@ -1442,3 +1442,146 @@ fn a4_1b1_string_read_subview_during_active_exclusive_loan() {
         VmValue::String("old".into())
     );
 }
+
+#[test]
+fn a4_1b2_nested_array_exchange_and_reborrow_preserve_cow() {
+    let source = r#"
+        fn exchange(inout data: Slice(Array(Int)), replacement: Array(Int)) -> Array(Int) {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn forward(inout data: Slice(Array(Int)), replacement: Array(Int)) -> Array(Int) {
+            return exchange(inout data[0..1], replacement)
+        }
+        fn main() -> Int {
+            var data: Array(Array(Int)) = [[20, 22]]
+            let before = data
+            let replacement: Array(Int) = [7, 8]
+            let old = forward(inout data[0..1], replacement)
+            if data[0][0] == 7 && before[0][0] == 20 {
+                return old[0] + old[1]
+            }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1b2_tuple_exchange_returns_owned_value() {
+    let source = r#"
+        fn exchange(inout data: Slice((Int, String)), replacement: (Int, String)) -> (Int, String) {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn main() -> (Int, String) {
+            var data: Array((Int, String)) = [(42, "old")]
+            let replacement: (Int, String) = (0, "new")
+            return exchange(inout data[0..1], replacement)
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::Tuple(vec![VmValue::Int64(42), VmValue::String("old".into())])
+    );
+}
+
+#[test]
+fn a4_1b2_option_and_result_exchanges() {
+    let source = r#"
+        fn exchange_option(inout data: Slice(Int?), replacement: Int?) -> Int? {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn exchange_result(inout data: Slice(Result(Int, String)), replacement: Result(Int, String)) -> Result(Int, String) {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn main() -> Int {
+            let first: Int? = Some(20)
+            let second: Int? = Some(0)
+            let success: Result(Int, String) = Ok(22)
+            let failure: Result(Int, String) = Err("new")
+            let success_value = match success { Ok(value) => value, Err(_) => 0 }
+            let failure_ok = match failure { Ok(_) => false, Err(message) => message == "new" }
+            if success_value != 22 || !failure_ok {
+                return 0
+            }
+            var options = [first]
+            var results = [success]
+            let old_option = exchange_option(inout options[0..1], second)
+            let old_result = exchange_result(inout results[0..1], failure)
+            let left = match old_option { Some(value) => value, None => 0 }
+            let right = match old_result { Ok(value) => value, Err(_) => 0 }
+            let replaced_option = match options[0] { Some(value) => value == 0, None => false }
+            let replaced_result = match results[0] { Ok(_) => false, Err(message) => message == "new" }
+            if !replaced_option || !replaced_result {
+                return 0
+            }
+            return left + right
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1b2_mixed_generic_nominal_exchange() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn exchange(inout data: Slice(Box(Choice(Box(Int)))), replacement: Box(Choice(Box(Int)))) -> Box(Choice(Box(Int))) {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn main() -> Int {
+            let choice: Choice(Box(Int)) = Stored(Box(Int) { value: 42 })
+            let empty: Choice(Box(Int)) = Vacant
+            var data = [Box(Choice(Box(Int))) { value: choice }]
+            let replacement = Box(Choice(Box(Int))) { value: empty }
+            let old = exchange(inout data[0..1], replacement)
+            match old.value { Stored(boxed) => boxed.value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1b2_nominal_read_downgrade_and_sequential_exclusive_calls() {
+    let source = r#"
+        struct Point { x: Int }
+        fn view(inout data: Slice(Point)) -> Slice(Point) { return data[0..1] }
+        fn replace(inout data: Slice(Point)) { data[0] = Point { x: 7 } }
+        fn main() -> Int {
+            var data = [Point { x: 42 }]
+            let read = view(inout data[0..1])
+            let copied = read[0]
+            replace(inout data[0..1])
+            if data[0].x == 7 { return copied.x }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1b2_concrete_enum_exchange() {
+    let source = r#"
+        enum Choice { Vacant, Stored(Int) }
+        fn exchange(inout data: Slice(Choice), replacement: Choice) -> Choice {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn main() -> Int {
+            var data = [Stored(42)]
+            let old = exchange(inout data[0..1], Vacant)
+            match old { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

@@ -1247,8 +1247,8 @@ fn classify_instruction(
             return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
         }
         TirInstr::InoutSliceGet(_, parameter, _) => {
-            // String extraction clones its owned storage; only known scalar
-            // elements retain the allocation-free read contract.
+            // Non-scalar extraction may clone owned storage. Only known
+            // scalar elements retain the allocation-free read contract.
             let non_allocating = function.params.get(*parameter).is_some_and(|(_, ty)| {
                 matches!(ty, TirType::Slice(inner) if matches!(inner.as_ref(),
                     TirType::Bool | TirType::Int64 | TirType::UInt64 | TirType::UInt8 | TirType::Float64))

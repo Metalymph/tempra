@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-28");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-29");
 
 struct CacheGuard {
     path: PathBuf,
@@ -1111,4 +1111,56 @@ fn a4_1b1_string_exclusive_read_is_alloc_but_scalar_read_is_not() {
         fn main() -> Int { 0 }
     "#;
     compile_source(allowed).unwrap();
+}
+
+#[test]
+fn a4_1b2_aggregate_exclusive_contract_survives_roundtrip() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let source = r#"
+        fn exchange(inout data: Slice(Array(Int)), replacement: Array(Int)) -> Array(Int) {
+            let old = data[0]
+            data[0] = replacement
+            return old
+        }
+        fn main() -> Int {
+            var data: Array(Array(Int)) = [[42]]
+            let replacement: Array(Int) = [7]
+            let old = exchange(inout data[0..1], replacement)
+            return old[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 16);
+    let exchange = decoded
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name == "exchange")
+        .unwrap();
+    assert_eq!(
+        exchange.exclusive_slice_elements.get(&0),
+        Some(&Shape::Array(Box::new(Shape::Int64)))
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1b2_aggregate_extraction_retains_conservative_alloc_effect() {
+    let source = r#"
+        @deny(alloc)
+        fn read(inout data: Slice(Array(Int))) -> Array(Int) { return data[0] }
+        fn main() -> Int { 0 }
+    "#;
+    let error = compile_source(source)
+        .err()
+        .expect("aggregate extraction must conservatively require alloc");
+    assert!(
+        matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{error:?}"
+    );
 }

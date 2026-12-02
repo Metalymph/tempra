@@ -34,13 +34,22 @@ pub enum TirType {
 }
 
 impl TirType {
-    /// Element types certified for direct exclusive slice loans.
-    /// Aggregate and whole-place generalization are independent gates.
+    /// Certify a structural exclusive slice element without nominal layouts.
     pub fn is_exclusive_slice_element(&self) -> bool {
-        matches!(
-            self,
-            Self::Bool | Self::Int64 | Self::UInt64 | Self::UInt8 | Self::Float64 | Self::String
+        self.is_exclusive_slice_element_with_nominal_layouts(
+            &OwnedStructLayouts::new(),
+            &OwnedEnumLayouts::new(),
         )
+    }
+
+    /// Certify a complete owned element, excluding direct Unit elements
+    /// until their stack representation is independently supported.
+    pub fn is_exclusive_slice_element_with_nominal_layouts(
+        &self,
+        layouts: &OwnedStructLayouts,
+        enums: &OwnedEnumLayouts,
+    ) -> bool {
+        *self != Self::Unit && self.is_owned_read_element_with_nominal_layouts(layouts, enums)
     }
 
     /// Whether a value has a fully explicit, owned, duplicable shape for

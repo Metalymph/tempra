@@ -547,12 +547,15 @@ impl<'a> LowerContext<'a> {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| TirLowerError::UnknownLocal(name.clone(), expr.span()))?;
-            if !mutable
-                || !matches!(&ty, TirType::Array(inner) if inner.is_exclusive_slice_element())
-                || bounds.is_none()
-            {
+            let certified = match &ty {
+                TirType::Array(inner) if **inner != TirType::Unit => {
+                    self.register_owned_nominal_layouts(inner)
+                }
+                _ => false,
+            };
+            if !mutable || !certified || bounds.is_none() {
                 return Err(TirLowerError::UnsupportedExpr(
-                    "exclusive slice requires a mutable array of certified leaf elements with explicit bounds".into(),
+                    "exclusive slice requires a mutable array of certified owned elements with explicit bounds".into(),
                     expr.span(),
                 ));
             }
@@ -4753,6 +4756,27 @@ fn lower_function_inner(
             .insert(p.name.clone(), (slot, tir_ty, p.is_inout));
     }
 
+    if !ctx.exclusive_slice_slots.is_empty() {
+        let mut signature_types: Vec<_> = ctx
+            .builder
+            .func
+            .params
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect();
+        signature_types.push(ctx.builder.func.return_type.clone());
+        for ty in signature_types {
+            let owned = match &ty {
+                TirType::Slice(inner) => inner.as_ref(),
+                _ => &ty,
+            };
+            if !ctx.register_owned_nominal_layouts(owned) {
+                return Err(TirLowerError::UnsupportedType(
+                    "exclusive slice signature requires certified owned elements".into(),
+                ));
+            }
+        }
+    }
     if let Some(body) = &func.body {
         let return_type = ctx.builder.func.return_type.clone();
         ctx.lower_body_with_implicit_return(body, &return_type)?;

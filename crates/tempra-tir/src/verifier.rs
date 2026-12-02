@@ -170,7 +170,7 @@ fn exclusive_slice_element(func: &TirFunction, parameter: usize) -> Option<TirTy
         return None;
     }
     match &func.params.get(parameter)?.1 {
-        TirType::Slice(inner) if inner.is_exclusive_slice_element() => Some((**inner).clone()),
+        TirType::Slice(inner) => Some((**inner).clone()),
         _ => None,
     }
 }
@@ -190,6 +190,23 @@ fn verify_function_inner(
             "inout parameter metadata must match function arity".into(),
         )]);
     }
+    // A parameter descriptor does not certify its element. Validate the full
+    // nominal closure even for a parameter that is never used.
+    for index in 0..func.params.len() {
+        if let Some(element) = exclusive_slice_element(func, index) {
+            if func.is_extern
+                || func.blocks.is_empty()
+                || !element.is_exclusive_slice_element_with_nominal_layouts(
+                    owned_struct_layouts,
+                    owned_enum_layouts,
+                )
+            {
+                return Err(vec![VerifierError::GenericError(
+                    "invalid exclusive slice element contract".into(),
+                )]);
+            }
+        }
+    }
     if func.blocks.is_empty() {
         // Declarations cannot certify executable borrowed return contracts.
         if func.return_borrow.is_some() {
@@ -200,6 +217,16 @@ fn verify_function_inner(
         return Ok(HashMap::new());
     }
 
+    // A4.1b.2 only extends direct slice loans, not whole-place aggregate loans.
+    let bound_inout_slots: HashSet<_> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .filter_map(|instruction| match instruction {
+            TirInstr::BindInout(slot, _) => Some(*slot),
+            _ => None,
+        })
+        .collect();
     let mut declared_blocks = HashSet::new();
     for block in &func.blocks {
         declared_blocks.insert(block.id);
@@ -421,7 +448,14 @@ fn verify_function_inner(
                 TirInstr::BorrowSliceInout(res, source, start, end) => {
                     let element = match source {
                         TirSliceSource::Owner(slot) => match slot_types.get(slot) {
-                            Some(TirType::Array(inner)) if inner.is_exclusive_slice_element() => {
+                            Some(TirType::Array(inner))
+                                if inner.is_exclusive_slice_element_with_nominal_layouts(
+                                    owned_struct_layouts,
+                                    owned_enum_layouts,
+                                ) && (is_slice_scalar(inner)
+                                    || **inner == TirType::String
+                                    || !bound_inout_slots.contains(slot)) =>
+                            {
                                 Some((**inner).clone())
                             }
                             _ => None,
@@ -974,7 +1008,12 @@ fn verify_function_inner(
     }
 
     errors.extend(verify_borrowed_closure_frame_lifetimes(func, functions));
-    errors.extend(verify_exclusive_call_borrows(func, functions));
+    errors.extend(verify_exclusive_call_borrows(
+        func,
+        functions,
+        owned_struct_layouts,
+        owned_enum_layouts,
+    ));
     errors.extend(verify_inout_bindings(func));
     if let Err(error) = verify_read_return_provenance(func, functions) {
         errors.push(error);
@@ -1736,6 +1775,8 @@ fn verify_inout_bindings(func: &TirFunction) -> Vec<VerifierError> {
 fn verify_exclusive_call_borrows(
     func: &TirFunction,
     functions: &HashMap<TirFunctionId, &TirFunction>,
+    layouts: &OwnedStructLayouts,
+    enums: &OwnedEnumLayouts,
 ) -> Vec<VerifierError> {
     let borrow_sources: HashMap<TirValueId, TirSliceSource> = func
         .blocks
@@ -1781,17 +1822,18 @@ fn verify_exclusive_call_borrows(
                 exclusive_slice_element(func, i).is_none()
             } else {
                 !is_slice_scalar(ty)
-                    && !(*ty == TirType::String
-                        && !func.inout_params.get(i).copied().unwrap_or(false))
+                    && (func.inout_params.get(i).copied().unwrap_or(false)
+                        || *ty == TirType::Unit
+                        || !ty.is_owned_read_element_with_nominal_layouts(layouts, enums))
             }
         })
     {
         invalid = true;
     }
     if !slice_parameters.is_empty()
-        && !is_slice_scalar(&func.return_type)
-        && func.return_type != TirType::String
-        && func.return_type != TirType::Unit
+        && !func
+            .return_type
+            .is_owned_read_element_with_nominal_layouts(layouts, enums)
         && !func.return_borrow.is_some_and(|index| {
             exclusive_slice_element(func, index)
                 .is_some_and(|ty| func.return_type == TirType::Slice(Box::new(ty)))

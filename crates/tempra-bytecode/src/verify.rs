@@ -1751,6 +1751,11 @@ fn verify_exclusive_slice_layout(
         .any(|(index, element)| {
             func.params.get(*index as usize) != Some(&BytecodeType::ExclusiveSlice)
                 || element.exclusive_element_type().is_none()
+                || !crate::owned_layout::validate_owned_shape(
+                    element,
+                    &module.owned_struct_layouts,
+                    &module.owned_enum_layouts,
+                )
         })
         || func.params.iter().enumerate().any(|(index, ty)| {
             *ty == BytecodeType::ExclusiveSlice
@@ -1769,7 +1774,7 @@ fn verify_exclusive_slice_layout(
             || func.code.is_empty()
             || (func.ret != BytecodeType::Unit
                 && !is_scalar(&func.ret)
-                && func.ret != BytecodeType::String
+                && !matches!(func.ret, BytecodeType::String | BytecodeType::Any)
                 && !(func.ret == BytecodeType::ReadSlice
                     && func.return_borrow.is_some_and(|i| {
                         func.params.get(i as usize) == Some(&BytecodeType::ExclusiveSlice)
@@ -1777,7 +1782,8 @@ fn verify_exclusive_slice_layout(
             || func.params.iter().enumerate().any(|(index, ty)| {
                 *ty != BytecodeType::ExclusiveSlice
                     && !is_scalar(ty)
-                    && !(*ty == BytecodeType::String && !func.inout_params[index])
+                    && !(matches!(ty, BytecodeType::String | BytecodeType::Any)
+                        && !func.inout_params[index])
             })
         {
             return Err(slice_error());
@@ -2311,14 +2317,20 @@ fn verify_borrowed_frame_contract(
                         (true, Some(BorrowProvenance::ExclusiveSliceHandle(source)))
                             if target.params[index] == BytecodeType::ExclusiveSlice =>
                         {
+                            let expected = target.exclusive_slice_elements.get(&(index as u32));
                             if let Some(element) = func.exclusive_slice_elements.get(&source.0) {
-                                if target.exclusive_slice_elements.get(&(index as u32))
-                                    != Some(element)
-                                {
+                                if expected != Some(element) {
                                     return Err(BytecodeVerifyError::Unsupported(
                                         "exclusive slice reborrow changes element contract".into(),
                                     ));
                                 }
+                            } else if func.inout_params.get(source.0 as usize) == Some(&true)
+                                && expected.and_then(|shape| shape.exclusive_element_type())
+                                    == Some(BytecodeType::Any)
+                            {
+                                return Err(BytecodeVerifyError::Unsupported(
+                                    "aggregate slice reborrow from whole-place inout is not certified".into(),
+                                ));
                             }
                         }
                         (false, Some(BorrowProvenance::Plain)) => {}

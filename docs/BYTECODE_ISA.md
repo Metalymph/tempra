@@ -423,3 +423,20 @@ initially borrowed erased interval without copying it, retains the certificate
 on the handle and enforces it on reads and writes. Nested typed reborrows retain
 the certificate. Read-only downgrades retain the leaf certificate and the
 existing lifetime checks. This is not a general typed array ABI.
+
+### A4.1b.2 — Exclusive aggregate elements (candidate)
+
+Format 16 already encodes recursive `OwnedReadShape` contracts, so no wire
+change or new instruction is required. `InoutSliceGet` and `InoutSliceSet`
+use the existing erased `Any` stack representation for aggregates; the
+verifier validates each complete contract root, including the depth of
+nominal references, and rejects absent, recursive or inconsistent layouts.
+Every reborrow from a typed exclusive parameter compares the full shape,
+not the erased stack type, including empty intervals. Whole-place aggregate
+reborrows are not admitted by this increment. The VM resolves a compact
+function/parameter contract key and validates the concrete initial interval
+and both the existing and replacement element before mutation. An ordinary
+`Any` argument or return of an exclusive-slice function must hold an owned
+value; exact ordinary aggregate ABI identity is not yet certified. Owned
+shape checking is bounded by the existing depth limit. Read-loan extraction
+of erased structural values now uses that same depth bound.

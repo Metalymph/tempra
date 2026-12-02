@@ -2093,3 +2093,142 @@ fn a4_1b1_erased_store_cannot_change_string_element_type() {
         "{error}"
     );
 }
+
+/// The host supplies erased values; only the interval and each replacement
+/// are certified against the nested element shape.
+fn a4_1b2_nested_exclusive_fixture() -> BytecodeModule {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let mut target = BytecodeFunction::new(
+        "replace".into(),
+        vec![BytecodeType::ExclusiveSlice, BytecodeType::Any],
+        BytecodeType::Any,
+    );
+    target.inout_params[0] = true;
+    target
+        .exclusive_slice_elements
+        .insert(0, Shape::Array(Box::new(Shape::Int64)));
+    target.locals = vec![
+        BytecodeType::ExclusiveSlice,
+        BytecodeType::Any,
+        BytecodeType::Any,
+    ];
+    target.max_stack = 2;
+    target.code = vec![
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::InoutSliceGet(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::InoutSliceSet(LocalId(0)),
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::Return,
+    ];
+    let id = module.add_function(target);
+    let mut main = BytecodeFunction::new(
+        "main".into(),
+        vec![BytecodeType::Any, BytecodeType::Any],
+        BytecodeType::Any,
+    );
+    main.locals = vec![BytecodeType::Any; 3];
+    main.max_stack = 2;
+    main.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::BorrowSliceMut(LocalId(2)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::Call(id, 2),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(main);
+    module
+}
+
+#[test]
+fn a4_1b2_erased_nested_contract_checks_source_and_store() {
+    let module = a4_1b2_nested_exclusive_fixture();
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let array = |values| VmValue::Array(std::rc::Rc::new(values));
+    let old = array(vec![VmValue::Int64(42)]);
+    let replacement = array(vec![VmValue::Int64(9)]);
+    let wrong = array(vec![VmValue::String("wrong".into())]);
+    let original = array(vec![old.clone()]);
+    assert_eq!(
+        run_function(&module, "main", vec![original.clone(), replacement.clone()]).unwrap(),
+        old
+    );
+    let error = run_function(
+        &module,
+        "main",
+        vec![array(vec![wrong.clone()]), replacement],
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("source violates element contract"),
+        "{error}"
+    );
+    let error = run_function(&module, "main", vec![original, wrong]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("write violates element contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b2_erased_ordinary_parameter_cannot_carry_legacy_view() {
+    let module = a4_1b2_nested_exclusive_fixture();
+    let array = |values| VmValue::Array(std::rc::Rc::new(values));
+    let original = array(vec![array(vec![VmValue::Int64(42)])]);
+    let legacy = VmValue::Slice {
+        parent: std::rc::Rc::new(vec![VmValue::Int64(9)]),
+        start: 0,
+        end: 1,
+    };
+    let error = run_function(&module, "main", vec![original, legacy]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires owned aggregate arguments"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b2_nominal_replacement_checks_identity_not_only_payload() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = a4_1b2_nested_exclusive_fixture();
+    for name in ["BoxA", "BoxB"] {
+        module
+            .owned_struct_layouts
+            .insert(name.into(), [("value".into(), Shape::Int64)].into());
+    }
+    module.functions[0]
+        .exclusive_slice_elements
+        .insert(0, Shape::Struct("BoxA".into()));
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let boxed = |name: &str| VmValue::Struct {
+        name: name.into(),
+        fields: vec![("value".into(), VmValue::Int64(42))],
+    };
+    let old = boxed("BoxA");
+    let original = VmValue::Array(std::rc::Rc::new(vec![old.clone()]));
+    assert_eq!(
+        run_function(&module, "main", vec![original.clone(), boxed("BoxA")]).unwrap(),
+        old
+    );
+    let error = run_function(&module, "main", vec![original, boxed("BoxB")]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("write violates element contract"),
+        "{error}"
+    );
+}

@@ -2144,3 +2144,26 @@ fn a4_1a2c_enum_layout_rejects_wrong_kind_and_reserved_names() {
         assert!(verify_module(&module).is_err());
     }
 }
+
+#[test]
+fn a4_1b2_tir_checks_even_unused_exclusive_aggregate_parameters() {
+    for (element, expected) in [
+        (TirType::Array(Box::new(TirType::Int64)), true),
+        (
+            TirType::Array(Box::new(TirType::Slice(Box::new(TirType::Int64)))),
+            false,
+        ),
+        (TirType::Struct("Missing".into()), false),
+        (TirType::Unit, false),
+    ] {
+        assert_eq!(element.is_exclusive_slice_element(), expected);
+        let mut module = ModuleBuilder::new();
+        let mut function = module.new_function("observe", TirType::Unit);
+        function.add_inout_param(TirType::Slice(Box::new(element)));
+        let block = function.new_block();
+        function.set_current_block(block);
+        function.build_ret(None).unwrap();
+        module.add_function(function.build());
+        assert_eq!(verify_module(&module.module).is_ok(), expected);
+    }
+}

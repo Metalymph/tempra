@@ -1829,3 +1829,21 @@ fn a4_1b1_string_downgrade_still_protects_live_owner() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1b2_aggregate_downgrade_still_protects_live_owner() {
+    rejected(
+        r#"
+        struct Point { x: Int }
+        fn view(inout data: Slice(Point)) -> Slice(Point) { data[0..1] }
+        fn replace(inout data: Slice(Point)) { data[0] = Point { x: 7 } }
+        fn main() -> Int {
+            var data = [Point { x: 42 }]
+            let read = view(inout data[0..1])
+            replace(inout data[0..1])
+            return read[0].x
+        }
+        "#,
+        "borrow conflict",
+    );
+}

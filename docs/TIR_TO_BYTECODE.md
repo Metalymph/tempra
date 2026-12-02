@@ -396,3 +396,21 @@ gap must be resolved by A4.1b/A4.3 before the ownership certification gate.
 HIR/VM parity is not certified.
 Initial interval validation is linear in its length; typed forwarding does not
 rescan the interval. Format 16, semantic revision 28, no new opcodes or dependencies.
+
+### A4.1b.2 — Exclusive aggregate elements (candidate)
+
+Register and certify complete owned element layouts for direct exclusive
+slice parameters and direct local array owners. Accept certified structural
+and nominal aggregate elements in the existing slice get/set/reborrow and
+read-downgrade operations. Ordinary by-value aggregate parameters and returns
+are checked as concrete owned types in TIR, but remain erased in bytecode;
+the VM checks ownership at these boundaries and exact element shape at
+slice acquisition, read and replacement. The original verified contract key
+survives nested reborrows and returned downgraded views. No change to owner
+initialization, loan liveness, exclusivity or conservative Alloc/Panic effects.
+Initial interval certification and element checks visit the actual recursive
+value shape (not constant time for aggregates). Unit elements, whole-place
+aggregate reborrows, projected owners, borrowed/callable elements, recursive
+layouts, and exact erased ordinary ABI identity remain outside this gate.
+The existing single-write restriction remains in force. HIR/VM parity is
+not certified. Semantic revision 29; bytecode format 16, opcodes unchanged.

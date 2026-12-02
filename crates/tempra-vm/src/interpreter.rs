@@ -683,10 +683,7 @@ impl<'a> Interpreter<'a> {
                         .slice_owner(handle)?
                         .get(start + index)
                         .ok_or(VmError::IndexOutOfBounds(index))?;
-                    if !handle
-                        .element
-                        .is_some_and(|ty| matches_exclusive_element(value, ty))
-                    {
+                    if !self.matches_exclusive_element(value, handle.element) {
                         return Err(VmError::Message(
                             "exclusive slice read violates element contract".into(),
                         ));
@@ -707,10 +704,9 @@ impl<'a> Interpreter<'a> {
                         .slice_owner(handle)?
                         .get(start + index)
                         .ok_or(VmError::IndexOutOfBounds(index))?;
-                    if !handle.element.is_some_and(|ty| {
-                        matches_exclusive_element(existing, ty)
-                            && matches_exclusive_element(&value, ty)
-                    }) {
+                    if !self.matches_exclusive_element(existing, handle.element)
+                        || !self.matches_exclusive_element(&value, handle.element)
+                    {
                         return Err(VmError::Message(
                             "exclusive slice write violates element contract".into(),
                         ));
@@ -1085,31 +1081,45 @@ impl<'a> Interpreter<'a> {
                                     }
                                     self.ensure_no_live_read_loan(key)?;
                                     if let Some((start, end)) = handle.range {
-                                        let expected = target_func.exclusive_slice_elements
-                                            [&(i as u32)]
-                                            .exclusive_element_type()
-                                            .expect("exclusive element contract was verified");
-                                        if let Some(previous) = handle.element {
-                                            if previous != expected {
+                                        let expected =
+                                            &target_func.exclusive_slice_elements[&(i as u32)];
+                                        if handle.element.is_some() {
+                                            if self.exclusive_element_shape(handle.element)
+                                                != Some(expected)
+                                            {
                                                 return Err(VmError::Message(
                                                     "exclusive slice reborrow changes element contract".into(),
                                                 ));
                                             }
                                         } else {
+                                            if handle.owner_frame != caller_token
+                                                && expected.exclusive_element_type()
+                                                    == Some(BytecodeType::Any)
+                                            {
+                                                return Err(VmError::Message(
+                                                    "aggregate slice reborrow from whole-place inout is not certified".into(),
+                                                ));
+                                            }
                                             // The original owner is erased Any at the artifact boundary.
                                             // Certify only the actual borrowed interval, without copying.
                                             let buffer = self.slice_owner(*handle)?;
                                             if start > end
                                                 || end > buffer.len()
-                                                || !buffer[start..end]
-                                                    .iter()
-                                                    .all(|v| matches_exclusive_element(v, expected))
+                                                || !buffer[start..end].iter().all(|v| {
+                                                    matches_owned_shape(
+                                                        v,
+                                                        expected,
+                                                        &self.module.owned_struct_layouts,
+                                                        &self.module.owned_enum_layouts,
+                                                        0,
+                                                    )
+                                                })
                                             {
                                                 return Err(VmError::Message(
                                                     "exclusive slice source violates element contract".into(),
                                                 ));
                                             }
-                                            handle.element = Some(expected);
+                                            handle.element = Some((target_id, i as u32));
                                         }
                                     }
                                     if handle.owner_frame == caller_token {
@@ -1134,6 +1144,18 @@ impl<'a> Interpreter<'a> {
                                 "frame read loan requires a typed read-slice parameter".into(),
                             ));
                         }
+                        if target_func.params.contains(&BytecodeType::ExclusiveSlice)
+                            && target_func.params[i as usize] == BytecodeType::Any
+                            && !is_owned_read_element(
+                                &value,
+                                &self.module.owned_struct_layouts,
+                                &self.module.owned_enum_layouts,
+                            )
+                        {
+                            return Err(VmError::Message(
+                                "exclusive slice call requires owned aggregate arguments".into(),
+                            ));
+                        }
                         locals[i as usize] = Some(value);
                     }
 
@@ -1152,6 +1174,22 @@ impl<'a> Interpreter<'a> {
                         None
                     };
 
+                    if ret_type == BytecodeType::Any
+                        && self.module.functions[frame_func_id.0 as usize]
+                            .params
+                            .contains(&BytecodeType::ExclusiveSlice)
+                        && !ret_val.as_ref().is_some_and(|value| {
+                            is_owned_read_element(
+                                value,
+                                &self.module.owned_struct_layouts,
+                                &self.module.owned_enum_layouts,
+                            )
+                        })
+                    {
+                        return Err(VmError::Message(
+                            "exclusive slice call requires an owned aggregate return".into(),
+                        ));
+                    }
                     if ret_type == BytecodeType::ReadSlice {
                         self.validate_read_slice(ret_val.as_ref().ok_or(VmError::MissingReturn)?)?;
                     }
@@ -1335,10 +1373,10 @@ impl<'a> Interpreter<'a> {
                             }
                             let value = &buffer[start + index];
                             // A downgraded typed exclusive loan retains its
-                            // exact leaf contract even after the callee returns.
+                            // exact owned shape even after the callee returns.
                             // Ordinary read loans use the original owned-shape check.
-                            let valid = if let Some(element) = handle.element {
-                                matches_exclusive_element(value, element)
+                            let valid = if handle.element.is_some() {
+                                self.matches_exclusive_element(value, handle.element)
                             } else {
                                 is_slice_scalar(value)
                                     || (!self
@@ -1806,6 +1844,27 @@ impl<'a> Interpreter<'a> {
         Ok(*handle)
     }
 
+    fn exclusive_element_shape(&self, key: Option<(FunctionId, u32)>) -> Option<&OwnedReadShape> {
+        let (function, parameter) = key?;
+        self.module
+            .functions
+            .get(function.0 as usize)?
+            .exclusive_slice_elements
+            .get(&parameter)
+    }
+
+    fn matches_exclusive_element(&self, value: &VmValue, key: Option<(FunctionId, u32)>) -> bool {
+        self.exclusive_element_shape(key).is_some_and(|shape| {
+            matches_owned_shape(
+                value,
+                shape,
+                &self.module.owned_struct_layouts,
+                &self.module.owned_enum_layouts,
+                0,
+            )
+        })
+    }
+
     fn exclusive_slice_handle(
         &self,
         local: tempra_bytecode::function::LocalId,
@@ -1821,11 +1880,8 @@ impl<'a> Interpreter<'a> {
         };
         let func = &self.module.functions[frame.function_id.0 as usize];
         if handle.element.is_none()
-            || func
-                .exclusive_slice_elements
-                .get(&local.0)
-                .and_then(OwnedReadShape::exclusive_element_type)
-                != handle.element
+            || func.exclusive_slice_elements.get(&local.0)
+                != self.exclusive_element_shape(handle.element)
         {
             return Err(VmError::Message(
                 "exclusive slice handle violates parameter element contract".into(),
@@ -2057,18 +2113,6 @@ pub fn run_function_with_resolver(
     interp.run_function_id(FunctionId(id as u32), args)
 }
 
-fn matches_exclusive_element(value: &VmValue, element: BytecodeType) -> bool {
-    matches!(
-        (value, element),
-        (VmValue::Bool(_), BytecodeType::Bool)
-            | (VmValue::Int64(_), BytecodeType::Int64)
-            | (VmValue::UInt64(_), BytecodeType::UInt64)
-            | (VmValue::UInt8(_), BytecodeType::UInt8)
-            | (VmValue::Float64(_), BytecodeType::Float64)
-            | (VmValue::String(_), BytecodeType::String)
-    )
-}
-
 fn is_slice_scalar(value: &VmValue) -> bool {
     matches!(
         value,
@@ -2087,26 +2131,40 @@ fn is_owned_read_element(
     layouts: &OwnedStructLayouts,
     enums: &OwnedEnumLayouts,
 ) -> bool {
+    is_owned_value(value, layouts, enums, 0)
+}
+
+fn is_owned_value(
+    value: &VmValue,
+    layouts: &OwnedStructLayouts,
+    enums: &OwnedEnumLayouts,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_OWNED_LAYOUT_DEPTH {
+        return false;
+    }
     match value {
         VmValue::Unit | VmValue::String(_) => true,
         VmValue::Array(values) => values
             .iter()
-            .all(|v| is_owned_read_element(v, layouts, enums)),
+            .all(|v| is_owned_value(v, layouts, enums, depth + 1)),
         VmValue::Tuple(values) => values
             .iter()
-            .all(|v| is_owned_read_element(v, layouts, enums)),
+            .all(|v| is_owned_value(v, layouts, enums, depth + 1)),
         VmValue::Enum(name, variant, values) => {
             let valid_variant = match (name.as_str(), variant.as_str()) {
                 ("Option", "None") => values.is_empty(),
                 ("Option", "Some") | ("Result", "Ok" | "Err") => values.len() == 1,
-                _ => return matches_owned_enum(name, variant, values, layouts, enums, 0),
+                _ => return matches_owned_enum(name, variant, values, layouts, enums, depth),
             };
             valid_variant
                 && values
                     .iter()
-                    .all(|v| is_owned_read_element(v, layouts, enums))
+                    .all(|v| is_owned_value(v, layouts, enums, depth + 1))
         }
-        VmValue::Struct { name, fields } => matches_owned_struct(name, fields, layouts, enums, 0),
+        VmValue::Struct { name, fields } => {
+            matches_owned_struct(name, fields, layouts, enums, depth)
+        }
         _ => is_slice_scalar(value),
     }
 }

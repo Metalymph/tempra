@@ -409,6 +409,20 @@ impl<'a> FunctionLowerer<'a> {
                 self.emit(BytecodeInstr::BorrowReadArray(local));
                 self.store_res(*res)?;
             }
+            TirInstr::BorrowReadFieldArray(res, slot, owner, field, _) => {
+                let local = *self
+                    .slot_to_local
+                    .get(slot)
+                    .ok_or_else(|| BytecodeLowerError::UnknownSlot(format!("${}", slot.0)))?;
+                let owner = self
+                    .bc_module
+                    .add_constant(BytecodeConstant::String(owner.clone()));
+                let field = self
+                    .bc_module
+                    .add_constant(BytecodeConstant::String(field.clone()));
+                self.emit(BytecodeInstr::BorrowReadFieldArray(local, owner, field));
+                self.store_res(*res)?;
+            }
             TirInstr::ReadInoutSlice(res, parameter, start, end) => {
                 self.load_val(*start)?;
                 self.load_val(*end)?;
@@ -973,7 +987,8 @@ impl<'a> FunctionLowerer<'a> {
             TirInstr::GetIndex(_, _, _) => Ok(BytecodeType::Any),
             TirInstr::Slice(_, _, _, _)
             | TirInstr::ReadInoutSlice(_, _, _, _)
-            | TirInstr::BorrowReadArray(_, _) => Ok(BytecodeType::ReadSlice),
+            | TirInstr::BorrowReadArray(_, _)
+            | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => Ok(BytecodeType::ReadSlice),
             TirInstr::Len(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Size(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Bytes(_, _) => Ok(BytecodeType::ReadSlice),
@@ -1018,6 +1033,7 @@ fn get_instr_res_id(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::GetIndex(id, _, _)
         | TirInstr::ReadInoutSlice(id, _, _, _)
         | TirInstr::BorrowReadArray(id, _)
+        | TirInstr::BorrowReadFieldArray(id, _, _, _, _)
         | TirInstr::Slice(id, _, _, _)
         | TirInstr::Len(id, _)
         | TirInstr::Size(id, _)

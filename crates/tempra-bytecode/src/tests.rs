@@ -461,7 +461,7 @@ fn closure_isa_roundtrip_reserves_stable_opcode_ids() {
 
     assert_eq!(BytecodeInstr::MakeClosure(target, 0).opcode_id(), 53);
     assert_eq!(BytecodeInstr::CallClosure(signature_id, 1).opcode_id(), 54);
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 65);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 66);
     let bytes = encode_module(&module).unwrap();
     assert_eq!(bytes, encode_module(&module).unwrap());
     let decoded = decode_artifact(&bytes).unwrap();
@@ -835,7 +835,7 @@ fn borrowed_closure_bytecode_opcode_identity_and_fail_closed() {
         BytecodeInstr::MakeClosureRef(FunctionId(0), 1).opcode_id(),
         56
     );
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 65);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 66);
     assert!(matches!(
         verify_module(&module),
         Err(BytecodeVerifyError::Unsupported(_))
@@ -1459,7 +1459,7 @@ fn mutable_slice_isa_reserves_stable_opcode_ids() {
     assert_eq!(BytecodeInstr::InoutSliceGet(LocalId(0)).opcode_id(), 60);
     assert_eq!(BytecodeInstr::InoutSliceSet(LocalId(0)).opcode_id(), 61);
     assert_eq!(BytecodeInstr::InoutSliceLen(LocalId(0)).opcode_id(), 62);
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 65);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 66);
 }
 
 /// Construct a typed closure with independently chosen target access metadata.
@@ -1571,7 +1571,7 @@ fn a1_raw_borrow_cannot_be_stored_as_ordinary_value() {
 fn a1_previous_loadlocal_format_is_rejected() {
     let module = a1_callable_access_fixture(2, vec![true, false]);
     let mut bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &17_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
     assert!(matches!(
         decode_artifact(&bytes),
@@ -1621,7 +1621,7 @@ fn a3_2a_read_return_contract_roundtrip_and_format() {
     assert_eq!(function.params[0], BytecodeType::ReadSlice);
     assert_eq!(function.locals[3], BytecodeType::ReadSlice);
     assert_eq!(encode_module(&artifact.module).unwrap(), encoded);
-    assert_eq!(&encoded[4..8], &17_u32.to_le_bytes());
+    assert_eq!(&encoded[4..8], &18_u32.to_le_bytes());
     let mut old = encoded;
     old[4..8].copy_from_slice(&11_u32.to_le_bytes());
     assert!(matches!(
@@ -1742,7 +1742,7 @@ fn a3_2b1_downgrade_opcode_roundtrip() {
     let module = a3_2b1_downgrade_fixture();
     assert_eq!(BytecodeInstr::ReadInoutSlice(LocalId(0)).opcode_id(), 63);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &17_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].return_borrow, Some(0));
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
@@ -1862,7 +1862,7 @@ fn a3_2b2_bytecode_read_array_roundtrip_and_last_use() {
     let module = a3_2b2_read_array_fixture();
     assert_eq!(BytecodeInstr::BorrowReadArray(LocalId(0)).opcode_id(), 64);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &17_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
 }
@@ -2500,7 +2500,7 @@ fn a4_1b3_whole_place_contract_roundtrip_and_missing_metadata() {
     module.add_function(target);
     let bytes = encode_module(&module).unwrap();
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 17);
+    assert_eq!(decoded.header.format_version, 18);
     let mut previous = bytes.clone();
     previous[4..8].copy_from_slice(&16_u32.to_le_bytes());
     assert!(matches!(
@@ -2604,4 +2604,94 @@ fn a4_1b3_whole_array_to_slice_reborrow_keeps_leaf_contract() {
             .contains("slice reborrow changes whole-array element contract"),
         "{error}"
     );
+}
+
+/// The argument is erased; its by-value local is the root of the projected loan.
+fn a4_1c1_projected_fixture() -> BytecodeModule {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    module.owned_struct_layouts.insert(
+        "Record".into(),
+        [("items".into(), Shape::Array(Box::new(Shape::Int64)))]
+            .into_iter()
+            .collect(),
+    );
+    let owner = module.add_constant(BytecodeConstant::String("Record".into()));
+    let field = module.add_constant(BytecodeConstant::String("items".into()));
+    let mut function =
+        BytecodeFunction::new("read".into(), vec![BytecodeType::Any], BytecodeType::Int64);
+    function.locals = vec![
+        BytecodeType::Any,
+        BytecodeType::Any,
+        BytecodeType::ReadSlice,
+    ];
+    function.max_stack = 1;
+    function.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::BorrowReadFieldArray(LocalId(1), owner, field),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::Len,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(function);
+    module
+}
+
+#[test]
+fn a4_1c1_projected_roundtrip_and_invalid_contract() {
+    let mut module = a4_1c1_projected_fixture();
+    crate::verify::verify_module(&module).unwrap();
+    let bytes = encode_module(&module).unwrap();
+    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
+    let decoded = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
+    assert_eq!(module.functions[0].code[2].opcode_id(), 65);
+    let mut previous = bytes;
+    previous[4..8].copy_from_slice(&17_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&previous),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+    module
+        .owned_struct_layouts
+        .get_mut("Record")
+        .unwrap()
+        .clear();
+    assert!(crate::verify::verify_module(&module)
+        .unwrap_err()
+        .to_string()
+        .contains("projected read array contract"));
+}
+
+#[test]
+fn a4_1c1_projected_root_write_before_last_use_is_rejected() {
+    let mut module = a4_1c1_projected_fixture();
+    module.functions[0].code.splice(
+        4..4,
+        [
+            BytecodeInstr::LoadLocal(LocalId(0)),
+            BytecodeInstr::StoreLocal(LocalId(1)),
+        ],
+    );
+    let error = crate::verify::verify_module(&module).unwrap_err();
+    assert!(
+        error.to_string().contains("frame read loan is live"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1c1_projected_root_write_after_last_use_is_accepted() {
+    let mut module = a4_1c1_projected_fixture();
+    module.functions[0].max_stack = 2;
+    module.functions[0].code.splice(
+        6..6,
+        [
+            BytecodeInstr::LoadLocal(LocalId(0)),
+            BytecodeInstr::StoreLocal(LocalId(1)),
+        ],
+    );
+    crate::verify::verify_module(&module).unwrap();
 }

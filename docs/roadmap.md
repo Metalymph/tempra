@@ -1006,3 +1006,15 @@ dependencies. Whole-place aggregate slice/read subview generalization,
 projected owners, single-write relaxation, indirect/ordinary erased ABI
 certification, HIR/VM parity, P0.7 and M5 remain open. Executable validation and
 final review are required; this is not a formal proof.
+
+### A4.1c.1 — Direct nominal field read loans (candidate)
+
+First bounded projected-owner increment: direct array fields of certified
+owned structs (including concrete generic specializations) retain root-slot
+provenance through non-owning read views, subviews and verified direct read
+returns. Whole-root conflicts remain conservative; no disjoint-field alias
+proof is attempted. Semantic revision 31, bytecode format 18, opcode 65 added.
+Nested/indexed and exclusive projections, temporary owners, whole-place
+inout projections, single-write relaxation, legacy slices, HIR/VM parity,
+P0.7 and M5 remain open. Candidate requires executable validation and review;
+not a formal proof.

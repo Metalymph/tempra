@@ -85,6 +85,8 @@ pub enum BytecodeInstr {
     /// Produce a full read-only loan of an array place, owned or incoming
     /// whole-place inout (no stack operands).
     BorrowReadArray(LocalId),
+    /// Full array field loan: root slot, nominal layout name, field name.
+    BorrowReadFieldArray(LocalId, ConstId, ConstId),
 
     // Enum-like
     MakeEnum(ConstId, ConstId, u16), // enum_name, variant_name, payload_count
@@ -111,7 +113,7 @@ pub enum BytecodeInstr {
     AddI64LC(LocalId, ConstId), // LoadLocal a; ConstI64 b; AddI64
 }
 
-pub const BYTECODE_OPCODE_COUNT: usize = 65;
+pub const BYTECODE_OPCODE_COUNT: usize = 66;
 
 impl BytecodeInstr {
     pub fn opcode_id(&self) -> usize {
@@ -181,6 +183,7 @@ impl BytecodeInstr {
             BytecodeInstr::InoutSliceLen(_) => 62,
             BytecodeInstr::ReadInoutSlice(_) => 63,
             BytecodeInstr::BorrowReadArray(_) => 64,
+            BytecodeInstr::BorrowReadFieldArray(_, _, _) => 65,
         }
     }
 
@@ -251,6 +254,7 @@ impl BytecodeInstr {
             BytecodeInstr::InoutSliceLen(_) => "InoutSliceLen",
             BytecodeInstr::ReadInoutSlice(_) => "ReadInoutSlice",
             BytecodeInstr::BorrowReadArray(_) => "BorrowReadArray",
+            BytecodeInstr::BorrowReadFieldArray(_, _, _) => "BorrowReadFieldArray",
         }
     }
 }
@@ -328,7 +332,7 @@ pub fn stack_effect(
         BytecodeInstr::InoutSliceSet(_) => StackEffect { pops: 2, pushes: 0 },
         BytecodeInstr::InoutSliceLen(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::ReadInoutSlice(_) => StackEffect { pops: 2, pushes: 1 },
-        BytecodeInstr::BorrowReadArray(id) => {
+        BytecodeInstr::BorrowReadArray(id) | BytecodeInstr::BorrowReadFieldArray(id, _, _) => {
             if id.0 as usize >= func.locals.len() {
                 return Err(BytecodeError::Message(format!(
                     "read array owner local ${} is out of bounds",

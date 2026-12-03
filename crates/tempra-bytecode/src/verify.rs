@@ -161,6 +161,30 @@ pub fn verify_function_direct(
     verify_whole_place_contracts(module, func)?;
     verify_exclusive_slice_layout(module, func)?;
     verify_read_return_layout(func)?;
+    for instr in &func.code {
+        if let BytecodeInstr::BorrowReadFieldArray(local, owner, field) = *instr {
+            let string = |id: ConstId| match module.constants.get(id.0 as usize) {
+                Some(crate::constant::BytecodeConstant::String(value)) => Ok(value.as_str()),
+                _ => Err(BytecodeVerifyError::InvalidConstId(id)),
+            };
+            let owner = string(owner)?;
+            let field = string(field)?;
+            if func.locals.get(local.0 as usize) != Some(&BytecodeType::Any)
+                || (local.0 as usize) < func.params.len()
+                || !matches!(
+                    module
+                        .owned_struct_layouts
+                        .get(owner)
+                        .and_then(|fields| fields.get(field)),
+                    Some(crate::owned_layout::OwnedReadShape::Array(_))
+                )
+            {
+                return Err(BytecodeVerifyError::Unsupported(
+                    "invalid projected read array contract".into(),
+                ));
+            }
+        }
+    }
     if !func.code.is_empty()
         && func.params.iter().enumerate().any(|(index, ty)| {
             *ty == BytecodeType::ReadSlice
@@ -461,7 +485,8 @@ pub fn verify_function_direct(
                     }
                 }
                 BytecodeInstr::InoutSliceLen(_) => state.stack.push(BytecodeType::Int64),
-                BytecodeInstr::BorrowReadArray(id) => {
+                BytecodeInstr::BorrowReadArray(id)
+                | BytecodeInstr::BorrowReadFieldArray(id, _, _) => {
                     let index = id.0 as usize;
                     if func.locals.get(index) != Some(&BytecodeType::Any)
                         || !state.locals_init.get(index).copied().unwrap_or(false)
@@ -955,6 +980,7 @@ pub fn local_value_is_live(func: &BytecodeFunction, pc: usize, local: LocalId) -
             | BytecodeInstr::InoutSliceLen(id)
             | BytecodeInstr::ReadInoutSlice(id)
             | BytecodeInstr::BorrowReadArray(id)
+            | BytecodeInstr::BorrowReadFieldArray(id, _, _)
             | BytecodeInstr::AddI64LC(id, _)
                 if id == local =>
             {
@@ -996,7 +1022,9 @@ fn verify_frame_read_loans(
     };
     if !func.params.contains(&BytecodeType::ReadSlice)
         && !func.code.iter().any(|instr| match instr {
-            BytecodeInstr::ReadInoutSlice(_) | BytecodeInstr::BorrowReadArray(_) => true,
+            BytecodeInstr::ReadInoutSlice(_)
+            | BytecodeInstr::BorrowReadArray(_)
+            | BytecodeInstr::BorrowReadFieldArray(_, _, _) => true,
             BytecodeInstr::Call(target, _) => module
                 .functions
                 .get(target.0 as usize)
@@ -1120,7 +1148,7 @@ fn verify_frame_read_loans(
             BytecodeInstr::BorrowSliceMut(id) => {
                 result.exclusive.insert(source_of(id));
             }
-            BytecodeInstr::BorrowReadArray(id) => {
+            BytecodeInstr::BorrowReadArray(id) | BytecodeInstr::BorrowReadFieldArray(id, _, _) => {
                 // The same local identity represents a whole-place inout
                 // alias and is used by StoreLocal and BorrowLocalMut below.
                 let owner = source_of(id);
@@ -1649,7 +1677,8 @@ fn proves_nonescaping_callback_parameter(
                     BytecodeInstr::BorrowLocal(id)
                     | BytecodeInstr::BorrowLocalMut(id)
                     | BytecodeInstr::BorrowSliceMut(id)
-                    | BytecodeInstr::BorrowReadArray(id) => {
+                    | BytecodeInstr::BorrowReadArray(id)
+                    | BytecodeInstr::BorrowReadFieldArray(id, _, _) => {
                         if *locals
                             .get(id.0 as usize)
                             .ok_or(BytecodeVerifyError::InvalidLocalId(id))?
@@ -1903,7 +1932,7 @@ fn verify_closure_access(
     if read_capture
         && target.code.iter().any(|instr| {
             matches!(instr, BytecodeInstr::StoreLocal(id) | BytecodeInstr::BorrowLocalMut(id)
-            | BytecodeInstr::BorrowSliceMut(id) | BytecodeInstr::BorrowReadArray(id) if (id.0 as usize) < hidden)
+            | BytecodeInstr::BorrowSliceMut(id) | BytecodeInstr::BorrowReadArray(id) | BytecodeInstr::BorrowReadFieldArray(id, _, _) if (id.0 as usize) < hidden)
         })
     {
         return Err(BytecodeVerifyError::Unsupported(
@@ -1932,7 +1961,8 @@ fn verify_borrowed_frame_contract(
             | BytecodeInstr::InoutSliceSet(_)
             | BytecodeInstr::InoutSliceLen(_)
             | BytecodeInstr::ReadInoutSlice(_)
-            | BytecodeInstr::BorrowReadArray(_) => true,
+            | BytecodeInstr::BorrowReadArray(_)
+            | BytecodeInstr::BorrowReadFieldArray(_, _, _) => true,
             BytecodeInstr::Call(target, _) => {
                 module.functions.get(target.0 as usize).is_some_and(|f| {
                     f.inout_params.iter().any(|access| *access)
@@ -2085,7 +2115,8 @@ fn verify_borrowed_frame_contract(
                     .stack
                     .push(BorrowProvenance::ExclusiveSliceHandle(source));
             }
-            BytecodeInstr::BorrowReadArray(source) => {
+            BytecodeInstr::BorrowReadArray(source)
+            | BytecodeInstr::BorrowReadFieldArray(source, _, _) => {
                 let index = source.0 as usize;
                 if func.inout_params.get(index) == Some(&true)
                     && !matches!(func.whole_place_contracts.get(&source.0),

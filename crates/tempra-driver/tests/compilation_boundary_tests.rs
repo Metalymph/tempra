@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-30");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-31");
 
 struct CacheGuard {
     path: PathBuf,
@@ -1074,7 +1074,7 @@ fn a4_1b1_string_exclusive_contract_survives_artifact_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 17);
+    assert_eq!(decoded.header.format_version, 18);
     let replace = decoded
         .module
         .functions
@@ -1132,7 +1132,7 @@ fn a4_1b2_aggregate_exclusive_contract_survives_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 17);
+    assert_eq!(decoded.header.format_version, 18);
     let exchange = decoded
         .module
         .functions
@@ -1184,7 +1184,7 @@ fn a4_1b3_whole_array_roundtrip_retains_contract() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 17);
+    assert_eq!(decoded.header.format_version, 18);
     let exchange = decoded
         .module
         .functions
@@ -1221,4 +1221,39 @@ fn a4_1b3_whole_string_extraction_has_alloc_effect() {
         fn main() -> Int { 0 }
     "#;
     compile_source(allowed).unwrap();
+}
+
+#[test]
+fn a4_1c1_projected_field_uses_nonowning_opcode_and_roundtrips() {
+    let source = r#"
+        struct Record { items: Array(Int) }
+        fn main() -> Int {
+            let data = Record { items: [42] }
+            let view = data.items[0..1]
+            return view[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let module = compilation.bytecode();
+    assert!(module
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(
+            i,
+            tempra_bytecode::BytecodeInstr::BorrowReadFieldArray(_, _, _)
+        )));
+    assert!(module.owned_struct_layouts.contains_key("Record"));
+    assert!(!module
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::GetField(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(module).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 18);
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
 }

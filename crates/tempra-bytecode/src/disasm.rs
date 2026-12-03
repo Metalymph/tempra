@@ -125,6 +125,12 @@ pub fn disassemble_function(
             | BytecodeInstr::BorrowReadArray(id) => {
                 out.push_str(&format!("{} ${}\n", instr.opcode_name(), id.0));
             }
+            BytecodeInstr::BorrowReadFieldArray(id, owner, field) => {
+                out.push_str(&format!(
+                    "BorrowReadFieldArray ${} #{} #{}\n",
+                    id.0, owner.0, field.0
+                ));
+            }
             BytecodeInstr::BorrowLocalMut(id) => {
                 out.push_str(&format!("BorrowLocalMut ${}\n", id.0));
             }

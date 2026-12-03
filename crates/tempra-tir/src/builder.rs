@@ -174,6 +174,21 @@ impl FunctionBuilder {
         Ok(id)
     }
 
+    /// Acquire a projected array read loan while retaining the root slot.
+    pub fn build_borrow_read_field_array(
+        &mut self,
+        slot: TirSlotId,
+        owner: String,
+        field: String,
+        element: TirType,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowReadFieldArray(
+            id, slot, owner, field, element,
+        ))?;
+        Ok(id)
+    }
+
     pub fn new_block(&mut self) -> TirBlockId {
         let id = TirBlockId(self.func.next_block_id);
         self.func.next_block_id += 1;

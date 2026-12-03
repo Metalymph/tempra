@@ -458,3 +458,15 @@ captures are checked at closure construction and invocation; capturing an
 incoming exclusive parameter remains prohibited. Existing frame,
 single-write, provenance and indirect callable restrictions remain. The 65
 opcodes and their encodings are unchanged.
+
+### A4.1c.1 — Direct nominal field read loan (candidate)
+
+Format 18 adds opcode 65 `BorrowReadFieldArray(local, owner_name, field_name)`;
+all operands are u32 IDs. The two constant IDs must name a certified nominal
+struct layout and an array field. The root is a frame-owned non-parameter
+local. The verifier tracks the entire root for initialization, conflicts,
+non-escape and last-use; sibling field disjointness is not inferred.
+The VM validates the concrete erased root against its complete nominal layout
+before constructing the non-owning descriptor. The descriptor stores the
+original frame, root slot, field constant ID and absolute array interval;
+no array Rc is retained. Forwarded read returns preserve the field identity.

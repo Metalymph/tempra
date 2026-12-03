@@ -508,6 +508,28 @@ fn verify_function_inner(
                     }
                     value_types.insert(*res, element.map(TirType::Slice));
                 }
+                TirInstr::BorrowReadFieldArray(res, slot, owner, field, element) => {
+                    let valid = !bound_inout_slots.contains(slot)
+                        && slot_types.get(slot) == Some(&TirType::Struct(owner.clone()))
+                        && owned_struct_layouts
+                            .get(owner)
+                            .and_then(|fields| fields.get(field))
+                            == Some(&TirType::Array(Box::new(element.clone())))
+                        && TirType::Struct(owner.clone())
+                            .is_owned_read_element_with_nominal_layouts(
+                                owned_struct_layouts,
+                                owned_enum_layouts,
+                            );
+                    if !valid {
+                        errors.push(VerifierError::GenericError(
+                            "invalid projected read array contract".into(),
+                        ));
+                    }
+                    value_types.insert(
+                        *res,
+                        valid.then(|| TirType::Slice(Box::new(element.clone()))),
+                    );
+                }
                 TirInstr::ReadInoutSlice(res, parameter, start, end) => {
                     let element = exclusive_slice_element(func, *parameter);
                     if element.is_none()
@@ -1157,6 +1179,7 @@ fn verify_read_return_provenance(
                 | TirInstr::Unwrap(v, _, _, _)
                 | TirInstr::BorrowInout(v, _)
                 | TirInstr::BorrowReadArray(v, _)
+                | TirInstr::BorrowReadFieldArray(v, _, _, _, _)
                 | TirInstr::BorrowSliceInout(v, _, _, _)
                 | TirInstr::InoutSliceGet(v, _, _)
                 | TirInstr::InoutSliceLen(v, _)
@@ -1242,6 +1265,7 @@ fn read_value_def(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::BorrowSliceInout(v, _, _, _)
         | TirInstr::ReadInoutSlice(v, _, _, _)
         | TirInstr::BorrowReadArray(v, _)
+        | TirInstr::BorrowReadFieldArray(v, _, _, _, _)
         | TirInstr::InoutSliceGet(v, _, _)
         | TirInstr::InoutSliceLen(v, _)
         | TirInstr::Call(v, _, _)
@@ -1280,6 +1304,7 @@ fn read_value_used(instr: &TirInstr, value: TirValueId) -> bool {
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
         | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
         | TirInstr::MakeClosureRef(_, _, _)
         | TirInstr::MakeClosureInout(_, _, _)
         | TirInstr::InoutSliceLen(_, _) => false,
@@ -1318,9 +1343,10 @@ fn read_value_used(instr: &TirInstr, value: TirValueId) -> bool {
 
 fn read_slot_used(instr: &TirInstr, slot: TirSlotId) -> bool {
     match instr {
-        TirInstr::Load(_, id) | TirInstr::BorrowInout(_, id) | TirInstr::BorrowReadArray(_, id) => {
-            *id == slot
-        }
+        TirInstr::Load(_, id)
+        | TirInstr::BorrowInout(_, id)
+        | TirInstr::BorrowReadArray(_, id)
+        | TirInstr::BorrowReadFieldArray(_, id, _, _, _) => *id == slot,
         TirInstr::BorrowSliceInout(_, TirSliceSource::Owner(id), _, _) => *id == slot,
         TirInstr::MakeClosureRef(_, _, captures) | TirInstr::MakeClosureInout(_, _, captures) => {
             captures.contains(&slot)
@@ -1411,7 +1437,9 @@ fn verify_tir_frame_read_loans(
         .iter()
         .flat_map(|b| &b.instrs)
         .any(|instr| match instr {
-            TirInstr::ReadInoutSlice(_, _, _, _) | TirInstr::BorrowReadArray(_, _) => true,
+            TirInstr::ReadInoutSlice(_, _, _, _)
+            | TirInstr::BorrowReadArray(_, _)
+            | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => true,
             TirInstr::Call(_, target, _) => functions.get(target).is_some_and(|target| {
                 target
                     .return_borrow
@@ -1562,7 +1590,8 @@ fn verify_tir_frame_read_loans(
                 TirInstr::BorrowSliceInout(_, source, _, _) => {
                     result.exclusive.insert(*source);
                 }
-                TirInstr::BorrowReadArray(_, slot) => {
+                TirInstr::BorrowReadArray(_, slot)
+                | TirInstr::BorrowReadFieldArray(_, slot, _, _, _) => {
                     if !state.initialized.contains(slot) {
                         return Err(unsupported());
                     }
@@ -1866,6 +1895,7 @@ fn verify_exclusive_call_borrows(
                 | TirInstr::Load(_, _)
                 | TirInstr::BorrowInout(_, _)
                 | TirInstr::BorrowReadArray(_, _)
+                | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
                 | TirInstr::MakeClosureRef(_, _, _)
                 | TirInstr::MakeClosureInout(_, _, _)
                 | TirInstr::InoutSliceLen(_, _) => {}
@@ -2233,6 +2263,7 @@ fn instruction_escapes_borrowed_closure(
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
         | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
         | TirInstr::Store(_, _)
         | TirInstr::MakeClosureRef(_, _, _)
         | TirInstr::MakeClosureInout(_, _, _)

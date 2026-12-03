@@ -432,3 +432,16 @@ whole-place aliases and read subviews of non-scalar arrays, mixed non-scalar
 whole-place/exclusive-slice signatures, projected owners, and single-write
 owners. Ordinary erased ABI identity, generalized closure contracts, full
 HIR/VM parity and the ownership certification gate are not established.
+
+### A4.1c.1 — Direct nominal field read loan (candidate)
+
+A direct `root.field[a..b]` over a certified owned struct with an array
+field lowers to `BorrowReadFieldArray` before the bounds are evaluated,
+followed by `Slice`. TIR verifies the exact nominal root and field element
+type; the bytecode verifier independently checks the layout IDs and tracks
+root-local provenance. Effects include conservative Panic for acquisition
+and bounds, with the existing owned extraction allocation rules.
+Only a single named field of a frame-owned struct is certified here;
+nested or indexed projections, exclusive projections, temporary roots,
+projected inout roots and structural disjointness remain open. Other existing
+legacy slice paths are not migrated by this candidate.

@@ -310,6 +310,7 @@ fn defined_value(instruction: &TirInstr) -> Option<(TirValueId, Option<&TirConst
         | TirInstr::InoutSliceGet(value, _, _)
         | TirInstr::ReadInoutSlice(value, _, _, _)
         | TirInstr::BorrowReadArray(value, _)
+        | TirInstr::BorrowReadFieldArray(value, _, _, _, _)
         | TirInstr::InoutSliceLen(value, _)
         | TirInstr::MakeClosureRef(value, _, _)
         | TirInstr::MakeClosureInout(value, _, _)

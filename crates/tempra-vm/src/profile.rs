@@ -140,6 +140,7 @@ impl VmProfile {
             62 => "InoutSliceLen",
             63 => "ReadInoutSlice",
             64 => "BorrowReadArray",
+            65 => "BorrowReadFieldArray",
             _ => "Unknown",
         }
     }

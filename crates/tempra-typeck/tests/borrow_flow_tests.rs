@@ -1847,3 +1847,38 @@ fn a4_1b2_aggregate_downgrade_still_protects_live_owner() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1c1_projected_loan_protects_entire_root() {
+    rejected(
+        r#"
+        struct Record { items: Array(Int), label: String }
+        fn main() -> Int {
+            var data = Record { items: [42], label: "before" }
+            let view = data.items[0..1]
+            data = Record { items: [7], label: "after" }
+            return view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1c1_projected_loan_is_live_during_bounds() {
+    rejected(
+        r#"
+        struct Record { items: Array(Int) }
+        fn replace(inout data: Record) -> Int {
+            data = Record { items: [7] }
+            return 1
+        }
+        fn main() -> Int {
+            var data = Record { items: [42] }
+            let view = data.items[0..replace(inout data)]
+            return view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}

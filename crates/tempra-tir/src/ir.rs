@@ -226,6 +226,9 @@ pub enum TirInstr {
     /// including a verified scalar-array BindInout alias. Bounds are applied
     /// separately with Slice, preserving operand evaluation order.
     BorrowReadArray(TirValueId, TirSlotId),
+    /// Read loan of one array field of a certified, frame-owned struct.
+    /// The last operand is the claimed element type, independently verified.
+    BorrowReadFieldArray(TirValueId, TirSlotId, String, String, TirType),
     Store(TirSlotId, TirValueId),
 
     Call(TirValueId, TirFunctionId, Vec<TirValueId>),

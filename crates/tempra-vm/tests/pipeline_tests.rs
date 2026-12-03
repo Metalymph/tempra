@@ -1695,3 +1695,38 @@ fn a4_1b3_whole_option_exchange() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1c1_projected_array_reads_and_forwards_without_copying_owner() {
+    let source = r#"
+        struct Record { items: Array(Int), label: String }
+        fn tail(view: Slice(Int)) -> Slice(Int) {
+            return view[1..2]
+        }
+        fn main() -> Int {
+            var data = Record { items: [20, 42], label: "before" }
+            let view = data.items[0..2]
+            let sub = tail(view)
+            let value = sub[0]
+            data = Record { items: [7], label: "after" }
+            if data.items[0] == 7 { return value }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c1_projected_generic_field_owned_extraction() {
+    let source = r#"
+        struct Box(type T) { items: Array(T) }
+        struct Point { x: Int }
+        fn main() -> Int {
+            let data = Box(Point) { items: [Point { x: 42 }] }
+            let view = data.items[0..1]
+            let point = view[0]
+            return point.x
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

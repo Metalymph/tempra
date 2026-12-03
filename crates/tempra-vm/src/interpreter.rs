@@ -277,6 +277,7 @@ impl<'a> Interpreter<'a> {
             62 => "InoutSliceLen",
             63 => "ReadInoutSlice",
             64 => "BorrowReadArray",
+            65 => "BorrowReadFieldArray",
             _ => "Unknown",
         }
     }
@@ -645,6 +646,7 @@ impl<'a> Interpreter<'a> {
                                     mutable: false,
                                     range: None,
                                     element: None,
+                                    field: None,
                                 },
                                 buffer.len(),
                             )
@@ -659,6 +661,41 @@ impl<'a> Interpreter<'a> {
                     // array, never to the callee's exclusive-handle slot.
                     handle.mutable = false;
                     handle.range = Some((0, len));
+                    self.has_read_loans = true;
+                    self.push(VmValue::ReadLoan(handle))?;
+                }
+                BytecodeInstr::BorrowReadFieldArray(local, owner, field) => {
+                    let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
+                    let value = frame
+                        .locals
+                        .get(local.0 as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or(VmError::LocalNotInitialized(local.0))?;
+                    let expected = match self.module.constants.get(owner.0 as usize) {
+                        Some(tempra_bytecode::constant::BytecodeConstant::String(name)) => name,
+                        _ => return Err(VmError::InvalidConstant(owner.0)),
+                    };
+                    if self.exclusive_sources.contains(&(frame.token, local.0))
+                        || !matches!(value, VmValue::Struct { name, .. } if name == expected)
+                        || !is_owned_read_element(
+                            value,
+                            &self.module.owned_struct_layouts,
+                            &self.module.owned_enum_layouts,
+                        )
+                    {
+                        return Err(VmError::Message(
+                            "projected read owner violates nominal contract or exclusivity".into(),
+                        ));
+                    }
+                    let buffer = self.projected_array(value, field)?;
+                    let handle = VmBorrow {
+                        owner_frame: frame.token,
+                        local_id: local,
+                        mutable: false,
+                        range: Some((0, buffer.len())),
+                        element: None,
+                        field: Some(field),
+                    };
                     self.has_read_loans = true;
                     self.push(VmValue::ReadLoan(handle))?;
                 }
@@ -799,6 +836,7 @@ impl<'a> Interpreter<'a> {
                         mutable: exclusive,
                         range: None,
                         element: None,
+                        field: None,
                     }))?;
                 }
                 BytecodeInstr::MakeClosureRef(target_id, capture_count)
@@ -1262,6 +1300,7 @@ impl<'a> Interpreter<'a> {
                         if source.owner_frame != handle.owner_frame
                             || source.local_id != handle.local_id
                             || source.element != handle.element
+                            || source.field != handle.field
                             || start < source_start
                             || end > source_end
                         {
@@ -1761,6 +1800,35 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn projected_array<'root>(
+        &self,
+        root: &'root VmValue,
+        field: tempra_bytecode::constant::ConstId,
+    ) -> Result<&'root [VmValue], VmError> {
+        let field = match self.module.constants.get(field.0 as usize) {
+            Some(tempra_bytecode::constant::BytecodeConstant::String(name)) => name,
+            _ => return Err(VmError::InvalidConstant(field.0)),
+        };
+        let VmValue::Struct { name, fields } = root else {
+            return Err(VmError::ExpectedArrayOrSlice);
+        };
+        if !matches!(
+            self.module
+                .owned_struct_layouts
+                .get(name)
+                .and_then(|layout| layout.get(field)),
+            Some(OwnedReadShape::Array(_))
+        ) {
+            return Err(VmError::Message(
+                "projected read field violates nominal contract".into(),
+            ));
+        }
+        match fields.iter().find(|(name, _)| name == field) {
+            Some((_, VmValue::Array(buffer))) => Ok(buffer.as_slice()),
+            _ => Err(VmError::ExpectedArrayOrSlice),
+        }
+    }
+
     fn read_loan_bounds(&self, handle: VmBorrow) -> Result<(&[VmValue], usize, usize), VmError> {
         if handle.mutable {
             return Err(VmError::Message("read loan cannot authorize writes".into()));
@@ -1773,8 +1841,16 @@ impl<'a> Interpreter<'a> {
             .iter()
             .find(|frame| frame.token == handle.owner_frame)
             .ok_or_else(|| VmError::Message("read loan owner frame is no longer alive".into()))?;
-        let Some(Some(VmValue::Array(buffer))) = owner.locals.get(handle.local_id.0 as usize)
-        else {
+        let value = owner
+            .locals
+            .get(handle.local_id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
+        let buffer = if let Some(field) = handle.field {
+            self.projected_array(value, field)?
+        } else if let VmValue::Array(buffer) = value {
+            buffer.as_slice()
+        } else {
             return Err(VmError::ExpectedArrayOrSlice);
         };
         if start > end || end > buffer.len() {
@@ -1784,7 +1860,7 @@ impl<'a> Interpreter<'a> {
                 len: buffer.len(),
             });
         }
-        Ok((buffer.as_slice(), start, end))
+        Ok((buffer, start, end))
     }
 
     /// Dead SSA temporaries may still occupy locals; use CFG liveness rather
@@ -2037,6 +2113,7 @@ impl<'a> Interpreter<'a> {
             mutable: true,
             range: Some((start, end)),
             element: None,
+            field: None,
         })
     }
 

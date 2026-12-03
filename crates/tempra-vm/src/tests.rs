@@ -587,6 +587,11 @@ fn opcode_ids_are_unique_and_within_bounds() {
         BytecodeInstr::InoutSliceLen(LocalId(0)),
         BytecodeInstr::ReadInoutSlice(LocalId(0)),
         BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::BorrowReadFieldArray(
+            LocalId(0),
+            tempra_bytecode::constant::ConstId(0),
+            tempra_bytecode::constant::ConstId(0),
+        ),
         BytecodeInstr::AddI64LL(
             tempra_bytecode::function::LocalId(0),
             tempra_bytecode::function::LocalId(0),
@@ -1662,6 +1667,7 @@ fn a3_2b1_vm_rejects_forged_host_read_loan() {
         mutable: false,
         range: Some((0, 1)),
         element: None,
+        field: None,
     });
     let error = run_function(&module, "observe", vec![forged]).unwrap_err();
     assert!(error
@@ -1831,6 +1837,7 @@ fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
         mutable: false,
         range: None,
         element: None,
+        field: None,
     });
     for value in [
         legacy_slice.clone(),
@@ -2428,4 +2435,57 @@ fn a4_1b3_whole_result_contract_checks_both_payload_types() {
             .contains("whole-place replacement violates type contract"),
         "{error}"
     );
+}
+
+#[test]
+fn a4_1c1_projected_erased_root_must_match_exact_nominal_shape() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    for name in ["Record", "Other"] {
+        module.owned_struct_layouts.insert(
+            name.into(),
+            [("items".into(), Shape::Array(Box::new(Shape::Int64)))]
+                .into_iter()
+                .collect(),
+        );
+    }
+    let owner = module.add_constant(BytecodeConstant::String("Record".into()));
+    let field = module.add_constant(BytecodeConstant::String("items".into()));
+    let mut function =
+        BytecodeFunction::new("read".into(), vec![BytecodeType::Any], BytecodeType::Int64);
+    function.locals = vec![BytecodeType::Any, BytecodeType::Any];
+    function.max_stack = 1;
+    function.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::BorrowReadFieldArray(LocalId(1), owner, field),
+        BytecodeInstr::Len,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(function);
+    let root = |name: &str, values: Vec<VmValue>| VmValue::Struct {
+        name: name.into(),
+        fields: vec![("items".into(), VmValue::Array(std::rc::Rc::new(values)))],
+    };
+    assert_eq!(
+        run_function(
+            &module,
+            "read",
+            vec![root("Record", vec![VmValue::Int64(42)])]
+        )
+        .unwrap(),
+        VmValue::Int64(1)
+    );
+    for value in [
+        root("Other", vec![]),
+        root("Record", vec![VmValue::Bool(true)]),
+    ] {
+        let error = run_function(&module, "read", vec![value]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("projected read owner violates nominal contract"),
+            "{error}"
+        );
+    }
 }

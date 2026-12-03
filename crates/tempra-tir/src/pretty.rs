@@ -156,6 +156,12 @@ pub fn format_instr(instr: &TirInstr) -> String {
         TirInstr::BorrowReadArray(res, slot) => {
             format!("%{} = borrow_read_array ${}", res.0, slot.0)
         }
+        TirInstr::BorrowReadFieldArray(res, slot, owner, field, element) => {
+            format!(
+                "%{} = borrow_read_field_array ${} {}.{} : {:?}",
+                res.0, slot.0, owner, field, element
+            )
+        }
         TirInstr::Store(slot, val) => format!("store ${}, %{}", slot.0, val.0),
         TirInstr::Call(res, func, args) => {
             format!("%{} = call @{} ({})", res.0, func.0, format_args(args))

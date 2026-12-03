@@ -2184,3 +2184,34 @@ fn a4_1b3_whole_place_parameter_requires_closed_nominal_layout() {
         .insert("Point".into(), [("x".into(), TirType::Int64)].into());
     assert!(verify_module(&module.module).is_ok());
 }
+
+#[test]
+fn a4_1c1_tir_projected_element_claim_must_match_layout() {
+    for element in [TirType::Int64, TirType::Bool] {
+        let mut builder = ModuleBuilder::new();
+        builder.module.owned_struct_layouts.insert(
+            "Record".into(),
+            [("items".into(), TirType::Array(Box::new(TirType::Int64)))]
+                .into_iter()
+                .collect(),
+        );
+        let mut func = builder.new_function("read", TirType::Int64);
+        let param = func.add_param(TirType::Struct("Record".into()));
+        let block = func.new_block();
+        func.set_current_block(block);
+        let slot = func
+            .build_slot(TirType::Struct("Record".into()), Some("root"))
+            .unwrap();
+        func.build_store(slot, param).unwrap();
+        let view = func
+            .build_borrow_read_field_array(slot, "Record".into(), "items".into(), element.clone())
+            .unwrap();
+        let len = func.build_len(view).unwrap();
+        func.build_ret(Some(len)).unwrap();
+        builder.add_function(func.build());
+        assert_eq!(
+            verify_module(&builder.module).is_ok(),
+            element == TirType::Int64
+        );
+    }
+}

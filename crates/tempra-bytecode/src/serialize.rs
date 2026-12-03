@@ -66,7 +66,7 @@ const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
 // v16: exact exclusive-slice element contracts.
 // v17: exact erased whole-place inout contracts.
-const FORMAT_VERSION: u32 = 17;
+const FORMAT_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -410,6 +410,12 @@ fn write_instr(w: &mut impl Write, instr: &BytecodeInstr) -> io::Result<()> {
         | BytecodeInstr::BorrowReadArray(id) => {
             w.write_all(&[instr.opcode_id() as u8])?;
             write_u32(w, id.0)
+        }
+        BytecodeInstr::BorrowReadFieldArray(local, owner, field) => {
+            w.write_all(&[65])?;
+            write_u32(w, local.0)?;
+            write_u32(w, owner.0)?;
+            write_u32(w, field.0)
         }
         BytecodeInstr::MakeClosureInout(target, captures) => {
             w.write_all(&[58])?;
@@ -873,6 +879,11 @@ fn read_instr(r: &mut impl Read) -> Result<BytecodeInstr, BytecodeSerializeError
         62 => Ok(BytecodeInstr::InoutSliceLen(LocalId(read_u32(r)?))),
         63 => Ok(BytecodeInstr::ReadInoutSlice(LocalId(read_u32(r)?))),
         64 => Ok(BytecodeInstr::BorrowReadArray(LocalId(read_u32(r)?))),
+        65 => Ok(BytecodeInstr::BorrowReadFieldArray(
+            LocalId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+        )),
         58 => {
             let target_id = FunctionId(read_u32(r)?);
             let mut count = [0u8; 2];

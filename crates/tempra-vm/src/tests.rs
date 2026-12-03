@@ -1746,6 +1746,12 @@ fn a3_2b2_vm_rejects_non_array_owner() {
 fn a3_2b2_f01_vm_array_reborrow_fixture() -> BytecodeModule {
     let mut module = a3_2b2_read_array_module();
     module.functions[0].inout_params[0] = true;
+    module.functions[0].whole_place_contracts.insert(
+        0,
+        tempra_bytecode::owned_layout::OwnedReadShape::Array(Box::new(
+            tempra_bytecode::owned_layout::OwnedReadShape::Int64,
+        )),
+    );
     let mut main =
         BytecodeFunction::new("main".into(), vec![BytecodeType::Any], BytecodeType::Int64);
     // BorrowLocalMut requires an actual non-repeating owner initialization,
@@ -2229,6 +2235,197 @@ fn a4_1b2_nominal_replacement_checks_identity_not_only_payload() {
         error
             .to_string()
             .contains("write violates element contract"),
+        "{error}"
+    );
+}
+
+fn a4_1b3_whole_place_fixture() -> BytecodeModule {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    let mut target = BytecodeFunction::new(
+        "replace".into(),
+        vec![BytecodeType::Any, BytecodeType::Any],
+        BytecodeType::Any,
+    );
+    target.inout_params[0] = true;
+    target
+        .whole_place_contracts
+        .insert(0, Shape::Array(Box::new(Shape::Int64)));
+    target.locals = vec![BytecodeType::Any; 3];
+    target.max_stack = 1;
+    target.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::Return,
+    ];
+    let id = module.add_function(target);
+    let mut main = BytecodeFunction::new(
+        "main".into(),
+        vec![BytecodeType::Any, BytecodeType::Any],
+        BytecodeType::Any,
+    );
+    main.locals = vec![BytecodeType::Any; 3];
+    main.max_stack = 2;
+    main.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::BorrowLocalMut(LocalId(2)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::Call(id, 2),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(main);
+    module
+}
+
+#[test]
+fn a4_1b3_whole_place_erased_values_checked_on_acquisition_and_write() {
+    let module = a4_1b3_whole_place_fixture();
+    let good = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(42)]));
+    let replacement = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(7)]));
+    let bad = VmValue::Array(std::rc::Rc::new(vec![VmValue::Bool(true)]));
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    assert_eq!(
+        run_function(&module, "main", vec![good.clone(), replacement.clone()]).unwrap(),
+        good
+    );
+    let error = run_function(&module, "main", vec![bad.clone(), replacement]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("whole-place owner violates type contract"),
+        "{error}"
+    );
+    let error = run_function(&module, "main", vec![good, bad]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("whole-place replacement violates type contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b3_whole_place_accepts_empty_owned_array() {
+    let module = a4_1b3_whole_place_fixture();
+    let empty = VmValue::Array(std::rc::Rc::new(vec![]));
+    let replacement = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(7)]));
+    assert_eq!(
+        run_function(&module, "main", vec![empty.clone(), replacement]).unwrap(),
+        empty
+    );
+}
+
+#[test]
+fn a4_1b3_hidden_exclusive_capture_checks_erased_contract_at_creation_and_write() {
+    use tempra_bytecode::function::BytecodeSignature;
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    let signature = module.intern_signature(BytecodeSignature {
+        params: vec![BytecodeType::Any],
+        ret: BytecodeType::Unit,
+    });
+    let mut child = BytecodeFunction::new(
+        "capture".into(),
+        vec![BytecodeType::Any, BytecodeType::Any],
+        BytecodeType::Unit,
+    );
+    child.inout_params[0] = true;
+    child
+        .whole_place_contracts
+        .insert(0, Shape::Array(Box::new(Shape::Int64)));
+    child.locals = child.params.clone();
+    child.max_stack = 1;
+    child.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::StoreLocal(LocalId(0)),
+        BytecodeInstr::Return,
+    ];
+    let child_id = module.add_function(child);
+    let mut main = BytecodeFunction::new(
+        "main".into(),
+        vec![BytecodeType::Any, BytecodeType::Any],
+        BytecodeType::Any,
+    );
+    main.locals = vec![
+        BytecodeType::Any,
+        BytecodeType::Any,
+        BytecodeType::Any,
+        BytecodeType::Callable(signature),
+    ];
+    main.max_stack = 2;
+    main.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::BorrowLocalMut(LocalId(2)),
+        BytecodeInstr::MakeClosureInout(child_id, 1),
+        BytecodeInstr::StoreLocal(LocalId(3)),
+        BytecodeInstr::LoadLocal(LocalId(3)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::CallClosure(signature, 1),
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(main);
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let good = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(42)]));
+    let replacement = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(7)]));
+    let bad = VmValue::Array(std::rc::Rc::new(vec![VmValue::Bool(true)]));
+    assert_eq!(
+        run_function(&module, "main", vec![good.clone(), replacement.clone()]).unwrap(),
+        replacement
+    );
+    let error = run_function(&module, "main", vec![good.clone(), bad.clone()]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("whole-place replacement violates type contract"),
+        "{error}"
+    );
+    // Do not invoke the closure: a bad capture must still fail at construction.
+    module.functions[1].code.truncate(4);
+    module.functions[1].code.extend([
+        BytecodeInstr::Pop,
+        BytecodeInstr::LoadLocal(LocalId(2)),
+        BytecodeInstr::Return,
+    ]);
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let error = run_function(&module, "main", vec![bad, good]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("whole-place owner violates type contract"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a4_1b3_whole_result_contract_checks_both_payload_types() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = a4_1b3_whole_place_fixture();
+    module.functions[0].whole_place_contracts.insert(
+        0,
+        Shape::Result(Box::new(Shape::Int64), Box::new(Shape::String)),
+    );
+    let ok = VmValue::Enum("Result".into(), "Ok".into(), vec![VmValue::Int64(42)]);
+    let err = VmValue::Enum(
+        "Result".into(),
+        "Err".into(),
+        vec![VmValue::String("new".into())],
+    );
+    let malformed = VmValue::Enum("Result".into(), "Err".into(), vec![VmValue::Int64(7)]);
+    assert_eq!(
+        run_function(&module, "main", vec![ok.clone(), err]).unwrap(),
+        ok
+    );
+    let error = run_function(&module, "main", vec![ok, malformed]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("whole-place replacement violates type contract"),
         "{error}"
     );
 }

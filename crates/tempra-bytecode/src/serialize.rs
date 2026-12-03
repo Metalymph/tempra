@@ -65,7 +65,8 @@ impl From<crate::verify::BytecodeVerifyError> for BytecodeSerializeError {
 const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
 // v16: exact exclusive-slice element contracts.
-const FORMAT_VERSION: u32 = 16;
+// v17: exact erased whole-place inout contracts.
+const FORMAT_VERSION: u32 = 17;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -190,6 +191,12 @@ pub fn encode_artifact(
         for (parameter, element) in &f.exclusive_slice_elements {
             write_u32(&mut buf, *parameter)?;
             write_owned_shape(&mut buf, element, 0)?;
+        }
+
+        write_u32(&mut buf, f.whole_place_contracts.len() as u32)?;
+        for (parameter, shape) in &f.whole_place_contracts {
+            write_u32(&mut buf, *parameter)?;
+            write_owned_shape(&mut buf, shape, 0)?;
         }
 
         write_type(&mut buf, &f.ret)?;
@@ -596,9 +603,26 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
                 ));
             }
         }
+        let contract_count = read_u32(&mut cursor)?;
+        if contract_count > param_len {
+            return Err(BytecodeSerializeError::Message(
+                "whole-place contract metadata exceeds function arity".into(),
+            ));
+        }
+        let mut whole_place_contracts = std::collections::BTreeMap::new();
+        for _ in 0..contract_count {
+            let parameter = read_u32(&mut cursor)?;
+            let shape = read_owned_shape(&mut cursor, 0)?;
+            if whole_place_contracts.insert(parameter, shape).is_some() {
+                return Err(BytecodeSerializeError::Message(
+                    "duplicate whole-place contract metadata".into(),
+                ));
+            }
+        }
         let ret = read_type(&mut cursor)?;
 
         let mut f = BytecodeFunction::new(name, params, ret);
+        f.whole_place_contracts = whole_place_contracts;
         f.exclusive_slice_elements = exclusive_slice_elements;
         f.inout_params = inout_params;
         let mut return_tag = [0u8; 1];

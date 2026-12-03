@@ -193,6 +193,21 @@ fn verify_function_inner(
     // A parameter descriptor does not certify its element. Validate the full
     // nominal closure even for a parameter that is never used.
     for index in 0..func.params.len() {
+        if func.inout_params.get(index).copied().unwrap_or(false)
+            && !matches!(&func.params[index].1, TirType::Slice(_))
+            && (func.is_extern
+                || func.blocks.is_empty()
+                || !func.params[index]
+                    .1
+                    .is_exclusive_slice_element_with_nominal_layouts(
+                        owned_struct_layouts,
+                        owned_enum_layouts,
+                    ))
+        {
+            return Err(vec![VerifierError::GenericError(
+                "invalid whole-place inout contract".into(),
+            )]);
+        }
         if let Some(element) = exclusive_slice_element(func, index) {
             if func.is_extern
                 || func.blocks.is_empty()
@@ -217,7 +232,7 @@ fn verify_function_inner(
         return Ok(HashMap::new());
     }
 
-    // A4.1b.2 only extends direct slice loans, not whole-place aggregate loans.
+    // Aggregate slice reborrows from whole-place inout remain out of scope.
     let bound_inout_slots: HashSet<_> = func
         .blocks
         .iter()

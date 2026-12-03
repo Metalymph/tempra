@@ -66,6 +66,8 @@ pub enum DirectCapabilitySource {
     DynamicIndexGet,
     /// Exclusive slice element write: bounds check and possible COW allocation.
     ExclusiveSliceWrite,
+    /// Owned value extraction from an incoming whole-place exclusive parameter.
+    WholePlaceRead,
     /// A potentially failing slice operation.
     Slice,
     /// Materialization of a string's byte view in the current runtime.
@@ -787,6 +789,29 @@ fn analyze_impl(
         let mut value_types: HashMap<TirValueId, TirType> =
             function.params.iter().cloned().collect();
         let mut slot_types: HashMap<TirSlotId, TirType> = HashMap::new();
+        let allocating_whole_place_slots: HashSet<TirSlotId> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter_map(|instruction| match instruction {
+                TirInstr::BindInout(slot, index)
+                    if function.params.get(*index).is_some_and(|(_, ty)| {
+                        matches!(
+                            ty,
+                            TirType::String
+                                | TirType::Tuple(_)
+                                | TirType::Option(_)
+                                | TirType::Result(_, _)
+                                | TirType::Struct(_)
+                                | TirType::Enum(_)
+                        )
+                    }) =>
+                {
+                    Some(*slot)
+                }
+                _ => None,
+            })
+            .collect();
         let value_index = FunctionValueIndex::new(function);
         let closure_targets =
             ClosureTargetIndex::new(function, parameter_closure_targets.get(&function.id));
@@ -801,9 +826,13 @@ fn analyze_impl(
                     instruction_index,
                 };
 
-                if let Some((capabilities, source)) =
-                    classify_instruction(instruction, function, &value_types, verified_value_types)
-                {
+                if let Some((capabilities, source)) = classify_instruction(
+                    instruction,
+                    function,
+                    &value_types,
+                    verified_value_types,
+                    &allocating_whole_place_slots,
+                ) {
                     record_origin(
                         &mut states[state_index],
                         &mut direct_origins,
@@ -1142,6 +1171,7 @@ fn classify_instruction(
     function: &TirFunction,
     value_types: &HashMap<TirValueId, TirType>,
     verified_value_types: Option<&HashMap<TirValueId, TirType>>,
+    allocating_whole_place_slots: &HashSet<TirSlotId>,
 ) -> Option<(CapabilitySet, DirectCapabilitySource)> {
     if matches!(instruction, TirInstr::BorrowSliceInout(_, _, _, _)) {
         return Some((
@@ -1155,6 +1185,13 @@ fn classify_instruction(
             CapabilitySet::singleton(Capability::Panic)
                 .union(CapabilitySet::singleton(Capability::Alloc)),
             DirectCapabilitySource::ExclusiveSliceWrite,
+        ));
+    }
+    if matches!(instruction, TirInstr::Load(_, slot) if allocating_whole_place_slots.contains(slot))
+    {
+        return Some((
+            CapabilitySet::singleton(Capability::Alloc),
+            DirectCapabilitySource::WholePlaceRead,
         ));
     }
     let (capability, source) = match instruction {

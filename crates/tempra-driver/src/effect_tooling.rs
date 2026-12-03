@@ -88,6 +88,8 @@ pub enum EffectDirectOriginKind {
     DynamicIndexGet,
     /// Exclusive slice element write, including possible COW allocation.
     ExclusiveSliceWrite,
+    /// Potentially allocating extraction from an incoming whole-place loan.
+    WholePlaceRead,
     /// A slice operation.
     Slice,
     /// String byte-view materialization.
@@ -325,6 +327,7 @@ fn project_witness(
         DirectCapabilitySource::ExclusiveSliceWrite => {
             (EffectDirectOriginKind::ExclusiveSliceWrite, None)
         }
+        DirectCapabilitySource::WholePlaceRead => (EffectDirectOriginKind::WholePlaceRead, None),
         DirectCapabilitySource::Slice => (EffectDirectOriginKind::Slice, None),
         DirectCapabilitySource::Bytes => (EffectDirectOriginKind::Bytes, None),
         DirectCapabilitySource::ArrayPush => (EffectDirectOriginKind::ArrayPush, None),

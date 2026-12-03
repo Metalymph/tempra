@@ -2167,3 +2167,20 @@ fn a4_1b2_tir_checks_even_unused_exclusive_aggregate_parameters() {
         assert_eq!(verify_module(&module.module).is_ok(), expected);
     }
 }
+
+#[test]
+fn a4_1b3_whole_place_parameter_requires_closed_nominal_layout() {
+    let mut module = ModuleBuilder::new();
+    let mut function = module.new_function("replace", TirType::Unit);
+    let block = function.new_block();
+    function.set_current_block(block);
+    function.add_inout_param(TirType::Struct("Point".into()));
+    function.build_ret(None).unwrap();
+    module.add_function(function.build());
+    assert!(verify_module(&module.module).is_err());
+    module
+        .module
+        .owned_struct_layouts
+        .insert("Point".into(), [("x".into(), TirType::Int64)].into());
+    assert!(verify_module(&module.module).is_ok());
+}

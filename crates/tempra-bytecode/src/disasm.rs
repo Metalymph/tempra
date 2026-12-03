@@ -58,6 +58,11 @@ pub fn disassemble_function(
             "  exclusive slice element: parameter {parameter}: {element:?}\n"
         ));
     }
+    for (parameter, shape) in &func.whole_place_contracts {
+        out.push_str(&format!(
+            "  whole-place contract: parameter {parameter}: {shape:?}\n"
+        ));
+    }
     if let Some(parameter) = func.return_borrow {
         out.push_str(&format!("  return borrow: parameter {parameter} (read)\n"));
     }

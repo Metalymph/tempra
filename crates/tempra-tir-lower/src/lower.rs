@@ -2825,6 +2825,13 @@ impl<'a> LowerContext<'a> {
             // Hidden capture parameters precede user-visible call arguments.
             for (name, _, tir_ty, hir_ty) in &ref_captures {
                 let exclusive = exclusive_capture == Some(true);
+                if exclusive
+                    && (*tir_ty == TirType::Unit || !child.register_owned_nominal_layouts(tir_ty))
+                {
+                    return Err(TirLowerError::UnsupportedType(
+                        "exclusive capture requires a certified owned type".into(),
+                    ));
+                }
                 let value = if exclusive {
                     child.builder.add_inout_param(tir_ty.clone())
                 } else {
@@ -3648,21 +3655,11 @@ impl<'a> LowerContext<'a> {
                                     self.locals.get(owner).cloned().ok_or_else(|| {
                                         TirLowerError::UnknownLocal(owner.clone(), c.span)
                                     })?;
-                                let scalar = |ty: &TirType| {
-                                    matches!(
-                                        ty,
-                                        TirType::Int64
-                                            | TirType::Bool
-                                            | TirType::UInt64
-                                            | TirType::UInt8
-                                            | TirType::Float64
-                                    )
-                                };
-                                let supported = scalar(&slot_type)
-                                    || matches!(&slot_type, TirType::Array(inner) if scalar(inner));
+                                let supported = slot_type != TirType::Unit
+                                    && self.register_owned_nominal_layouts(&slot_type);
                                 if !mutable || !supported {
                                     return Err(TirLowerError::UnsupportedExpr(
-                                        "VM inout calls require a mutable scalar or scalar array owner"
+                                        "VM inout calls require a mutable certified owned place"
                                             .into(),
                                         c.span,
                                     ));
@@ -4732,6 +4729,14 @@ fn lower_function_inner(
         let ty = resolve_hir_type(&p.ty, type_ctx, self_ty.as_ref(), &generic_subs)?;
         let tir_ty = map_type(&ty)?;
         ctx.require_owned_enum_layout(&tir_ty, p.span)?;
+        if p.is_inout
+            && !matches!(&tir_ty, TirType::Slice(_))
+            && (tir_ty == TirType::Unit || !ctx.register_owned_nominal_layouts(&tir_ty))
+        {
+            return Err(TirLowerError::UnsupportedType(
+                "whole-place inout requires a certified owned type".into(),
+            ));
+        }
         let val_id = if p.is_inout {
             ctx.builder.add_inout_param(tir_ty.clone())
         } else {

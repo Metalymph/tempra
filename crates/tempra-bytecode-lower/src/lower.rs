@@ -75,6 +75,7 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
         let mut bc_func = BytecodeFunction::new(tir_func.name.clone(), params, ret);
         bc_func.is_extern = tir_func.is_extern;
         bc_func.exclusive_slice_elements = map_exclusive_slice_elements(tir_func)?;
+        bc_func.whole_place_contracts = map_whole_place_contracts(tir_func)?;
         bc_func.return_borrow = tir_func
             .return_borrow
             .map(u32::try_from)
@@ -169,6 +170,7 @@ fn lower_function(
     let mut bc_func = BytecodeFunction::new(tir_func.name.clone(), params, ret);
     bc_func.is_extern = tir_func.is_extern;
     bc_func.exclusive_slice_elements = map_exclusive_slice_elements(tir_func)?;
+    bc_func.whole_place_contracts = map_whole_place_contracts(tir_func)?;
     bc_func.return_borrow = tir_func
         .return_borrow
         .map(u32::try_from)
@@ -1065,6 +1067,32 @@ fn map_exclusive_slice_elements(
         }
     }
     Ok(elements)
+}
+
+/// Preserve full contracts for erased, owned whole-place parameters.
+fn map_whole_place_contracts(
+    function: &TirFunction,
+) -> Result<
+    std::collections::BTreeMap<u32, tempra_bytecode::owned_layout::OwnedReadShape>,
+    BytecodeLowerError,
+> {
+    let mut contracts = std::collections::BTreeMap::new();
+    for (index, (_, ty)) in function.params.iter().enumerate() {
+        if function.inout_params.get(index).copied().unwrap_or(false)
+            && matches!(
+                ty,
+                TirType::Array(_)
+                    | TirType::Tuple(_)
+                    | TirType::Option(_)
+                    | TirType::Result(_, _)
+                    | TirType::Struct(_)
+                    | TirType::Enum(_)
+            )
+        {
+            contracts.insert(index as u32, map_owned_shape(ty)?);
+        }
+    }
+    Ok(contracts)
 }
 
 /// Map only previously interned callable signatures; never assign an ID here.

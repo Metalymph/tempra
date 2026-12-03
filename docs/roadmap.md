@@ -994,3 +994,15 @@ ownedness is checked at the new direct-call boundaries. Semantic revision
 reborrows from them, direct Unit elements, projected owners, the single-write
 restriction, HIR/VM parity, P0.7 and M5 remain open. This candidate requires
 executable validation and final review; it is not a formal proof.
+
+### A4.1b.3 — Whole-place owned contracts (candidate)
+
+Retain exact leaf types and independently serialized owned aggregate contracts
+for direct whole-place `inout` parameters. Check closed layouts in TIR and
+bytecode, reject reborrow shape changes, validate owner and replacement values
+at the VM boundary, and record allocation effects of materializing non-array
+owned bound values. Semantic revision 30; bytecode format 17; no new opcodes or
+dependencies. Whole-place aggregate slice/read subview generalization,
+projected owners, single-write relaxation, indirect/ordinary erased ABI
+certification, HIR/VM parity, P0.7 and M5 remain open. Executable validation and
+final review are required; this is not a formal proof.

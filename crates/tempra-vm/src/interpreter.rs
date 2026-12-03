@@ -425,6 +425,12 @@ impl<'a> Interpreter<'a> {
                             ));
                         }
                         self.ensure_no_live_read_loan((handle.owner_frame, handle.local_id.0))?;
+                        let func = &self.module.functions[frame_func_id.0 as usize];
+                        if !self.matches_whole_place(func, id.0 as usize, &val) {
+                            return Err(VmError::Message(
+                                "whole-place replacement violates type contract".into(),
+                            ));
+                        }
                         let owner = self
                             .call_stack
                             .iter_mut()
@@ -841,6 +847,19 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     captures.reverse();
+                    if exclusive {
+                        // The constructor establishes the hidden parameter's
+                        // contract before the closure can leave this frame's stack.
+                        let target = &self.module.functions[target_id.0 as usize];
+                        for (index, capture) in captures.iter().enumerate() {
+                            let VmValue::BorrowedLocal(handle) = capture else {
+                                return Err(VmError::Message(
+                                    "missing exclusive capture handle".into(),
+                                ));
+                            };
+                            self.validate_whole_place(target, index, *handle)?;
+                        }
+                    }
                     self.push(VmValue::Closure(VmClosure {
                         function_id: target_id,
                         signature_id,
@@ -978,6 +997,13 @@ impl<'a> Interpreter<'a> {
                         return Err(VmError::Message(
                             "closure access/signature contract mismatch".into(),
                         ));
+                    }
+                    for (index, capture) in closure.captures.iter().enumerate() {
+                        if let VmValue::BorrowedLocal(handle) = capture {
+                            if handle.mutable {
+                                self.validate_whole_place(target, index, *handle)?;
+                            }
+                        }
                     }
                     let mut locals = vec![None; local_count];
                     // Captured parameters are hidden, ordered before the
@@ -1121,6 +1147,13 @@ impl<'a> Interpreter<'a> {
                                             }
                                             handle.element = Some((target_id, i as u32));
                                         }
+                                    }
+                                    if handle.range.is_none() {
+                                        self.validate_whole_place(
+                                            target_func,
+                                            i as usize,
+                                            *handle,
+                                        )?;
                                     }
                                     if handle.owner_frame == caller_token {
                                         acquired_loans.push(key);
@@ -1842,6 +1875,64 @@ impl<'a> Interpreter<'a> {
         // Also validates the active exclusive key, original owner and value.
         self.slice_owner(*handle)?;
         Ok(*handle)
+    }
+
+    /// Check whole-place values against the verified parameter's exact leaf or owned shape.
+    fn matches_whole_place(
+        &self,
+        func: &tempra_bytecode::function::BytecodeFunction,
+        index: usize,
+        value: &VmValue,
+    ) -> bool {
+        if let Some(shape) = func.whole_place_contracts.get(&(index as u32)) {
+            return matches_owned_shape(
+                value,
+                shape,
+                &self.module.owned_struct_layouts,
+                &self.module.owned_enum_layouts,
+                0,
+            );
+        }
+        matches!(
+            (func.params.get(index), value),
+            (Some(BytecodeType::Bool), VmValue::Bool(_))
+                | (Some(BytecodeType::Int64), VmValue::Int64(_))
+                | (Some(BytecodeType::UInt64), VmValue::UInt64(_))
+                | (Some(BytecodeType::UInt8), VmValue::UInt8(_))
+                | (Some(BytecodeType::Float64), VmValue::Float64(_))
+                | (Some(BytecodeType::String), VmValue::String(_))
+        )
+    }
+
+    fn validate_whole_place(
+        &self,
+        func: &tempra_bytecode::function::BytecodeFunction,
+        index: usize,
+        handle: VmBorrow,
+    ) -> Result<(), VmError> {
+        let owner = self
+            .call_stack
+            .iter()
+            .find(|frame| frame.token == handle.owner_frame)
+            .ok_or_else(|| VmError::Message("whole-place owner is no longer alive".into()))?;
+        let value = owner
+            .locals
+            .get(handle.local_id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
+        if matches!(
+            func.whole_place_contracts.get(&(index as u32)),
+            Some(OwnedReadShape::Array(_))
+        ) && !matches!(value, VmValue::Array(_))
+        {
+            return Err(VmError::ExpectedArrayOrSlice);
+        }
+        if !self.matches_whole_place(func, index, value) {
+            return Err(VmError::Message(
+                "whole-place owner violates type contract".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn exclusive_element_shape(&self, key: Option<(FunctionId, u32)>) -> Option<&OwnedReadShape> {

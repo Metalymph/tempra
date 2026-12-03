@@ -414,3 +414,21 @@ aggregate reborrows, projected owners, borrowed/callable elements, recursive
 layouts, and exact erased ordinary ABI identity remain outside this gate.
 The existing single-write restriction remains in force. HIR/VM parity is
 not certified. Semantic revision 29; bytecode format 16, opcodes unchanged.
+
+### A4.1b.3 — Whole-place owned contracts (candidate)
+
+Direct `inout` of a mutable whole place may use a complete owned leaf or
+structural/nominal aggregate. TIR validates the full parameter type even if
+unused; erased whole-place contracts survive lowering independently of the
+exclusive slice table. The VM checks actual values at call entry (including
+existing hidden exclusive captures on creation and invocation) and before replacement. The
+verifier compares complete erased contracts on direct reborrow. Loads from
+String, tuple, Option, Result and nominal bound places conservatively require
+Alloc (`whole_place_read`); array handles retain their Rc without copying the
+buffer. Validation traverses actual owned values and does not clone them.
+
+This increment keeps the existing restriction on aggregate slice reborrows from
+whole-place aliases and read subviews of non-scalar arrays, mixed non-scalar
+whole-place/exclusive-slice signatures, projected owners, and single-write
+owners. Ordinary erased ABI identity, generalized closure contracts, full
+HIR/VM parity and the ownership certification gate are not established.

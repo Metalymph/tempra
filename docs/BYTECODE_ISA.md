@@ -440,3 +440,21 @@ and both the existing and replacement element before mutation. An ordinary
 value; exact ordinary aggregate ABI identity is not yet certified. Owned
 shape checking is bounded by the existing depth limit. Read-loan extraction
 of erased structural values now uses that same depth bound.
+
+### A4.1b.3 — Whole-place contracts (candidate)
+
+Format 17 adds a second canonical `u32` count and sorted `(u32 parameter,
+OwnedReadShape)` entries after the exclusive slice element table, before the
+return type. This table is required exactly for `Any` parameters marked
+`inout`; other parameters must not have entries. Scalar and String whole-place
+loans retain their exact stack type. Duplicate entries, excess counts and
+unclosed owned nominal layouts are rejected. Format 16 is not decoded as 17.
+
+The verifier compares exact whole-place parameter contracts on direct reborrow,
+including structurally empty values. It also checks leaf slice reborrows against
+the enclosing array contract. The VM checks actual owner values at entry and
+replacement values before writes through whole-place aliases. Hidden exclusive
+captures are checked at closure construction and invocation; capturing an
+incoming exclusive parameter remains prohibited. Existing frame,
+single-write, provenance and indirect callable restrictions remain. The 65
+opcodes and their encodings are unchanged.

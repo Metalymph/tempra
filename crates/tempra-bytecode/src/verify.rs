@@ -158,6 +158,7 @@ pub fn verify_function_direct(
             "extern inout calls require a separate trusted ABI".into(),
         ));
     }
+    verify_whole_place_contracts(module, func)?;
     verify_exclusive_slice_layout(module, func)?;
     verify_read_return_layout(func)?;
     if !func.code.is_empty()
@@ -1720,6 +1721,39 @@ fn proves_nonescaping_callback_parameter(
     checked(module, target_id, parameter, visiting).is_ok()
 }
 
+/// Erased whole-place parameters must carry a closed owned shape. Leaf
+/// types already have exact stack types; slice descriptors use their own map.
+fn verify_whole_place_contracts(
+    module: &BytecodeModule,
+    func: &BytecodeFunction,
+) -> Result<(), BytecodeVerifyError> {
+    if func.whole_place_contracts.iter().any(|(index, shape)| {
+        func.params.get(*index as usize) != Some(&BytecodeType::Any)
+            || func.inout_params.get(*index as usize) != Some(&true)
+            || shape.exclusive_element_type() != Some(BytecodeType::Any)
+            || !crate::owned_layout::validate_owned_shape(
+                shape,
+                &module.owned_struct_layouts,
+                &module.owned_enum_layouts,
+            )
+    }) || func.params.iter().enumerate().any(|(index, ty)| {
+        func.inout_params[index]
+            && ((func.code.is_empty() && *ty != BytecodeType::ExclusiveSlice)
+                || match ty {
+                    BytecodeType::Any => !func.whole_place_contracts.contains_key(&(index as u32)),
+                    BytecodeType::Unit | BytecodeType::ReadSlice | BytecodeType::Callable(_) => {
+                        true
+                    }
+                    _ => false,
+                })
+    }) {
+        return Err(BytecodeVerifyError::Unsupported(
+            "invalid whole-place inout contract".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Incoming exclusive slices are not ordinary local values. Only the dedicated
 /// opcodes may name their parameter slots, even in unreachable instructions.
 fn verify_exclusive_slice_layout(
@@ -2053,6 +2087,15 @@ fn verify_borrowed_frame_contract(
             }
             BytecodeInstr::BorrowReadArray(source) => {
                 let index = source.0 as usize;
+                if func.inout_params.get(index) == Some(&true)
+                    && !matches!(func.whole_place_contracts.get(&source.0),
+                        Some(crate::owned_layout::OwnedReadShape::Array(inner)) if matches!(inner.exclusive_element_type(),
+                            Some(BytecodeType::Bool | BytecodeType::Int64 | BytecodeType::UInt64 | BytecodeType::UInt8 | BytecodeType::Float64)))
+                {
+                    return Err(BytecodeVerifyError::Unsupported(
+                        "read reborrow requires a certified scalar array".into(),
+                    ));
+                }
                 if !state.initialized[index]
                     || state.locals[index] != BorrowProvenance::Plain
                     || pending_exclusive(&state.stack, source)
@@ -2312,8 +2355,19 @@ fn verify_borrowed_frame_contract(
                     let exclusive = target.inout_params.get(index).copied().unwrap_or(false);
                     let argument = state.stack.pop();
                     match (exclusive, argument) {
-                        (true, Some(BorrowProvenance::ExclusiveHandle(_)))
-                            if target.params[index] != BytecodeType::ExclusiveSlice => {}
+                        (true, Some(BorrowProvenance::ExclusiveHandle(source)))
+                            if target.params[index] != BytecodeType::ExclusiveSlice =>
+                        {
+                            if func.locals.get(source.0 as usize) != target.params.get(index)
+                                || (func.inout_params.get(source.0 as usize) == Some(&true)
+                                    && func.whole_place_contracts.get(&source.0)
+                                        != target.whole_place_contracts.get(&(index as u32)))
+                            {
+                                return Err(BytecodeVerifyError::Unsupported(
+                                    "whole-place reborrow changes type contract".into(),
+                                ));
+                            }
+                        }
                         (true, Some(BorrowProvenance::ExclusiveSliceHandle(source)))
                             if target.params[index] == BytecodeType::ExclusiveSlice =>
                         {
@@ -2324,13 +2378,27 @@ fn verify_borrowed_frame_contract(
                                         "exclusive slice reborrow changes element contract".into(),
                                     ));
                                 }
-                            } else if func.inout_params.get(source.0 as usize) == Some(&true)
-                                && expected.and_then(|shape| shape.exclusive_element_type())
+                            } else if func.inout_params.get(source.0 as usize) == Some(&true) {
+                                let Some(crate::owned_layout::OwnedReadShape::Array(inner)) =
+                                    func.whole_place_contracts.get(&source.0)
+                                else {
+                                    return Err(BytecodeVerifyError::Unsupported(
+                                        "slice reborrow requires a certified whole array".into(),
+                                    ));
+                                };
+                                if expected.and_then(|shape| shape.exclusive_element_type())
                                     == Some(BytecodeType::Any)
-                            {
-                                return Err(BytecodeVerifyError::Unsupported(
-                                    "aggregate slice reborrow from whole-place inout is not certified".into(),
-                                ));
+                                {
+                                    return Err(BytecodeVerifyError::Unsupported(
+                                        "aggregate slice reborrow from whole-place inout is not certified".into(),
+                                    ));
+                                }
+                                if expected != Some(inner.as_ref()) {
+                                    return Err(BytecodeVerifyError::Unsupported(
+                                        "slice reborrow changes whole-array element contract"
+                                            .into(),
+                                    ));
+                                }
                             }
                         }
                         (false, Some(BorrowProvenance::Plain)) => {}

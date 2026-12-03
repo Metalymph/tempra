@@ -80,6 +80,9 @@ pub struct BytecodeFunction {
     pub inout_params: Vec<bool>,
     /// Exact element type for every exclusive slice parameter (and no other parameter).
     pub exclusive_slice_elements: BTreeMap<u32, OwnedReadShape>,
+    /// Exact owned type for each erased (Any) whole-place inout parameter.
+    /// Leaf parameters retain their exact BytecodeType instead.
+    pub whole_place_contracts: BTreeMap<u32, OwnedReadShape>,
     /// Runtime parameter supplying a verified read-only slice return.
     pub return_borrow: Option<u32>,
     pub ret: BytecodeType,
@@ -97,6 +100,7 @@ impl BytecodeFunction {
             params,
             inout_params,
             exclusive_slice_elements: BTreeMap::new(),
+            whole_place_contracts: BTreeMap::new(),
             return_borrow: None,
             ret,
             is_extern: false,

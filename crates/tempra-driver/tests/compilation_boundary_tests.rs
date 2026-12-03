@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-29");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-30");
 
 struct CacheGuard {
     path: PathBuf,
@@ -1074,7 +1074,7 @@ fn a4_1b1_string_exclusive_contract_survives_artifact_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 16);
+    assert_eq!(decoded.header.format_version, 17);
     let replace = decoded
         .module
         .functions
@@ -1132,7 +1132,7 @@ fn a4_1b2_aggregate_exclusive_contract_survives_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 16);
+    assert_eq!(decoded.header.format_version, 17);
     let exchange = decoded
         .module
         .functions
@@ -1163,4 +1163,62 @@ fn a4_1b2_aggregate_extraction_retains_conservative_alloc_effect() {
         matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
         "{error:?}"
     );
+}
+
+#[test]
+fn a4_1b3_whole_array_roundtrip_retains_contract() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let source = r#"
+        fn exchange(inout data: Array(Int), replacement: Array(Int)) -> Array(Int) {
+            let old = data
+            data = replacement
+            return old
+        }
+        fn main() -> Int {
+            var data = [42]
+            let replacement = [7]
+            let old = exchange(inout data, replacement)
+            return old[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 17);
+    let exchange = decoded
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name == "exchange")
+        .unwrap();
+    assert_eq!(
+        exchange.whole_place_contracts.get(&0),
+        Some(&Shape::Array(Box::new(Shape::Int64)))
+    );
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1b3_whole_string_extraction_has_alloc_effect() {
+    let denied = r#"
+        @deny(alloc)
+        fn read(inout data: String) -> String { return data }
+        fn main() -> Int { 0 }
+    "#;
+    let error = compile_source(denied)
+        .err()
+        .expect("whole String extraction may allocate");
+    assert!(
+        matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{error:?}"
+    );
+    let allowed = r#"
+        @deny(alloc)
+        fn read(inout data: Int) -> Int { return data }
+        fn main() -> Int { 0 }
+    "#;
+    compile_source(allowed).unwrap();
 }

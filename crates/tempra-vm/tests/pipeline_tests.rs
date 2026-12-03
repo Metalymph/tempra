@@ -1585,3 +1585,113 @@ fn a4_1b2_concrete_enum_exchange() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1b3_whole_string_exchange_and_forward() {
+    let source = r#"
+        fn exchange(inout data: String, replacement: String) -> String {
+            let old = data
+            data = replacement
+            return old
+        }
+        fn forward(inout data: String, replacement: String) -> String {
+            return exchange(inout data, replacement)
+        }
+        fn main() -> String {
+            var data = "old"
+            let before = data
+            let old = forward(inout data, "new")
+            if data == "new" && before == "old" { return old }
+            return "unexpected"
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::String("old".into())
+    );
+}
+
+#[test]
+fn a4_1b3_whole_nested_array_exchange_preserves_snapshots() {
+    let source = r#"
+        fn exchange(inout data: Array(Array(Int)), replacement: Array(Array(Int))) -> Array(Array(Int)) {
+            let old = data
+            data = replacement
+            return old
+        }
+        fn forward(inout data: Array(Array(Int)), replacement: Array(Array(Int))) -> Array(Array(Int)) {
+            return exchange(inout data, replacement)
+        }
+        fn main() -> Int {
+            var data: Array(Array(Int)) = [[20, 22]]
+            let before = data
+            let replacement: Array(Array(Int)) = [[7, 8]]
+            let old = forward(inout data, replacement)
+            if data[0][0] == 7 && before[0][0] == 20 { return old[0][0] + old[0][1] }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1b3_whole_tuple_exchange() {
+    let source = r#"
+        fn exchange(inout data: (Int, String), replacement: (Int, String)) -> (Int, String) {
+            let old = data
+            data = replacement
+            return old
+        }
+        fn main() -> (Int, String) {
+            var data: (Int, String) = (42, "old")
+            let replacement: (Int, String) = (0, "new")
+            return exchange(inout data, replacement)
+        }
+    "#;
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::Tuple(vec![VmValue::Int64(42), VmValue::String("old".into())])
+    );
+}
+
+#[test]
+fn a4_1b3_whole_generic_nominal_exchange() {
+    let source = r#"
+        struct Box(type T) { value: T }
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn exchange(inout data: Box(Choice(Int)), replacement: Box(Choice(Int))) -> Box(Choice(Int)) {
+            let old = data
+            data = replacement
+            return old
+        }
+        fn main() -> Int {
+            let choice: Choice(Int) = Stored(42)
+            let empty: Choice(Int) = Vacant
+            var data = Box(Choice(Int)) { value: choice }
+            let replacement = Box(Choice(Int)) { value: empty }
+            let old = exchange(inout data, replacement)
+            match old.value { Stored(value) => value, Vacant => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1b3_whole_option_exchange() {
+    let source = r#"
+        fn exchange(inout data: Int?, replacement: Int?) -> Int? {
+            let old = data
+            data = replacement
+            return old
+        }
+        fn main() -> Int {
+            var data: Int? = Some(42)
+            let replacement: Int? = Some(7)
+            let old = exchange(inout data, replacement)
+            let current = match data { Some(value) => value, None => 0 }
+            if current != 7 { return 0 }
+            match old { Some(value) => value, None => 0 }
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

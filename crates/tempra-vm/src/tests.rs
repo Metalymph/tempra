@@ -587,6 +587,7 @@ fn opcode_ids_are_unique_and_within_bounds() {
         BytecodeInstr::InoutSliceLen(LocalId(0)),
         BytecodeInstr::ReadInoutSlice(LocalId(0)),
         BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::ProjectReadIndexArray(tempra_bytecode::constant::ConstId(0)),
         BytecodeInstr::BorrowReadFieldArray(
             LocalId(0),
             tempra_bytecode::constant::ConstId(0),
@@ -1668,6 +1669,7 @@ fn a3_2b1_vm_rejects_forged_host_read_loan() {
         range: Some((0, 1)),
         element: None,
         field: None,
+        indexed: None,
     });
     let error = run_function(&module, "observe", vec![forged]).unwrap_err();
     assert!(error
@@ -1838,6 +1840,7 @@ fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
         range: None,
         element: None,
         field: None,
+        indexed: None,
     });
     for value in [
         legacy_slice.clone(),
@@ -2551,5 +2554,67 @@ fn a4_1c2a_nested_erased_root_rejects_incorrect_intermediate_nominal_type() {
                 .contains("projected read owner violates nominal contract"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn a4_1c2b1_indexed_projection_checks_bounds_and_erased_selected_value() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    for name in ["Group", "Other"] {
+        module.owned_struct_layouts.insert(
+            name.into(),
+            [("items".into(), Shape::Array(Box::new(Shape::Int64)))].into(),
+        );
+    }
+    let suffix = module.add_constant(BytecodeConstant::FieldList(vec![
+        "Group".into(),
+        "items".into(),
+    ]));
+    let mut function = BytecodeFunction::new(
+        "read".into(),
+        vec![BytecodeType::Any, BytecodeType::Int64],
+        BytecodeType::Int64,
+    );
+    function.locals = vec![BytecodeType::Any, BytecodeType::Int64, BytecodeType::Any];
+    function.max_stack = 2;
+    function.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::BorrowReadArray(LocalId(2)),
+        BytecodeInstr::LoadLocal(LocalId(1)),
+        BytecodeInstr::ProjectReadIndexArray(suffix),
+        BytecodeInstr::Len,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(function);
+    let root = |name: &str, values: Vec<VmValue>| {
+        VmValue::Array(std::rc::Rc::new(vec![VmValue::Struct {
+            name: name.into(),
+            fields: vec![("items".into(), VmValue::Array(std::rc::Rc::new(values)))],
+        }]))
+    };
+    assert_eq!(
+        run_function(
+            &module,
+            "read",
+            vec![root("Group", vec![VmValue::Int64(42)]), VmValue::Int64(0)]
+        )
+        .unwrap(),
+        VmValue::Int64(1)
+    );
+    for index in [-1, 1] {
+        assert!(run_function(
+            &module,
+            "read",
+            vec![root("Group", vec![]), VmValue::Int64(index)]
+        )
+        .is_err());
+    }
+    for invalid in [
+        root("Other", vec![]),
+        root("Group", vec![VmValue::Bool(true)]),
+    ] {
+        assert!(run_function(&module, "read", vec![invalid, VmValue::Int64(0)]).is_err());
     }
 }

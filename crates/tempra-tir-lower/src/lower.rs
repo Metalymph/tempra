@@ -508,6 +508,83 @@ impl<'a> LowerContext<'a> {
         }
     }
 
+    /// Lower one indexed array projection, with optional static fields on
+    /// either side. Acquire the prefix before evaluating the index and bounds.
+    fn lower_single_index_read_projection(
+        &mut self,
+        object: &HirExpression,
+        element: &Type,
+    ) -> Result<Option<TirValueId>, TirLowerError> {
+        let mut current = object;
+        let mut suffix = Vec::new();
+        while let HirExpression::Member(member) = current {
+            suffix.push(member.field.clone());
+            current = member.object.as_ref();
+        }
+        let HirExpression::Index(indexed) = current else {
+            return Ok(None);
+        };
+        suffix.reverse();
+        let mut current = indexed.object.as_ref();
+        let mut prefix = Vec::new();
+        while let HirExpression::Member(member) = current {
+            prefix.push(member.field.clone());
+            current = member.object.as_ref();
+        }
+        prefix.reverse();
+        let HirExpression::Name(_, root) = current else {
+            return Ok(None);
+        };
+        let Some((slot, root_ty, _)) = self.locals.get(root).cloned() else {
+            return Ok(None);
+        };
+        if prefix.len() + suffix.len() + 1 >= 64
+            || self
+                .builder
+                .func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
+                .any(|i| matches!(i, TirInstr::BindInout(bound, _) if *bound == slot))
+        {
+            return Ok(None);
+        }
+        let Type::Array(selected) = self.infer_expr_type(&indexed.object)? else {
+            return Ok(None);
+        };
+        let selected = map_type(&selected)?;
+        let element = map_type(element)?;
+        if map_type(&self.infer_expr_type(&indexed.index)?)? != TirType::Int64 {
+            return Ok(None);
+        }
+        if suffix.is_empty() {
+            if selected != TirType::Array(Box::new(element.clone())) {
+                return Ok(None);
+            }
+        } else if let TirType::Struct(name) = &selected {
+            suffix.insert(0, name.clone());
+        } else {
+            return Ok(None);
+        }
+        if !self.register_owned_nominal_layouts(&root_ty) {
+            return Ok(None);
+        }
+        let parent = match (&root_ty, prefix.is_empty()) {
+            (TirType::Array(inner), true) if inner.as_ref() == &selected => {
+                self.builder.build_borrow_read_array(slot)?
+            }
+            (TirType::Struct(name), false) => {
+                self.builder
+                    .build_borrow_read_field_path(slot, name.clone(), prefix, selected)?
+            }
+            _ => return Ok(None),
+        };
+        let index = self.lower_expression(&indexed.index)?;
+        Ok(Some(self.builder.build_project_read_index_array(
+            parent, index, suffix, element,
+        )?))
+    }
+
     fn exclusive_slice_parameter(&self, expr: &HirExpression) -> Option<usize> {
         let HirExpression::Name(_, name) = expr else {
             return None;
@@ -3891,6 +3968,14 @@ impl<'a> LowerContext<'a> {
                 } else if let Some((slot, owner, field, element)) = projected {
                     self.builder
                         .build_borrow_read_field_path(slot, owner, field, element)?
+                } else if let Type::Array(element) = &obj_ty {
+                    if let Some(projected) =
+                        self.lower_single_index_read_projection(&s.object, element)?
+                    {
+                        projected
+                    } else {
+                        self.lower_expression(&s.object)?
+                    }
                 } else {
                     self.lower_expression(&s.object)?
                 };

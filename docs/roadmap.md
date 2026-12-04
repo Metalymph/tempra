@@ -1030,3 +1030,15 @@ Dynamic indices (A4.1c.2b), exclusive projected owners, temporary roots,
 whole-place inout projections, structural disjointness, legacy slice removal,
 HIR/VM parity, P0.7 and M5 remain open. Executable validation and final review
 are required; this is not a formal proof.
+
+### A4.1c.2b.1 — Single indexed read projection (candidate)
+
+Certify one signed dynamic index surrounded by optional static nominal field
+chains on a local owned root. Acquire the prefix before index evaluation,
+retain the absolute index and suffix in the Copy non-owning descriptor, and
+preserve whole-root liveness and direct read-return provenance. Semantic
+revision 33, format 20, opcode 66 added (67 total), no new dependencies.
+Multiple dynamic indices (A4.1c.2b.2), exclusive projected owners, temporary
+roots, whole-place inout projections, structural disjointness, legacy slice
+removal, single-write relaxation, HIR/VM parity, P0.7 and M5 remain open.
+Executable validation and final review are required; this is not a proof.

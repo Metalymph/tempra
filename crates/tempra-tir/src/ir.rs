@@ -229,6 +229,9 @@ pub enum TirInstr {
     /// Read loan of an array reached through a nonempty static field path of a certified, frame-owned struct.
     /// The last operand is the claimed element type, independently verified.
     BorrowReadFieldArray(TirValueId, TirSlotId, String, Vec<String>, TirType),
+    /// Select an array inside a local frame read loan by one checked index.
+    /// A nonempty suffix starts with the selected nominal type, then fields.
+    ProjectReadIndexArray(TirValueId, TirValueId, TirValueId, Vec<String>, TirType),
     Store(TirSlotId, TirValueId),
 
     Call(TirValueId, TirFunctionId, Vec<TirValueId>),

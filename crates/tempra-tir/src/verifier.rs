@@ -538,6 +538,43 @@ fn verify_function_inner(
                         valid.then(|| TirType::Slice(Box::new(element.clone()))),
                     );
                 }
+                TirInstr::ProjectReadIndexArray(res, parent, index, suffix, element) => {
+                    let selected = match value_types.get(parent) {
+                        Some(Some(TirType::Slice(inner))) => Some(inner.as_ref()),
+                        _ => None,
+                    };
+                    let projected = match (suffix.as_slice(), selected) {
+                        ([], Some(ty)) => Some(ty),
+                        ([owner, path @ ..], Some(ty @ TirType::Struct(name)))
+                            if owner == name && !path.is_empty() && path.len() < 64 =>
+                        {
+                            path.iter().try_fold(ty, |ty, field| match ty {
+                                TirType::Struct(owner) if !field.is_empty() => {
+                                    owned_struct_layouts.get(owner)?.get(field)
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let valid = value_types.get(index) == Some(&Some(TirType::Int64))
+                        && projected == Some(&TirType::Array(Box::new(element.clone())))
+                        && selected.is_some_and(|ty| {
+                            ty.is_owned_read_element_with_nominal_layouts(
+                                owned_struct_layouts,
+                                owned_enum_layouts,
+                            )
+                        });
+                    if !valid {
+                        errors.push(VerifierError::GenericError(
+                            "invalid indexed read projection contract".into(),
+                        ));
+                    }
+                    value_types.insert(
+                        *res,
+                        valid.then(|| TirType::Slice(Box::new(element.clone()))),
+                    );
+                }
                 TirInstr::ReadInoutSlice(res, parameter, start, end) => {
                     let element = exclusive_slice_element(func, *parameter);
                     if element.is_none()
@@ -1188,6 +1225,7 @@ fn verify_read_return_provenance(
                 | TirInstr::BorrowInout(v, _)
                 | TirInstr::BorrowReadArray(v, _)
                 | TirInstr::BorrowReadFieldArray(v, _, _, _, _)
+                | TirInstr::ProjectReadIndexArray(v, _, _, _, _)
                 | TirInstr::BorrowSliceInout(v, _, _, _)
                 | TirInstr::InoutSliceGet(v, _, _)
                 | TirInstr::InoutSliceLen(v, _)
@@ -1251,6 +1289,7 @@ fn verify_read_return_provenance(
 struct TirReadOrigin {
     read: HashSet<TirSliceSource>,
     exclusive: HashSet<TirSliceSource>,
+    indexed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1274,6 +1313,7 @@ fn read_value_def(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::ReadInoutSlice(v, _, _, _)
         | TirInstr::BorrowReadArray(v, _)
         | TirInstr::BorrowReadFieldArray(v, _, _, _, _)
+        | TirInstr::ProjectReadIndexArray(v, _, _, _, _)
         | TirInstr::InoutSliceGet(v, _, _)
         | TirInstr::InoutSliceLen(v, _)
         | TirInstr::Call(v, _, _)
@@ -1341,6 +1381,7 @@ fn read_value_used(instr: &TirInstr, value: TirValueId) -> bool {
         | TirInstr::And(_, a, b)
         | TirInstr::Or(_, a, b)
         | TirInstr::GetIndex(_, a, b)
+        | TirInstr::ProjectReadIndexArray(_, a, b, _, _)
         | TirInstr::ArrayPush(_, a, b)
         | TirInstr::BorrowSliceInout(_, _, a, b)
         | TirInstr::ReadInoutSlice(_, _, a, b)
@@ -1447,7 +1488,8 @@ fn verify_tir_frame_read_loans(
         .any(|instr| match instr {
             TirInstr::ReadInoutSlice(_, _, _, _)
             | TirInstr::BorrowReadArray(_, _)
-            | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => true,
+            | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => true,
             TirInstr::Call(_, target, _) => functions.get(target).is_some_and(|target| {
                 target
                     .return_borrow
@@ -1484,6 +1526,8 @@ fn verify_tir_frame_read_loans(
         for (key, value) in new {
             let entry = old.entry(*key).or_default();
             let before = entry.read.len() + entry.exclusive.len();
+            changed |= value.indexed && !entry.indexed;
+            entry.indexed |= value.indexed;
             entry.read.extend(value.read.iter().copied());
             entry.exclusive.extend(value.exclusive.iter().copied());
             changed |= before != entry.read.len() + entry.exclusive.len();
@@ -1509,6 +1553,7 @@ fn verify_tir_frame_read_loans(
                 TirReadOrigin {
                     read: HashSet::from([TirSliceSource::Parameter(index)]),
                     exclusive: HashSet::new(),
+                    indexed: false,
                 },
             );
         }
@@ -1627,6 +1672,25 @@ fn verify_tir_frame_read_loans(
                 TirInstr::ReadInoutSlice(_, parameter, _, _) => {
                     result.read.insert(TirSliceSource::Parameter(*parameter));
                 }
+                TirInstr::ProjectReadIndexArray(_, parent, index, _, _) => {
+                    let origin = state.values.get(parent).ok_or_else(unsupported)?;
+                    if origin.indexed
+                        || origin.read.is_empty()
+                        || !origin.exclusive.is_empty()
+                        || origin.read.iter().any(|source| {
+                            !matches!(source,
+                            TirSliceSource::Owner(slot) if !bound_slots.contains(slot))
+                        })
+                        || state
+                            .values
+                            .get(index)
+                            .is_some_and(|o| !o.read.is_empty() || !o.exclusive.is_empty())
+                    {
+                        return Err(unsupported());
+                    }
+                    result.read = origin.read.clone();
+                    result.indexed = true;
+                }
                 TirInstr::Slice(_, object, start, end) => {
                     if [start, end]
                         .iter()
@@ -1636,6 +1700,7 @@ fn verify_tir_frame_read_loans(
                     }
                     if let Some(origin) = state.values.get(object) {
                         result.read = origin.read.clone();
+                        result.indexed = origin.indexed;
                     }
                 }
                 TirInstr::Call(_, target, args) => {
@@ -1667,6 +1732,7 @@ fn verify_tir_frame_read_loans(
                     {
                         result.read.extend(source.read.iter().copied());
                         result.read.extend(source.exclusive.iter().copied());
+                        result.indexed = source.indexed;
                     }
                 }
                 TirInstr::MakeClosureRef(_, _, slots) | TirInstr::MakeClosureInout(_, _, slots) => {
@@ -1958,6 +2024,7 @@ fn verify_exclusive_call_borrows(
                 TirInstr::Set(_, obj, _, value)
                 | TirInstr::ArrayPush(_, obj, value)
                 | TirInstr::GetIndex(_, obj, value)
+                | TirInstr::ProjectReadIndexArray(_, obj, value, _, _)
                 | TirInstr::Add(_, obj, value)
                 | TirInstr::Sub(_, obj, value)
                 | TirInstr::Mul(_, obj, value)
@@ -2317,6 +2384,7 @@ fn instruction_escapes_borrowed_closure(
         TirInstr::Unwrap(_, object, _, _) => contains(object),
         TirInstr::Set(_, object, _, value)
         | TirInstr::GetIndex(_, object, value)
+        | TirInstr::ProjectReadIndexArray(_, object, value, _, _)
         | TirInstr::ArrayPush(_, object, value)
         | TirInstr::Add(_, object, value)
         | TirInstr::Sub(_, object, value)

@@ -162,6 +162,20 @@ pub fn verify_function_direct(
     verify_exclusive_slice_layout(module, func)?;
     verify_read_return_layout(func)?;
     for instr in &func.code {
+        if let BytecodeInstr::ProjectReadIndexArray(suffix) = *instr {
+            if module
+                .constants
+                .get(suffix.0 as usize)
+                .and_then(|c| {
+                    crate::owned_layout::indexed_projection_suffix(c, &module.owned_struct_layouts)
+                })
+                .is_none()
+            {
+                return Err(BytecodeVerifyError::Unsupported(
+                    "invalid indexed projection suffix".into(),
+                ));
+            }
+        }
         if let BytecodeInstr::BorrowReadFieldArray(local, owner, field) = *instr {
             let string = |id: ConstId| match module.constants.get(id.0 as usize) {
                 Some(crate::constant::BytecodeConstant::String(value)) => Ok(value.as_str()),
@@ -760,6 +774,23 @@ pub fn verify_function_direct(
                     state.pop_ty()?; // pop object
                     state.stack.push(BytecodeType::Any);
                 }
+                BytecodeInstr::ProjectReadIndexArray(_) => {
+                    let found = state.pop_ty()?;
+                    if !matches!(found, BytecodeType::Int64 | BytecodeType::Any) {
+                        return Err(BytecodeVerifyError::StackTypeMismatch {
+                            expected: BytecodeType::Int64,
+                            found,
+                        });
+                    }
+                    let found = state.pop_ty()?;
+                    if found != BytecodeType::ReadSlice {
+                        return Err(BytecodeVerifyError::StackTypeMismatch {
+                            expected: BytecodeType::ReadSlice,
+                            found,
+                        });
+                    }
+                    state.stack.push(BytecodeType::ReadSlice);
+                }
                 BytecodeInstr::Slice => {
                     for _ in 0..2 {
                         let found = state.pop_ty()?;
@@ -1012,6 +1043,7 @@ enum FrameReadSource {
 struct FrameReadOrigin {
     read: HashSet<FrameReadSource>,
     exclusive: HashSet<FrameReadSource>,
+    indexed: bool,
 }
 
 fn verify_frame_read_loans(
@@ -1028,7 +1060,8 @@ fn verify_frame_read_loans(
         && !func.code.iter().any(|instr| match instr {
             BytecodeInstr::ReadInoutSlice(_)
             | BytecodeInstr::BorrowReadArray(_)
-            | BytecodeInstr::BorrowReadFieldArray(_, _, _) => true,
+            | BytecodeInstr::BorrowReadFieldArray(_, _, _)
+            | BytecodeInstr::ProjectReadIndexArray(_) => true,
             BytecodeInstr::Call(target, _) => module
                 .functions
                 .get(target.0 as usize)
@@ -1070,6 +1103,7 @@ fn verify_frame_read_loans(
                     FrameReadOrigin {
                         read: HashSet::from([FrameReadSource::Parameter(id)]),
                         exclusive: HashSet::new(),
+                        indexed: false,
                     },
                 ))
             })
@@ -1183,11 +1217,24 @@ fn verify_frame_read_loans(
             BytecodeInstr::ReadInoutSlice(id) => {
                 result.read.insert(FrameReadSource::Parameter(id));
             }
+            BytecodeInstr::ProjectReadIndexArray(_) => {
+                let parent = &args[0];
+                if parent.indexed || parent.read.is_empty() || !parent.exclusive.is_empty()
+                    || parent.read.iter().any(|origin| !matches!(origin,
+                        FrameReadSource::Owner(id) if func.inout_params.get(id.0 as usize) != Some(&true)))
+                    || !args[1].read.is_empty() || !args[1].exclusive.is_empty()
+                {
+                    return Err(unsupported());
+                }
+                result.read = parent.read.clone();
+                result.indexed = true;
+            }
             BytecodeInstr::Slice => {
                 if args[1..].iter().any(|arg| !arg.read.is_empty()) {
                     return Err(unsupported());
                 }
                 result.read = args[0].read.clone();
+                result.indexed = args[0].indexed;
             }
             BytecodeInstr::Call(target, _) => {
                 let target = &module.functions[target.0 as usize];
@@ -1208,6 +1255,7 @@ fn verify_frame_read_loans(
                     let source = args.get(index as usize).ok_or_else(unsupported)?;
                     result.read.extend(source.read.iter().copied());
                     result.read.extend(source.exclusive.iter().copied());
+                    result.indexed = source.indexed;
                 }
             }
             BytecodeInstr::GetIndex => {
@@ -1241,6 +1289,8 @@ fn verify_frame_read_loans(
                 let mut changed = false;
                 for (old, new) in existing.stack.iter_mut().zip(&state.stack) {
                     let before = old.read.len() + old.exclusive.len();
+                    changed |= new.indexed && !old.indexed;
+                    old.indexed |= new.indexed;
                     old.read.extend(new.read.iter().copied());
                     old.exclusive.extend(new.exclusive.iter().copied());
                     changed |= before != old.read.len() + old.exclusive.len();
@@ -1248,6 +1298,8 @@ fn verify_frame_read_loans(
                 for (local, origin) in &state.locals {
                     let old = existing.locals.entry(*local).or_default();
                     let before = old.read.len() + old.exclusive.len();
+                    changed |= origin.indexed && !old.indexed;
+                    old.indexed |= origin.indexed;
                     old.read.extend(origin.read.iter().copied());
                     old.exclusive.extend(origin.exclusive.iter().copied());
                     changed |= before != old.read.len() + old.exclusive.len();
@@ -1966,7 +2018,8 @@ fn verify_borrowed_frame_contract(
             | BytecodeInstr::InoutSliceLen(_)
             | BytecodeInstr::ReadInoutSlice(_)
             | BytecodeInstr::BorrowReadArray(_)
-            | BytecodeInstr::BorrowReadFieldArray(_, _, _) => true,
+            | BytecodeInstr::BorrowReadFieldArray(_, _, _)
+            | BytecodeInstr::ProjectReadIndexArray(_) => true,
             BytecodeInstr::Call(target, _) => {
                 module.functions.get(target.0 as usize).is_some_and(|f| {
                     f.inout_params.iter().any(|access| *access)

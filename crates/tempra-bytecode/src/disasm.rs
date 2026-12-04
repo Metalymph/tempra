@@ -131,6 +131,9 @@ pub fn disassemble_function(
                     id.0, owner.0, field.0
                 ));
             }
+            BytecodeInstr::ProjectReadIndexArray(suffix) => {
+                out.push_str(&format!("ProjectReadIndexArray #{}\n", suffix.0));
+            }
             BytecodeInstr::BorrowLocalMut(id) => {
                 out.push_str(&format!("BorrowLocalMut ${}\n", id.0));
             }

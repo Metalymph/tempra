@@ -166,6 +166,10 @@ pub fn format_instr(instr: &TirInstr) -> String {
                 element
             )
         }
+        TirInstr::ProjectReadIndexArray(res, parent, index, suffix, element) => format!(
+            "%{} = project_read_index_array %{}[%{}] {:?} : {:?}",
+            res.0, parent.0, index.0, suffix, element
+        ),
         TirInstr::Store(slot, val) => format!("store ${}, %{}", slot.0, val.0),
         TirInstr::Call(res, func, args) => {
             format!("%{} = call @{} ({})", res.0, func.0, format_args(args))

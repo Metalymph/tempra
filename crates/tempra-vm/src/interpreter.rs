@@ -278,6 +278,7 @@ impl<'a> Interpreter<'a> {
             63 => "ReadInoutSlice",
             64 => "BorrowReadArray",
             65 => "BorrowReadFieldArray",
+            66 => "ProjectReadIndexArray",
             _ => "Unknown",
         }
     }
@@ -647,6 +648,7 @@ impl<'a> Interpreter<'a> {
                                     range: None,
                                     element: None,
                                     field: None,
+                                    indexed: None,
                                 },
                                 buffer.len(),
                             )
@@ -695,8 +697,46 @@ impl<'a> Interpreter<'a> {
                         range: Some((0, buffer.len())),
                         element: None,
                         field: Some(field),
+                        indexed: None,
                     };
                     self.has_read_loans = true;
+                    self.push(VmValue::ReadLoan(handle))?;
+                }
+                BytecodeInstr::ProjectReadIndexArray(suffix) => {
+                    let index =
+                        usize::try_from(self.pop_i64()?).map_err(|_| VmError::ExpectedIntIndex)?;
+                    let VmValue::ReadLoan(mut handle) = self.pop_raw()? else {
+                        return Err(VmError::Message(
+                            "indexed projection requires a frame read loan".into(),
+                        ));
+                    };
+                    let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
+                    if handle.owner_frame != frame.token
+                        || handle.indexed.is_some()
+                        || handle.element.is_some()
+                    {
+                        return Err(VmError::Message(
+                            "indexed projection requires an unprojected local array loan".into(),
+                        ));
+                    }
+                    let (buffer, start, end) = self.read_loan_bounds(handle)?;
+                    if index >= end - start {
+                        return Err(VmError::IndexOutOfBounds(index));
+                    }
+                    let absolute = start + index;
+                    let selected = &buffer[absolute];
+                    if !is_owned_read_element(
+                        selected,
+                        &self.module.owned_struct_layouts,
+                        &self.module.owned_enum_layouts,
+                    ) {
+                        return Err(VmError::Message(
+                            "indexed projection selected value is not certified owned".into(),
+                        ));
+                    }
+                    let len = self.indexed_projected_array(selected, suffix)?.len();
+                    handle.indexed = Some((absolute, suffix));
+                    handle.range = Some((0, len));
                     self.push(VmValue::ReadLoan(handle))?;
                 }
                 BytecodeInstr::ReadInoutSlice(local) => {
@@ -837,6 +877,7 @@ impl<'a> Interpreter<'a> {
                         range: None,
                         element: None,
                         field: None,
+                        indexed: None,
                     }))?;
                 }
                 BytecodeInstr::MakeClosureRef(target_id, capture_count)
@@ -1301,6 +1342,7 @@ impl<'a> Interpreter<'a> {
                             || source.local_id != handle.local_id
                             || source.element != handle.element
                             || source.field != handle.field
+                            || source.indexed != handle.indexed
                             || start < source_start
                             || end > source_end
                         {
@@ -1811,6 +1853,14 @@ impl<'a> Interpreter<'a> {
             .get(field.0 as usize)
             .and_then(tempra_bytecode::owned_layout::projected_field_path)
             .ok_or(VmError::InvalidConstant(field.0))?;
+        self.projected_array_path(root, path)
+    }
+
+    fn projected_array_path<'root>(
+        &self,
+        root: &'root VmValue,
+        path: &[String],
+    ) -> Result<&'root [VmValue], VmError> {
         let VmValue::Struct { name, .. } = root else {
             return Err(VmError::ExpectedArrayOrSlice);
         };
@@ -1854,6 +1904,36 @@ impl<'a> Interpreter<'a> {
         Err(VmError::ExpectedArrayOrSlice)
     }
 
+    fn indexed_projected_array<'root>(
+        &self,
+        selected: &'root VmValue,
+        suffix: tempra_bytecode::constant::ConstId,
+    ) -> Result<&'root [VmValue], VmError> {
+        let path = self
+            .module
+            .constants
+            .get(suffix.0 as usize)
+            .and_then(|c| {
+                tempra_bytecode::owned_layout::indexed_projection_suffix(
+                    c,
+                    &self.module.owned_struct_layouts,
+                )
+            })
+            .ok_or(VmError::InvalidConstant(suffix.0))?;
+        if let Some((owner, fields)) = path.split_first() {
+            if !matches!(selected, VmValue::Struct { name, .. } if name == owner) {
+                return Err(VmError::Message(
+                    "indexed projection nominal identity mismatch".into(),
+                ));
+            }
+            self.projected_array_path(selected, fields)
+        } else if let VmValue::Array(buffer) = selected {
+            Ok(buffer.as_slice())
+        } else {
+            Err(VmError::ExpectedArrayOrSlice)
+        }
+    }
+
     fn read_loan_bounds(&self, handle: VmBorrow) -> Result<(&[VmValue], usize, usize), VmError> {
         if handle.mutable {
             return Err(VmError::Message("read loan cannot authorize writes".into()));
@@ -1877,6 +1957,12 @@ impl<'a> Interpreter<'a> {
             buffer.as_slice()
         } else {
             return Err(VmError::ExpectedArrayOrSlice);
+        };
+        let buffer = if let Some((index, suffix)) = handle.indexed {
+            let selected = buffer.get(index).ok_or(VmError::IndexOutOfBounds(index))?;
+            self.indexed_projected_array(selected, suffix)?
+        } else {
+            buffer
         };
         if start > end || end > buffer.len() {
             return Err(VmError::InvalidSliceRange {
@@ -2139,6 +2225,7 @@ impl<'a> Interpreter<'a> {
             range: Some((start, end)),
             element: None,
             field: None,
+            indexed: None,
         })
     }
 

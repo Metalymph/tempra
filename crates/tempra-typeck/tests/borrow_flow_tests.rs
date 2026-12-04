@@ -1904,3 +1904,26 @@ fn a4_1c2a_nested_loan_protects_root_during_bounds_and_until_last_use() {
         rejected(&source, "borrow conflict");
     }
 }
+
+#[test]
+fn a4_1c2b1_indexed_root_is_protected_during_index_bounds_and_last_use() {
+    for body in [
+        "let view = data.groups[replace(inout data)].items[0..1]\n return view[0]",
+        "let view = data.groups[0].items[0..replace(inout data)]\n return view[0]",
+        "let view = data.groups[0].items[0..1]\n data = Root { groups: [Group { items: [7] }] }\n return view[0]",
+    ] {
+        let source = format!(r#"
+            struct Group {{ items: Array(Int) }}
+            struct Root {{ groups: Array(Group) }}
+            fn replace(inout data: Root) -> Int {{
+                data = Root {{ groups: [Group {{ items: [7] }}] }}
+                return 0
+            }}
+            fn main() -> Int {{
+                var data = Root {{ groups: [Group {{ items: [42] }}] }}
+                {body}
+            }}
+        "#);
+        rejected(&source, "borrow conflict");
+    }
+}

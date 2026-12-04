@@ -955,6 +955,67 @@ impl<'a> Analyzer<'a> {
                 self.finish_operands(previous, held)
             }
             HirExpression::Slice(s) => {
+                // The indexed lowering first acquires the prefix array loan,
+                // then evaluates one dynamic index. Protect the original root
+                // for both that index and the final slice bounds.
+                let mut candidate = s.object.as_ref();
+                let mut suffix = 0;
+                while let HirExpression::Member(member) = candidate {
+                    suffix += 1;
+                    candidate = member.object.as_ref();
+                }
+                if let HirExpression::Index(indexed) = candidate {
+                    let mut root = indexed.object.as_ref();
+                    let mut prefix = 0;
+                    while let HirExpression::Member(member) = root {
+                        prefix += 1;
+                        root = member.object.as_ref();
+                    }
+                    let root_owned =
+                        self.ctx
+                            .facts
+                            .expr_types
+                            .get(&root.span())
+                            .is_some_and(|ty| {
+                                self.plain_type(ty)
+                                    && match ty {
+                                        Type::Array(_) => prefix == 0,
+                                        Type::Struct(_, _) => prefix > 0,
+                                        _ => false,
+                                    }
+                            });
+                    let array_prefix = matches!(
+                        self.ctx.facts.expr_types.get(&indexed.object.span()),
+                        Some(Type::Array(_))
+                    );
+                    let array_terminal = matches!(
+                        self.ctx.facts.expr_types.get(&s.object.span()),
+                        Some(Type::Array(_))
+                    );
+                    let signed_index = matches!(
+                        self.ctx.facts.expr_types.get(&indexed.index.span()),
+                        Some(Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64)
+                    );
+                    if matches!(root, HirExpression::Name(_, _))
+                        && root_owned
+                        && array_prefix
+                        && array_terminal
+                        && signed_index
+                        && prefix + suffix + 1 < 64
+                    {
+                        if let Some(loan) = self.loan_of(expr) {
+                            previous = self.expr(&indexed.object, previous);
+                            let (next, held) = self.hold_loan(loan, previous);
+                            previous = self.expr(&indexed.index, next);
+                            previous = self.expr(&s.start, previous);
+                            previous = self.expr(&s.end, previous);
+                            previous = self.finish_operands(previous, vec![held]);
+                            return self.place_access(&s.object, previous, s.span, false);
+                        }
+                        // No proven root: continue evaluating the original
+                        // expressions and let the existing diagnostics fire.
+                    }
+                }
                 previous = self.expr(&s.object, previous);
                 let mut held = Vec::new();
                 let direct_array = matches!(s.object.as_ref(), HirExpression::Name(_, _))

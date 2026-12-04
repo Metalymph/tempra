@@ -483,3 +483,18 @@ an array terminal. The VM retains the same constant ID across subviews and
 borrowed returns; it walks the path by reference without cloning the root or
 retaining any buffer Rc. Root-level conflict tracking is unchanged. Indexed
 paths, projected exclusive loans and temporary owners remain outside this gate.
+
+### A4.1c.2b.1 — Single indexed read projection (candidate)
+
+Format 20 adds opcode 66 `ProjectReadIndexArray(suffix)`, with one u32
+constant ID. It consumes a local frame read loan and a signed Int64 index,
+producing a read loan over the selected array. The suffix is a FieldList:
+empty for an array element that is itself an array, otherwise the exact
+selected nominal name followed by a nonempty certified static field path.
+The verifier rejects invalid suffixes, nonlocal loan origins, incoming
+exclusive aliases and repeated indexed projection of the same descriptor.
+The VM validates the index within the source interval, checks selected owned
+values and nominal identity, and records the absolute index and suffix ID.
+The resulting descriptor remains Copy and non-owning. Existing subviews and
+borrowed returns preserve both fields. Multiple indices, projected writes,
+temporary roots and structural disjointness are not certified.

@@ -196,3 +196,30 @@ pub fn projected_field_shape<'a>(
     }
     fields.get(last)
 }
+
+/// Decode the indexed projection suffix. Empty means the indexed element is
+/// itself an array. Otherwise the first entry is the exact nominal identity
+/// and the remaining nonempty entries form a certified static field path.
+pub fn indexed_projection_suffix<'a>(
+    constant: &'a crate::constant::BytecodeConstant,
+    layouts: &OwnedStructLayouts,
+) -> Option<&'a [String]> {
+    let crate::constant::BytecodeConstant::FieldList(path) = constant else {
+        return None;
+    };
+    if path.is_empty() {
+        return Some(path);
+    }
+    let (owner, fields) = path.split_first()?;
+    if fields.is_empty()
+        || fields.len() >= MAX_OWNED_LAYOUT_DEPTH
+        || path.iter().any(|part| part.is_empty())
+        || !matches!(
+            projected_field_shape(layouts, owner, fields),
+            Some(OwnedReadShape::Array(_))
+        )
+    {
+        return None;
+    }
+    Some(path)
+}

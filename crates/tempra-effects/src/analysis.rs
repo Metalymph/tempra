@@ -1300,7 +1300,9 @@ fn classify_instruction(
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::InoutSliceSet(_, _, _) | TirInstr::InoutSliceLen(_, _) => return None,
-        TirInstr::Slice(_, _, _, _) | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => {
+        TirInstr::Slice(_, _, _, _)
+        | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+        | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::Bytes(_, _) => (Capability::Alloc, DirectCapabilitySource::Bytes),
@@ -1413,7 +1415,8 @@ fn record_instruction_type(
             Some(TirType::Array(inner)) => Some((*result, TirType::Slice(inner.clone()))),
             _ => None,
         },
-        TirInstr::BorrowReadFieldArray(result, _, _, _, element) => {
+        TirInstr::BorrowReadFieldArray(result, _, _, _, element)
+        | TirInstr::ProjectReadIndexArray(result, _, _, _, element) => {
             Some((*result, TirType::Slice(Box::new(element.clone()))))
         }
         TirInstr::ReadInoutSlice(result, parameter, _, _) => function

@@ -457,3 +457,18 @@ expressions and retains the original root provenance; no intermediate GetField
 value materialization is required. Existing read-view, liveness, non-escape,
 and conservative Panic/owned-extraction effects apply unchanged. No dynamic
 indices, exclusive projections, temporary roots or disjointness are certified.
+
+### A4.1c.2b.1 — Single indexed read projection (candidate)
+
+A frame-owned array or certified static array field chain followed by one
+signed index and optional static field suffix ending in an array uses
+`BorrowReadArray`/`BorrowReadFieldArray`, `ProjectReadIndexArray`, and `Slice`.
+The prefix loan is acquired before index evaluation, and the index is
+captured before evaluating slice bounds. TIR verifies the selected element
+and terminal shape. Bytecode preserves root provenance and validates the
+suffix independently; the VM checks actual erased selected values before
+creating the projected loan. No intermediate owned aggregate getter is
+required. Whole-root conflict tracking and conservative Panic effects apply.
+The index and suffix are retained by value without retaining an array Rc.
+Ordinary erased ABI identity, multiple indices, incoming inout roots,
+projected writes, temporary roots and HIR/VM parity remain outside this gate.

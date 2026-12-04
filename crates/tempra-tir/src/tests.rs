@@ -2256,3 +2256,26 @@ fn a4_1c2a_tir_nested_path_requires_exact_terminal_shape() {
         assert_eq!(verify_module(&builder.module).is_ok(), valid);
     }
 }
+
+#[test]
+fn a4_1c2b1_tir_indexed_projection_requires_exact_element_type() {
+    for (element, valid) in [(TirType::Int64, true), (TirType::Bool, false)] {
+        let mut builder = ModuleBuilder::new();
+        let root_ty = TirType::Array(Box::new(TirType::Array(Box::new(TirType::Int64))));
+        let mut func = builder.new_function("read", TirType::Int64);
+        let param = func.add_param(root_ty.clone());
+        let block = func.new_block();
+        func.set_current_block(block);
+        let slot = func.build_slot(root_ty, Some("root")).unwrap();
+        func.build_store(slot, param).unwrap();
+        let parent = func.build_borrow_read_array(slot).unwrap();
+        let index = func.build_const(TirConst::Int64(0)).unwrap();
+        let view = func
+            .build_project_read_index_array(parent, index, vec![], element)
+            .unwrap();
+        let len = func.build_len(view).unwrap();
+        func.build_ret(Some(len)).unwrap();
+        builder.add_function(func.build());
+        assert_eq!(verify_module(&builder.module).is_ok(), valid);
+    }
+}

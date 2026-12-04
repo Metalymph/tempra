@@ -17,6 +17,8 @@ pub struct VmBorrow {
     pub element: Option<(FunctionId, u32)>,
     /// Optional constant-pool static field path in a frame-owned nominal root.
     pub field: Option<tempra_bytecode::constant::ConstId>,
+    /// One frozen absolute index into the prefix array and its static suffix.
+    pub indexed: Option<(usize, tempra_bytecode::constant::ConstId)>,
 }
 
 /// Callable plus ordered captured values. Capture values precede explicit

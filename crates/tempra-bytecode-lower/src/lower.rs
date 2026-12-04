@@ -425,6 +425,15 @@ impl<'a> FunctionLowerer<'a> {
                 self.emit(BytecodeInstr::BorrowReadFieldArray(local, owner, field));
                 self.store_res(*res)?;
             }
+            TirInstr::ProjectReadIndexArray(res, parent, index, suffix, _) => {
+                self.load_val(*parent)?;
+                self.load_val(*index)?;
+                let suffix = self
+                    .bc_module
+                    .add_constant(BytecodeConstant::FieldList(suffix.clone()));
+                self.emit(BytecodeInstr::ProjectReadIndexArray(suffix));
+                self.store_res(*res)?;
+            }
             TirInstr::ReadInoutSlice(res, parameter, start, end) => {
                 self.load_val(*start)?;
                 self.load_val(*end)?;
@@ -990,7 +999,8 @@ impl<'a> FunctionLowerer<'a> {
             TirInstr::Slice(_, _, _, _)
             | TirInstr::ReadInoutSlice(_, _, _, _)
             | TirInstr::BorrowReadArray(_, _)
-            | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => Ok(BytecodeType::ReadSlice),
+            | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => Ok(BytecodeType::ReadSlice),
             TirInstr::Len(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Size(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Bytes(_, _) => Ok(BytecodeType::ReadSlice),
@@ -1036,6 +1046,7 @@ fn get_instr_res_id(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::ReadInoutSlice(id, _, _, _)
         | TirInstr::BorrowReadArray(id, _)
         | TirInstr::BorrowReadFieldArray(id, _, _, _, _)
+        | TirInstr::ProjectReadIndexArray(id, _, _, _, _)
         | TirInstr::Slice(id, _, _, _)
         | TirInstr::Len(id, _)
         | TirInstr::Size(id, _)

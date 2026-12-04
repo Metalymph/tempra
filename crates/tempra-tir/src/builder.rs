@@ -200,6 +200,21 @@ impl FunctionBuilder {
         Ok(id)
     }
 
+    /// Project a local read loan without materializing the selected element.
+    pub fn build_project_read_index_array(
+        &mut self,
+        parent: TirValueId,
+        index: TirValueId,
+        suffix: Vec<String>,
+        element: TirType,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::ProjectReadIndexArray(
+            id, parent, index, suffix, element,
+        ))?;
+        Ok(id)
+    }
+
     pub fn new_block(&mut self) -> TirBlockId {
         let id = TirBlockId(self.func.next_block_id);
         self.func.next_block_id += 1;

@@ -1765,3 +1765,57 @@ fn a4_1c2a_nested_generic_field_owned_extraction() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1c2b1_index_is_captured_and_forwarded() {
+    let source = r#"
+        fn tail(view: Slice(Int)) -> Slice(Int) { return view[1..2] }
+        fn main() -> Int {
+            var data: Array(Array(Int)) = [[20, 42], [7, 8]]
+            var index = 0
+            let view = data[index][0..2]
+            index = 1
+            let sub = tail(view)
+            let value = sub[0]
+            data = [[9]]
+            if index == 1 { return value }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c2b1_mixed_static_dynamic_projection() {
+    let source = r#"
+        struct Group { items: Array(Int) }
+        struct Root { groups: Array(Group) }
+        fn main() -> Int {
+            let data = Root { groups: [Group { items: [7] }, Group { items: [42] }] }
+            let index = 1
+            let view = data.groups[index].items[0..1]
+            return view[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c2b1_index_expression_runs_once() {
+    let source = r#"
+        fn next(inout index: Int) -> Int {
+            let previous = index
+            index = index + 1
+            return previous
+        }
+        fn main() -> Int {
+            let data: Array(Array(Int)) = [[20, 22], [7, 8]]
+            var index = 0
+            let view = data[next(inout index)][0..2]
+            let sum = view[0] + view[1]
+            if index == 1 { return sum }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

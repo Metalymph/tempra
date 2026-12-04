@@ -87,6 +87,8 @@ pub enum BytecodeInstr {
     BorrowReadArray(LocalId),
     /// Full projected array loan: root slot, nominal layout name, static field path.
     BorrowReadFieldArray(LocalId, ConstId, ConstId),
+    /// Select an owned nested array through an index and optional nominal suffix.
+    ProjectReadIndexArray(ConstId),
 
     // Enum-like
     MakeEnum(ConstId, ConstId, u16), // enum_name, variant_name, payload_count
@@ -113,7 +115,7 @@ pub enum BytecodeInstr {
     AddI64LC(LocalId, ConstId), // LoadLocal a; ConstI64 b; AddI64
 }
 
-pub const BYTECODE_OPCODE_COUNT: usize = 66;
+pub const BYTECODE_OPCODE_COUNT: usize = 67;
 
 impl BytecodeInstr {
     pub fn opcode_id(&self) -> usize {
@@ -184,6 +186,7 @@ impl BytecodeInstr {
             BytecodeInstr::ReadInoutSlice(_) => 63,
             BytecodeInstr::BorrowReadArray(_) => 64,
             BytecodeInstr::BorrowReadFieldArray(_, _, _) => 65,
+            BytecodeInstr::ProjectReadIndexArray(_) => 66,
         }
     }
 
@@ -255,6 +258,7 @@ impl BytecodeInstr {
             BytecodeInstr::ReadInoutSlice(_) => "ReadInoutSlice",
             BytecodeInstr::BorrowReadArray(_) => "BorrowReadArray",
             BytecodeInstr::BorrowReadFieldArray(_, _, _) => "BorrowReadFieldArray",
+            BytecodeInstr::ProjectReadIndexArray(_) => "ProjectReadIndexArray",
         }
     }
 }
@@ -332,6 +336,7 @@ pub fn stack_effect(
         BytecodeInstr::InoutSliceSet(_) => StackEffect { pops: 2, pushes: 0 },
         BytecodeInstr::InoutSliceLen(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::ReadInoutSlice(_) => StackEffect { pops: 2, pushes: 1 },
+        BytecodeInstr::ProjectReadIndexArray(_) => StackEffect { pops: 2, pushes: 1 },
         BytecodeInstr::BorrowReadArray(id) | BytecodeInstr::BorrowReadFieldArray(id, _, _) => {
             if id.0 as usize >= func.locals.len() {
                 return Err(BytecodeError::Message(format!(

@@ -141,6 +141,7 @@ impl VmProfile {
             63 => "ReadInoutSlice",
             64 => "BorrowReadArray",
             65 => "BorrowReadFieldArray",
+            66 => "ProjectReadIndexArray",
             _ => "Unknown",
         }
     }

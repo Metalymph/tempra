@@ -960,10 +960,21 @@ impl<'a> Analyzer<'a> {
                 let direct_array = matches!(s.object.as_ref(), HirExpression::Name(_, _))
                     && matches!(self.ctx.facts.expr_types.get(&s.object.span()),
                         Some(Type::Array(item)) if item.is_numeric() || matches!(item.as_ref(), Type::Bool));
-                let projected_array = matches!(s.object.as_ref(), HirExpression::Member(member)
-                    if matches!(member.object.as_ref(), HirExpression::Name(_, _))
-                        && self.ctx.facts.expr_types.get(&member.object.span())
-                            .is_some_and(|ty| matches!(ty, Type::Struct(_, _)) && self.plain_type(ty)))
+                let mut projected_root = s.object.as_ref();
+                let mut depth = 0;
+                while let HirExpression::Member(member) = projected_root {
+                    depth += 1;
+                    projected_root = member.object.as_ref();
+                }
+                let projected_array = depth > 0
+                    && depth < 64
+                    && matches!(projected_root, HirExpression::Name(_, _))
+                    && self
+                        .ctx
+                        .facts
+                        .expr_types
+                        .get(&projected_root.span())
+                        .is_some_and(|ty| matches!(ty, Type::Struct(_, _)) && self.plain_type(ty))
                     && matches!(
                         self.ctx.facts.expr_types.get(&s.object.span()),
                         Some(Type::Array(_))

@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-31");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-32");
 
 struct CacheGuard {
     path: PathBuf,
@@ -1074,7 +1074,7 @@ fn a4_1b1_string_exclusive_contract_survives_artifact_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 18);
+    assert_eq!(decoded.header.format_version, 19);
     let replace = decoded
         .module
         .functions
@@ -1132,7 +1132,7 @@ fn a4_1b2_aggregate_exclusive_contract_survives_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 18);
+    assert_eq!(decoded.header.format_version, 19);
     let exchange = decoded
         .module
         .functions
@@ -1184,7 +1184,7 @@ fn a4_1b3_whole_array_roundtrip_retains_contract() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 18);
+    assert_eq!(decoded.header.format_version, 19);
     let exchange = decoded
         .module
         .functions
@@ -1251,7 +1251,45 @@ fn a4_1c1_projected_field_uses_nonowning_opcode_and_roundtrips() {
         .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::GetField(_))));
     let bytes = tempra_bytecode::serialize::encode_module(module).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 18);
+    assert_eq!(decoded.header.format_version, 19);
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1c2a_nested_projection_uses_static_path_without_value_getters() {
+    let source = r#"
+        struct Inner { items: Array(Int) }
+        struct Root { inner: Inner }
+        fn main() -> Int {
+            let data = Root { inner: Inner { items: [42] } }
+            let view = data.inner.items[0..1]
+            return view[0]
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let module = compilation.bytecode();
+    let path = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .find_map(|i| match i {
+            tempra_bytecode::BytecodeInstr::BorrowReadFieldArray(_, _, path) => Some(*path),
+            _ => None,
+        })
+        .expect("nested static loan");
+    assert!(matches!(&module.constants[path.0 as usize],
+        tempra_bytecode::constant::BytecodeConstant::FieldList(fields)
+            if fields.as_slice() == &[String::from("inner"), String::from("items")]));
+    assert!(!module
+        .functions
+        .iter()
+        .flat_map(|f| &f.code)
+        .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::GetField(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(module).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::Int64(42)

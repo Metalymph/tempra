@@ -1018,3 +1018,15 @@ Nested/indexed and exclusive projections, temporary owners, whole-place
 inout projections, single-write relaxation, legacy slices, HIR/VM parity,
 P0.7 and M5 remain open. Candidate requires executable validation and review;
 not a formal proof.
+
+### A4.1c.2a — Nested static field paths (candidate)
+
+Generalize direct nominal field reads to nonempty static field chains ending
+in an array of certified owned elements. Reuse opcode 65 and the constant
+pool's String/FieldList representations; preserve a Copy non-owning descriptor
+and whole-root liveness, including during bounds evaluation and forwarding.
+Semantic revision 32, bytecode format 19, opcode count 66; no new dependencies.
+Dynamic indices (A4.1c.2b), exclusive projected owners, temporary roots,
+whole-place inout projections, structural disjointness, legacy slice removal,
+HIR/VM parity, P0.7 and M5 remain open. Executable validation and final review
+are required; this is not a formal proof.

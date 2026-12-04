@@ -470,3 +470,16 @@ The VM validates the concrete erased root against its complete nominal layout
 before constructing the non-owning descriptor. The descriptor stores the
 original frame, root slot, field constant ID and absolute array interval;
 no array Rc is retained. Forwarded read returns preserve the field identity.
+
+### A4.1c.2a — Nested static field paths (candidate)
+
+Format 19 extends opcode 65 `BorrowReadFieldArray(local, owner_name, path)`
+without changing its operand widths or the opcode count. A single field uses
+the existing String constant; a multi-field path uses the existing ordered
+FieldList constant (at least two entries). The path must be nonempty, contain
+nonempty names, and remain below the owned-layout depth limit. The verifier
+resolves every intermediate field to a certified nominal struct and requires
+an array terminal. The VM retains the same constant ID across subviews and
+borrowed returns; it walks the path by reference without cloning the root or
+retaining any buffer Rc. Root-level conflict tracking is unchanged. Indexed
+paths, projected exclusive loans and temporary owners remain outside this gate.

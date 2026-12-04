@@ -165,3 +165,34 @@ pub fn validate_nominal_layouts(layouts: &OwnedStructLayouts, enums: &OwnedEnumL
         )
     })
 }
+
+/// Decode the canonical static field path operand without allocating.
+/// A single field uses String; multiple fields use FieldList.
+pub fn projected_field_path(constant: &crate::constant::BytecodeConstant) -> Option<&[String]> {
+    use crate::constant::BytecodeConstant;
+    let path = match constant {
+        BytecodeConstant::String(name) => std::slice::from_ref(name),
+        BytecodeConstant::FieldList(path) if path.len() >= 2 => path.as_slice(),
+        _ => return None,
+    };
+    (path.len() < MAX_OWNED_LAYOUT_DEPTH && path.iter().all(|name| !name.is_empty()))
+        .then_some(path)
+}
+
+/// Resolve a static field path through the certified nominal layout table.
+/// Every intermediate field must itself be a concrete struct.
+pub fn projected_field_shape<'a>(
+    layouts: &'a OwnedStructLayouts,
+    owner: &str,
+    path: &[String],
+) -> Option<&'a OwnedReadShape> {
+    let (last, prefix) = path.split_last()?;
+    let mut fields = layouts.get(owner)?;
+    for name in prefix {
+        let OwnedReadShape::Struct(next) = fields.get(name)? else {
+            return None;
+        };
+        fields = layouts.get(next)?;
+    }
+    fields.get(last)
+}

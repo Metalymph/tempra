@@ -85,7 +85,7 @@ pub enum BytecodeInstr {
     /// Produce a full read-only loan of an array place, owned or incoming
     /// whole-place inout (no stack operands).
     BorrowReadArray(LocalId),
-    /// Full array field loan: root slot, nominal layout name, field name.
+    /// Full projected array loan: root slot, nominal layout name, static field path.
     BorrowReadFieldArray(LocalId, ConstId, ConstId),
 
     // Enum-like

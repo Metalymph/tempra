@@ -1805,28 +1805,53 @@ impl<'a> Interpreter<'a> {
         root: &'root VmValue,
         field: tempra_bytecode::constant::ConstId,
     ) -> Result<&'root [VmValue], VmError> {
-        let field = match self.module.constants.get(field.0 as usize) {
-            Some(tempra_bytecode::constant::BytecodeConstant::String(name)) => name,
-            _ => return Err(VmError::InvalidConstant(field.0)),
-        };
-        let VmValue::Struct { name, fields } = root else {
+        let path = self
+            .module
+            .constants
+            .get(field.0 as usize)
+            .and_then(tempra_bytecode::owned_layout::projected_field_path)
+            .ok_or(VmError::InvalidConstant(field.0))?;
+        let VmValue::Struct { name, .. } = root else {
             return Err(VmError::ExpectedArrayOrSlice);
         };
-        if !matches!(
-            self.module
+        let mut expected = name.as_str();
+        let mut current = root;
+        for (index, field) in path.iter().enumerate() {
+            let VmValue::Struct { name, fields } = current else {
+                return Err(VmError::ExpectedArrayOrSlice);
+            };
+            if name.as_str() != expected {
+                return Err(VmError::Message(
+                    "projected read field violates nominal contract".into(),
+                ));
+            }
+            let shape = self
+                .module
                 .owned_struct_layouts
-                .get(name)
-                .and_then(|layout| layout.get(field)),
-            Some(OwnedReadShape::Array(_))
-        ) {
-            return Err(VmError::Message(
-                "projected read field violates nominal contract".into(),
-            ));
+                .get(expected)
+                .and_then(|layout| layout.get(field))
+                .ok_or_else(|| {
+                    VmError::Message("projected read field violates nominal contract".into())
+                })?;
+            current = fields
+                .iter()
+                .find(|(name, _)| name == field)
+                .map(|(_, value)| value)
+                .ok_or(VmError::ExpectedArrayOrSlice)?;
+            if index + 1 == path.len() {
+                if let (OwnedReadShape::Array(_), VmValue::Array(buffer)) = (shape, current) {
+                    return Ok(buffer.as_slice());
+                }
+                return Err(VmError::ExpectedArrayOrSlice);
+            }
+            let OwnedReadShape::Struct(next) = shape else {
+                return Err(VmError::Message(
+                    "projected read field violates nominal contract".into(),
+                ));
+            };
+            expected = next.as_str();
         }
-        match fields.iter().find(|(name, _)| name == field) {
-            Some((_, VmValue::Array(buffer))) => Ok(buffer.as_slice()),
-            _ => Err(VmError::ExpectedArrayOrSlice),
-        }
+        Err(VmError::ExpectedArrayOrSlice)
     }
 
     fn read_loan_bounds(&self, handle: VmBorrow) -> Result<(&[VmValue], usize, usize), VmError> {

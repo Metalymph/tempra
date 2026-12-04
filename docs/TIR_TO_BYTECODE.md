@@ -445,3 +445,15 @@ Only a single named field of a frame-owned struct is certified here;
 nested or indexed projections, exclusive projections, temporary roots,
 projected inout roots and structural disjointness remain open. Other existing
 legacy slice paths are not migrated by this candidate.
+
+### A4.1c.2a — Nested static field paths (candidate)
+
+A local certified nominal root followed by a nonempty chain of named struct
+fields ending in an array uses a single `BorrowReadFieldArray` TIR operation,
+with an ordered field path and the claimed terminal element type. TIR verifies
+each nominal transition and the terminal type. Lowering encodes a single field
+as String and multiple fields as FieldList. Acquisition precedes bounds
+expressions and retains the original root provenance; no intermediate GetField
+value materialization is required. Existing read-view, liveness, non-escape,
+and conservative Panic/owned-extraction effects apply unchanged. No dynamic
+indices, exclusive projections, temporary roots or disjointness are certified.

@@ -509,12 +509,20 @@ fn verify_function_inner(
                     value_types.insert(*res, element.map(TirType::Slice));
                 }
                 TirInstr::BorrowReadFieldArray(res, slot, owner, field, element) => {
+                    let root = TirType::Struct(owner.clone());
+                    let projected = if !field.is_empty() && field.len() < 64 {
+                        field.iter().try_fold(&root, |ty, name| match ty {
+                            TirType::Struct(owner) if !name.is_empty() => {
+                                owned_struct_layouts.get(owner)?.get(name)
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
                     let valid = !bound_inout_slots.contains(slot)
-                        && slot_types.get(slot) == Some(&TirType::Struct(owner.clone()))
-                        && owned_struct_layouts
-                            .get(owner)
-                            .and_then(|fields| fields.get(field))
-                            == Some(&TirType::Array(Box::new(element.clone())))
+                        && slot_types.get(slot) == Some(&root)
+                        && projected == Some(&TirType::Array(Box::new(element.clone())))
                         && TirType::Struct(owner.clone())
                             .is_owned_read_element_with_nominal_layouts(
                                 owned_struct_layouts,

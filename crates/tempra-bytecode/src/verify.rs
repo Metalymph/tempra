@@ -168,14 +168,18 @@ pub fn verify_function_direct(
                 _ => Err(BytecodeVerifyError::InvalidConstId(id)),
             };
             let owner = string(owner)?;
-            let field = string(field)?;
+            let path = module
+                .constants
+                .get(field.0 as usize)
+                .and_then(crate::owned_layout::projected_field_path);
             if func.locals.get(local.0 as usize) != Some(&BytecodeType::Any)
                 || (local.0 as usize) < func.params.len()
                 || !matches!(
-                    module
-                        .owned_struct_layouts
-                        .get(owner)
-                        .and_then(|fields| fields.get(field)),
+                    path.and_then(|path| crate::owned_layout::projected_field_shape(
+                        &module.owned_struct_layouts,
+                        owner,
+                        path,
+                    )),
                     Some(crate::owned_layout::OwnedReadShape::Array(_))
                 )
             {

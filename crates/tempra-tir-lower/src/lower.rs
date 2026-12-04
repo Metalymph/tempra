@@ -3849,26 +3849,34 @@ impl<'a> LowerContext<'a> {
                     }
                     _ => None,
                 };
-                let projected = if let HirExpression::Member(member) = s.object.as_ref() {
-                    if let HirExpression::Name(_, root) = member.object.as_ref() {
-                        let candidate = self.locals.get(root).and_then(|(slot, ty, _)| {
-                            if let TirType::Struct(name) = ty {
-                                Some((*slot, name.clone()))
-                            } else {
-                                None
-                            }
-                        });
-                        if let (Some((slot, name)), Type::Array(inner)) = (candidate, &obj_ty) {
-                            let incoming_alias = self.builder.func.blocks.iter().flat_map(|b| &b.instrs)
-                                .any(|i| matches!(i, TirInstr::BindInout(bound, _) if *bound == slot));
-                            if !incoming_alias
-                                && self
-                                    .register_owned_nominal_layouts(&TirType::Struct(name.clone()))
-                            {
-                                Some((slot, name, member.field.clone(), map_type(inner)?))
-                            } else {
-                                None
-                            }
+                let mut root_expr = s.object.as_ref();
+                let mut path = Vec::new();
+                while let HirExpression::Member(member) = root_expr {
+                    path.push(member.field.clone());
+                    root_expr = member.object.as_ref();
+                }
+                path.reverse();
+                let projected = if let (HirExpression::Name(_, root), Type::Array(inner)) =
+                    (root_expr, &obj_ty)
+                {
+                    let candidate = self.locals.get(root).and_then(|(slot, ty, _)| {
+                        if let TirType::Struct(name) = ty {
+                            Some((*slot, name.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((slot, name)) = candidate {
+                        let incoming_alias =
+                            self.builder.func.blocks.iter().flat_map(|b| &b.instrs).any(
+                                |i| matches!(i, TirInstr::BindInout(bound, _) if *bound == slot),
+                            );
+                        if !path.is_empty()
+                            && path.len() < 64
+                            && !incoming_alias
+                            && self.register_owned_nominal_layouts(&TirType::Struct(name.clone()))
+                        {
+                            Some((slot, name, path, map_type(inner)?))
                         } else {
                             None
                         }
@@ -3882,7 +3890,7 @@ impl<'a> LowerContext<'a> {
                     self.builder.build_borrow_read_array(slot)?
                 } else if let Some((slot, owner, field, element)) = projected {
                     self.builder
-                        .build_borrow_read_field_array(slot, owner, field, element)?
+                        .build_borrow_read_field_path(slot, owner, field, element)?
                 } else {
                     self.lower_expression(&s.object)?
                 };

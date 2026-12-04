@@ -1882,3 +1882,25 @@ fn a4_1c1_projected_loan_is_live_during_bounds() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1c2a_nested_loan_protects_root_during_bounds_and_until_last_use() {
+    for body in [
+        "let view = data.inner.items[0..1]\n data = Root { inner: Inner { items: [7] } }\n return view[0]",
+        "let view = data.inner.items[0..replace(inout data)]\n return view[0]",
+    ] {
+        let source = format!(r#"
+            struct Inner {{ items: Array(Int) }}
+            struct Root {{ inner: Inner }}
+            fn replace(inout data: Root) -> Int {{
+                data = Root {{ inner: Inner {{ items: [7] }} }}
+                return 1
+            }}
+            fn main() -> Int {{
+                var data = Root {{ inner: Inner {{ items: [42] }} }}
+                {body}
+            }}
+        "#);
+        rejected(&source, "borrow conflict");
+    }
+}

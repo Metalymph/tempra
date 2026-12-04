@@ -15,7 +15,7 @@ pub struct VmBorrow {
     /// Reference into the verified module's exclusive element contracts.
     /// Retained across reborrows and read downgrades; no owned shape is copied.
     pub element: Option<(FunctionId, u32)>,
-    /// Optional projected array field in a frame-owned nominal root.
+    /// Optional constant-pool static field path in a frame-owned nominal root.
     pub field: Option<tempra_bytecode::constant::ConstId>,
 }
 

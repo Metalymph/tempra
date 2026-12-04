@@ -66,7 +66,7 @@ const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
 // v16: exact exclusive-slice element contracts.
 // v17: exact erased whole-place inout contracts.
-const FORMAT_VERSION: u32 = 18;
+const FORMAT_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {

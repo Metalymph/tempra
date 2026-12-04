@@ -2489,3 +2489,67 @@ fn a4_1c1_projected_erased_root_must_match_exact_nominal_shape() {
         );
     }
 }
+
+#[test]
+fn a4_1c2a_nested_erased_root_rejects_incorrect_intermediate_nominal_type() {
+    use tempra_bytecode::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    for name in ["Inner", "Other"] {
+        module.owned_struct_layouts.insert(
+            name.into(),
+            [("items".into(), Shape::Array(Box::new(Shape::Int64)))].into(),
+        );
+    }
+    module.owned_struct_layouts.insert(
+        "Root".into(),
+        [("inner".into(), Shape::Struct("Inner".into()))].into(),
+    );
+    let owner = module.add_constant(BytecodeConstant::String("Root".into()));
+    let path = module.add_constant(BytecodeConstant::FieldList(vec![
+        "inner".into(),
+        "items".into(),
+    ]));
+    let mut function =
+        BytecodeFunction::new("read".into(), vec![BytecodeType::Any], BytecodeType::Int64);
+    function.locals = vec![BytecodeType::Any, BytecodeType::Any];
+    function.max_stack = 1;
+    function.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::BorrowReadFieldArray(LocalId(1), owner, path),
+        BytecodeInstr::Len,
+        BytecodeInstr::Return,
+    ];
+    module.add_function(function);
+    let root = |name: &str, values: Vec<VmValue>| VmValue::Struct {
+        name: "Root".into(),
+        fields: vec![(
+            "inner".into(),
+            VmValue::Struct {
+                name: name.into(),
+                fields: vec![("items".into(), VmValue::Array(std::rc::Rc::new(values)))],
+            },
+        )],
+    };
+    assert_eq!(
+        run_function(
+            &module,
+            "read",
+            vec![root("Inner", vec![VmValue::Int64(42)])]
+        )
+        .unwrap(),
+        VmValue::Int64(1)
+    );
+    for invalid in [
+        root("Other", vec![]),
+        root("Inner", vec![VmValue::Bool(true)]),
+    ] {
+        let error = run_function(&module, "read", vec![invalid]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("projected read owner violates nominal contract"),
+            "{error}"
+        );
+    }
+}

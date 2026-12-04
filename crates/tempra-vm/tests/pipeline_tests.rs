@@ -1730,3 +1730,38 @@ fn a4_1c1_projected_generic_field_owned_extraction() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1c2a_nested_field_read_forwarding_and_root_replacement() {
+    let source = r#"
+        struct Inner { items: Array(Int) }
+        struct Root { inner: Inner, label: String }
+        fn tail(view: Slice(Int)) -> Slice(Int) { return view[1..2] }
+        fn main() -> Int {
+            var data = Root { inner: Inner { items: [20, 42] }, label: "before" }
+            let view = data.inner.items[0..2]
+            let sub = tail(view)
+            let value = sub[0]
+            data = Root { inner: Inner { items: [7] }, label: "after" }
+            if data.inner.items[0] == 7 { return value }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c2a_nested_generic_field_owned_extraction() {
+    let source = r#"
+        struct Point { x: Int }
+        struct Box(type T) { items: Array(T) }
+        struct Root { inner: Box(Point) }
+        fn main() -> Int {
+            let data = Root { inner: Box(Point) { items: [Point { x: 42 }] } }
+            let view = data.inner.items[0..1]
+            let point = view[0]
+            return point.x
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

@@ -1571,7 +1571,7 @@ fn a1_raw_borrow_cannot_be_stored_as_ordinary_value() {
 fn a1_previous_loadlocal_format_is_rejected() {
     let module = a1_callable_access_fixture(2, vec![true, false]);
     let mut bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &19_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
     assert!(matches!(
         decode_artifact(&bytes),
@@ -1621,7 +1621,7 @@ fn a3_2a_read_return_contract_roundtrip_and_format() {
     assert_eq!(function.params[0], BytecodeType::ReadSlice);
     assert_eq!(function.locals[3], BytecodeType::ReadSlice);
     assert_eq!(encode_module(&artifact.module).unwrap(), encoded);
-    assert_eq!(&encoded[4..8], &18_u32.to_le_bytes());
+    assert_eq!(&encoded[4..8], &19_u32.to_le_bytes());
     let mut old = encoded;
     old[4..8].copy_from_slice(&11_u32.to_le_bytes());
     assert!(matches!(
@@ -1742,7 +1742,7 @@ fn a3_2b1_downgrade_opcode_roundtrip() {
     let module = a3_2b1_downgrade_fixture();
     assert_eq!(BytecodeInstr::ReadInoutSlice(LocalId(0)).opcode_id(), 63);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &19_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].return_borrow, Some(0));
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
@@ -1862,7 +1862,7 @@ fn a3_2b2_bytecode_read_array_roundtrip_and_last_use() {
     let module = a3_2b2_read_array_fixture();
     assert_eq!(BytecodeInstr::BorrowReadArray(LocalId(0)).opcode_id(), 64);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &19_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
 }
@@ -2500,7 +2500,7 @@ fn a4_1b3_whole_place_contract_roundtrip_and_missing_metadata() {
     module.add_function(target);
     let bytes = encode_module(&module).unwrap();
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 18);
+    assert_eq!(decoded.header.format_version, 19);
     let mut previous = bytes.clone();
     previous[4..8].copy_from_slice(&16_u32.to_le_bytes());
     assert!(matches!(
@@ -2644,7 +2644,7 @@ fn a4_1c1_projected_roundtrip_and_invalid_contract() {
     let mut module = a4_1c1_projected_fixture();
     crate::verify::verify_module(&module).unwrap();
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &18_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &19_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
     assert_eq!(module.functions[0].code[2].opcode_id(), 65);
@@ -2694,4 +2694,51 @@ fn a4_1c1_projected_root_write_after_last_use_is_accepted() {
         ],
     );
     crate::verify::verify_module(&module).unwrap();
+}
+
+#[test]
+fn a4_1c2a_nested_static_path_roundtrip_and_rejects_malformed_paths() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = a4_1c1_projected_fixture();
+    let old = module
+        .owned_struct_layouts
+        .insert(
+            "Record".into(),
+            [("inner".into(), Shape::Struct("Inner".into()))].into(),
+        )
+        .unwrap();
+    module.owned_struct_layouts.insert("Inner".into(), old);
+    let owner = module.add_constant(BytecodeConstant::String("Record".into()));
+    let path = module.add_constant(BytecodeConstant::FieldList(vec![
+        "inner".into(),
+        "items".into(),
+    ]));
+    module.functions[0].code[2] = BytecodeInstr::BorrowReadFieldArray(LocalId(1), owner, path);
+    crate::verify::verify_module(&module).unwrap();
+    let bytes = encode_module(&module).unwrap();
+    let decoded = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 19);
+    assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
+    let mut previous = bytes;
+    previous[4..8].copy_from_slice(&18_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&previous),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+    for invalid in [
+        vec![],
+        vec!["inner".into()],
+        vec!["inner".into(), "".into()],
+        vec!["inner".into(), "missing".into()],
+        vec!["inner".into(), "items".into(), "extra".into()],
+        vec!["inner".into(); 64],
+    ] {
+        let invalid = module.add_constant(BytecodeConstant::FieldList(invalid));
+        module.functions[0].code[2] =
+            BytecodeInstr::BorrowReadFieldArray(LocalId(1), owner, invalid);
+        assert!(crate::verify::verify_module(&module)
+            .unwrap_err()
+            .to_string()
+            .contains("projected read array contract"));
+    }
 }

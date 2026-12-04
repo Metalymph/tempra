@@ -182,9 +182,20 @@ impl FunctionBuilder {
         field: String,
         element: TirType,
     ) -> Result<TirValueId, TirBuildError> {
+        self.build_borrow_read_field_path(slot, owner, vec![field], element)
+    }
+
+    /// Acquire a projected array loan along a static nominal field path.
+    pub fn build_borrow_read_field_path(
+        &mut self,
+        slot: TirSlotId,
+        owner: String,
+        path: Vec<String>,
+        element: TirType,
+    ) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
         self.push_instr(TirInstr::BorrowReadFieldArray(
-            id, slot, owner, field, element,
+            id, slot, owner, path, element,
         ))?;
         Ok(id)
     }

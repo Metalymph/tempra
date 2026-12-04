@@ -417,9 +417,11 @@ impl<'a> FunctionLowerer<'a> {
                 let owner = self
                     .bc_module
                     .add_constant(BytecodeConstant::String(owner.clone()));
-                let field = self
-                    .bc_module
-                    .add_constant(BytecodeConstant::String(field.clone()));
+                let path = match field.as_slice() {
+                    [name] => BytecodeConstant::String(name.clone()),
+                    _ => BytecodeConstant::FieldList(field.clone()),
+                };
+                let field = self.bc_module.add_constant(path);
                 self.emit(BytecodeInstr::BorrowReadFieldArray(local, owner, field));
                 self.store_res(*res)?;
             }

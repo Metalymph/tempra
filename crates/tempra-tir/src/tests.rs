@@ -2215,3 +2215,44 @@ fn a4_1c1_tir_projected_element_claim_must_match_layout() {
         );
     }
 }
+
+#[test]
+fn a4_1c2a_tir_nested_path_requires_exact_terminal_shape() {
+    for (path, element, valid) in [
+        (vec!["inner", "items"], TirType::Int64, true),
+        (vec!["inner", "items"], TirType::Bool, false),
+        (vec!["items", "inner"], TirType::Int64, false),
+        (vec!["inner"], TirType::Int64, false),
+        (vec![], TirType::Int64, false),
+    ] {
+        let mut builder = ModuleBuilder::new();
+        builder.module.owned_struct_layouts.insert(
+            "Root".into(),
+            [("inner".into(), TirType::Struct("Inner".into()))].into(),
+        );
+        builder.module.owned_struct_layouts.insert(
+            "Inner".into(),
+            [("items".into(), TirType::Array(Box::new(TirType::Int64)))].into(),
+        );
+        let mut func = builder.new_function("read", TirType::Int64);
+        let param = func.add_param(TirType::Struct("Root".into()));
+        let block = func.new_block();
+        func.set_current_block(block);
+        let slot = func
+            .build_slot(TirType::Struct("Root".into()), Some("root"))
+            .unwrap();
+        func.build_store(slot, param).unwrap();
+        let view = func
+            .build_borrow_read_field_path(
+                slot,
+                "Root".into(),
+                path.into_iter().map(str::to_owned).collect(),
+                element,
+            )
+            .unwrap();
+        let len = func.build_len(view).unwrap();
+        func.build_ret(Some(len)).unwrap();
+        builder.add_function(func.build());
+        assert_eq!(verify_module(&builder.module).is_ok(), valid);
+    }
+}

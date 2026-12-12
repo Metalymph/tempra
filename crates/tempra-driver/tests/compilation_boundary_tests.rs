@@ -16,7 +16,7 @@ use tempra_vm::profile::VmOptions;
 use tempra_vm::VmValue;
 
 const CURRENT_SEMANTICS_FINGERPRINT: &str =
-    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-33");
+    concat!("tempra-", env!("CARGO_PKG_VERSION"), "-semantics-35");
 
 struct CacheGuard {
     path: PathBuf,
@@ -1074,7 +1074,7 @@ fn a4_1b1_string_exclusive_contract_survives_artifact_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     let replace = decoded
         .module
         .functions
@@ -1132,7 +1132,7 @@ fn a4_1b2_aggregate_exclusive_contract_survives_roundtrip() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     let exchange = decoded
         .module
         .functions
@@ -1184,7 +1184,7 @@ fn a4_1b3_whole_array_roundtrip_retains_contract() {
     let compilation = compile_source(source).unwrap();
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     let exchange = decoded
         .module
         .functions
@@ -1251,7 +1251,7 @@ fn a4_1c1_projected_field_uses_nonowning_opcode_and_roundtrips() {
         .any(|i| matches!(i, tempra_bytecode::BytecodeInstr::GetField(_))));
     let bytes = tempra_bytecode::serialize::encode_module(module).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::Int64(42)
@@ -1332,5 +1332,69 @@ fn a4_1c2b1_indexed_projection_uses_nonowning_opcode() {
     assert_eq!(
         tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
         VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1c_projected_ownership_integration_gate() {
+    use tempra_bytecode::BytecodeInstr as I;
+    let source = r#"
+        struct Group { items: Array(Array(Int)) }
+        struct Root { groups: Array(Group) }
+        fn make() -> Root { return Root { groups: [Group { items: [[7]] }] } }
+        fn change(inout view: Slice(Int)) { view[0] = 42 }
+        fn main() -> Int {
+            let temporary = make().groups[0].items[0][0..1]
+            let before = temporary[0]
+            var root = make()
+            change(inout root.groups[0].items[0][0..1])
+            let after = root.groups[0].items[0][0..1]
+            if before == 7 { return after[0] }
+            return 0
+        }
+    "#;
+    let compilation = compile_source(source).unwrap();
+    let module = compilation.bytecode();
+    let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+    assert_eq!(
+        main.code
+            .iter()
+            .filter(|i| matches!(i, I::ProjectReadIndexArray(_)))
+            .count(),
+        6
+    );
+    assert_eq!(
+        main.code
+            .iter()
+            .filter(|i| matches!(i, I::BorrowProjectedSliceMut(_)))
+            .count(),
+        1
+    );
+    assert!(!main.code.iter().any(|i| matches!(i, I::GetField(_))));
+    let bytes = tempra_bytecode::serialize::encode_module(module).unwrap();
+    let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 21);
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Int64(42)
+    );
+}
+
+#[test]
+fn a4_1c_projection_arena_allocation_is_visible_to_effects() {
+    let denied = r#"
+        @deny(alloc)
+        fn read(data: Array(Array(Int))) -> Int {
+            let view = data[0][0..1]
+            return view[0]
+        }
+        fn main() -> Int { 0 }
+    "#;
+    let error = compile_source(denied)
+        .err()
+        .expect("dynamic projection may allocate arena storage");
+    assert!(
+        matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{error:?}"
     );
 }

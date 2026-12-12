@@ -191,6 +191,7 @@ fn lower_function(
         value_to_local: HashMap::new(),
         inout_sources: HashMap::new(),
         slice_sources: HashMap::new(),
+        projected_slice_sources: HashMap::new(),
         slot_to_local: HashMap::new(),
         slot_types: HashMap::new(),
         value_types: HashMap::new(),
@@ -220,6 +221,7 @@ struct FunctionLowerer<'a> {
     value_to_local: HashMap<TirValueId, LocalId>,
     inout_sources: HashMap<TirValueId, TirSlotId>,
     slice_sources: HashMap<TirValueId, (TirSliceSource, TirValueId, TirValueId)>,
+    projected_slice_sources: HashMap<TirValueId, (TirSlotId, TirValueId, TirValueId, TirValueId)>,
     slot_to_local: HashMap<TirSlotId, LocalId>,
     slot_types: HashMap<TirSlotId, BytecodeType>,
     value_types: HashMap<TirValueId, BytecodeType>,
@@ -272,6 +274,11 @@ impl<'a> FunctionLowerer<'a> {
                     self.inout_sources.insert(*value, *slot);
                 } else if let TirInstr::BorrowSliceInout(value, source, start, end) = instr {
                     self.slice_sources.insert(*value, (*source, *start, *end));
+                } else if let TirInstr::BorrowProjectedSliceInout(value, slot, parent, start, end) =
+                    instr
+                {
+                    self.projected_slice_sources
+                        .insert(*value, (*slot, *parent, *start, *end));
                 }
             }
         }
@@ -388,7 +395,9 @@ impl<'a> FunctionLowerer<'a> {
                 }
                 self.store_res(*res)?;
             }
-            TirInstr::BorrowInout(_, _) | TirInstr::BorrowSliceInout(_, _, _, _) => {
+            TirInstr::BorrowInout(_, _)
+            | TirInstr::BorrowSliceInout(_, _, _, _)
+            | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _) => {
                 // Emitted at the callsite by load_val, not stored into a local.
             }
             TirInstr::InoutSliceGet(res, parameter, index) => {
@@ -866,6 +875,17 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn load_val(&mut self, id: TirValueId) -> Result<(), BytecodeLowerError> {
+        if let Some((slot, parent, start, end)) = self.projected_slice_sources.get(&id).copied() {
+            let local = *self
+                .slot_to_local
+                .get(&slot)
+                .ok_or_else(|| BytecodeLowerError::UnknownSlot(format!("${}", slot.0)))?;
+            self.load_val(parent)?;
+            self.load_val(start)?;
+            self.load_val(end)?;
+            self.emit(BytecodeInstr::BorrowProjectedSliceMut(local));
+            return Ok(());
+        }
         if let Some((source, start, end)) = self.slice_sources.get(&id).copied() {
             let local = match source {
                 TirSliceSource::Owner(slot) => *self
@@ -1019,6 +1039,7 @@ fn get_instr_res_id(instr: &TirInstr) -> Option<TirValueId> {
         TirInstr::Load(id, _)
         | TirInstr::BorrowInout(id, _)
         | TirInstr::BorrowSliceInout(id, _, _, _)
+        | TirInstr::BorrowProjectedSliceInout(id, _, _, _, _)
         | TirInstr::InoutSliceGet(id, _, _)
         | TirInstr::InoutSliceLen(id, _) => Some(*id),
         TirInstr::Add(id, _, _)

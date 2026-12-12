@@ -1007,7 +1007,7 @@ projected owners, single-write relaxation, indirect/ordinary erased ABI
 certification, HIR/VM parity, P0.7 and M5 remain open. Executable validation and
 final review are required; this is not a formal proof.
 
-### A4.1c.1 — Direct nominal field read loans (candidate)
+### A4.1c.1 — Direct nominal field read loans (validated baseline)
 
 First bounded projected-owner increment: direct array fields of certified
 owned structs (including concrete generic specializations) retain root-slot
@@ -1016,10 +1016,10 @@ returns. Whole-root conflicts remain conservative; no disjoint-field alias
 proof is attempted. Semantic revision 31, bytecode format 18, opcode 65 added.
 Nested/indexed and exclusive projections, temporary owners, whole-place
 inout projections, single-write relaxation, legacy slices, HIR/VM parity,
-P0.7 and M5 remain open. Candidate requires executable validation and review;
-not a formal proof.
+P0.7 and M5 remain open. Historical scope; executable validation and review completed in b468f57.
+Not a formal proof.
 
-### A4.1c.2a — Nested static field paths (candidate)
+### A4.1c.2a — Nested static field paths (validated baseline)
 
 Generalize direct nominal field reads to nonempty static field chains ending
 in an array of certified owned elements. Reuse opcode 65 and the constant
@@ -1028,10 +1028,10 @@ and whole-root liveness, including during bounds evaluation and forwarding.
 Semantic revision 32, bytecode format 19, opcode count 66; no new dependencies.
 Dynamic indices (A4.1c.2b), exclusive projected owners, temporary roots,
 whole-place inout projections, structural disjointness, legacy slice removal,
-HIR/VM parity, P0.7 and M5 remain open. Executable validation and final review
-are required; this is not a formal proof.
+HIR/VM parity, P0.7 and M5 remain open. Executable validation and review completed in 6684f4d.
+Not a formal proof.
 
-### A4.1c.2b.1 — Single indexed read projection (candidate)
+### A4.1c.2b.1 — Single indexed read projection (validated baseline)
 
 Certify one signed dynamic index surrounded by optional static nominal field
 chains on a local owned root. Acquire the prefix before index evaluation,
@@ -1041,4 +1041,32 @@ revision 33, format 20, opcode 66 added (67 total), no new dependencies.
 Multiple dynamic indices (A4.1c.2b.2), exclusive projected owners, temporary
 roots, whole-place inout projections, structural disjointness, legacy slice
 removal, single-write relaxation, HIR/VM parity, P0.7 and M5 remain open.
-Executable validation and final review are required; this is not a proof.
+Executable validation and review completed in 9bd46cc. Not a formal proof.
+
+
+### A4.1c — Projected ownership completion (candidate)
+
+Consolidated local-root projection gate on 9bd46cc: ordered repeated signed
+indices with optional static nominal field chains, read subviews and returns,
+exclusive projected slice direct calls and reborrows, and non-escaping read
+views of certified owned expression temporaries. Root acquisition precedes
+index and bound evaluation. A root-frame arena owns immutable indexed path
+metadata, reclaims unreachable entries and keeps descriptors Copy and non-owning.
+Exclusive mutation traverses the verified path and uses COW at each array.
+Anonymous temporary slots have a lexical non-escape boundary; their physical
+storage may remain until slot reuse or frame exit. Arena growth is classified
+as Alloc in addition to Panic. Semantic revision 35 (34 before the verifier
+review correction), bytecode format 21,
+opcode 67 added (68 total), no new dependencies.
+
+The TIR and bytecode verifiers conservatively preserve the possible exclusive
+element certificate on downgraded reads across forwarding, slicing and CFG
+joins; such descriptors cannot be reprojected or promoted. A fresh root read
+can be acquired after the previous loan ends. The review correction requires
+executable regression validation and final review. Projection of
+incoming whole-place inout aliases, general exclusive place arguments other than
+slices, structural disjointness, single-write relaxation, legacy slice removal,
+static/byte views, full HIR/VM parity, P0.7 and M5 remain open. No formal proof
+or certification of all projected places is claimed. Subsequent implementation
+and publication proceed by macro gate, not individual micro-feature: A4.1d–f,
+A4.2, A4.3, A4.4, A4.5, then Ownership Conformance Part II integration.

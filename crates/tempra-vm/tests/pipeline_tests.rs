@@ -1819,3 +1819,132 @@ fn a4_1c2b1_index_expression_runs_once() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1c_multiple_indices_are_frozen_and_forwarded() {
+    let source = r#"
+        fn tail(view: Slice(Int)) -> Slice(Int) { return view[1..2] }
+        fn main() -> Int {
+            var data: Array(Array(Array(Int))) = [[[20, 42], [5, 6]], [[7, 8]]]
+            var i = 0
+            var j = 0
+            let view = data[i][j][0..2]
+            i = 1
+            j = 1
+            let sub = tail(view)
+            let value = sub[0]
+            data = [[[9]]]
+            if i == 1 && j == 1 { return value }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c_mixed_indices_execute_once_in_order() {
+    let source = r#"
+        struct Group { items: Array(Array(Int)) }
+        struct Root { groups: Array(Group) }
+        fn next(inout index: Int) -> Int {
+            let previous = index
+            index = index + 1
+            return previous
+        }
+        fn main() -> Int {
+            let data = Root { groups: [Group { items: [[7], [42]] }, Group { items: [[8], [9]] }] }
+            var index = 0
+            let view = data.groups[next(inout index)].items[next(inout index)][0..1]
+            let value = view[0]
+            if index == 2 { return value }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c_exclusive_mixed_projection_reborrow_preserves_cow() {
+    let source = r#"
+        struct Group { items: Array(Array(Int)) }
+        struct Root { groups: Array(Group) }
+        fn exchange(inout view: Slice(Int), value: Int) -> Int {
+            let old = view[0]
+            view[0] = value
+            return old
+        }
+        fn forward(inout view: Slice(Int)) -> Int {
+            return exchange(inout view[1..2], 7)
+        }
+        fn main() -> Int {
+            var data = Root { groups: [Group { items: [[20, 42]] }] }
+            let before = data
+            let old = forward(inout data.groups[0].items[0][0..2])
+            if data.groups[0].items[0][1] == 7 && before.groups[0].items[0][1] == 42 {
+                return old
+            }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c_projected_exclusive_downgrade_and_sequential_promotion() {
+    let source = r#"
+        struct Record { items: Array(Int) }
+        struct Root { records: Array(Record) }
+        fn observe(inout view: Slice(Int)) -> Slice(Int) {
+            view[0] = 42
+            return view[0..1]
+        }
+        fn update(inout view: Slice(Int)) { view[0] = 7 }
+        fn main() -> Int {
+            var data = Root { records: [Record { items: [1] }] }
+            let read = observe(inout data.records[0].items[0..1])
+            let value = read[0]
+            update(inout data.records[0].items[0..1])
+            if data.records[0].items[0] == 7 { return value }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c_exclusive_static_field_and_owned_element() {
+    let source = r#"
+        struct Point { x: Int }
+        struct Inner { items: Array(Point) }
+        struct Root { inner: Inner }
+        fn update(inout view: Slice(Point)) -> Point {
+            let old = view[0]
+            view[0] = Point { x: 7 }
+            return old
+        }
+        fn main() -> Int {
+            var data = Root { inner: Inner { items: [Point { x: 42 }] } }
+            let before = data
+            let old = update(inout data.inner.items[0..1])
+            if data.inner.items[0].x == 7 && before.inner.items[0].x == 42 { return old.x }
+            return 0
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}
+
+#[test]
+fn a4_1c_temporary_projected_root_is_owned_once_and_can_forward() {
+    let source = r#"
+        struct Group { items: Array(Array(Int)) }
+        struct Root { groups: Array(Group) }
+        fn make() -> Root { return Root { groups: [Group { items: [[7], [20, 42]] }] } }
+        fn tail(view: Slice(Int)) -> Slice(Int) { return view[1..2] }
+        fn main() -> Int {
+            let view = make().groups[0].items[1][0..2]
+            let sub = tail(view)
+            return sub[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
+}

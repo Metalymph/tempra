@@ -498,3 +498,29 @@ values and nominal identity, and records the absolute index and suffix ID.
 The resulting descriptor remains Copy and non-owning. Existing subviews and
 borrowed returns preserve both fields. Multiple indices, projected writes,
 temporary roots and structural disjointness are not certified.
+
+
+### A4.1c — Projected ownership completion (candidate)
+
+Format 21 retains opcodes 65/66 and permits repeated `ProjectReadIndexArray`
+operations on a proven local root; each consumes a read descriptor and a
+signed index, then checks the actual selected array or nominal suffix. The
+absolute index is recorded once in an immutable root-frame arena edge. Paths
+share their parent edges, have a bounded depth, and are reclaimed when no
+physically present descriptor (or retained ancestor) references them. The arena
+may allocate; this is not a zero-allocation runtime contract.
+
+Opcode 67 `BorrowProjectedSliceMut(local)` encodes a single u32 local ID.
+Stack input, bottom to top: `ReadSlice`, signed start, signed end; output:
+`ExclusiveSlice`. The verifier requires exact local-root provenance, initialized
+non-incoming storage, and no competing live read or pending exclusive access.
+The runtime independently checks bounds, origin and active loans and converts
+the descriptor to an exclusive handle for a verified direct call. Existing
+exclusive element contracts, release, reborrow and downgrade rules apply.
+A downgraded read descriptor retains its exclusive element certificate and
+is not a valid input to opcode 66 or 67. Verification propagates this may-fact
+through direct borrowed returns, subviews, locals, duplication and CFG joins.
+A fresh local-root loan after the earlier read ends remains supported.
+Mutation walks the stored path and uses COW at each traversed array. No pointer
+or owned buffer is kept in the descriptor. The earlier single-write restriction
+for exclusive roots still applies. Format 20 is rejected by format 21.

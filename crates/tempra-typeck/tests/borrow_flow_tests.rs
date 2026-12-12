@@ -1927,3 +1927,55 @@ fn a4_1c2b1_indexed_root_is_protected_during_index_bounds_and_last_use() {
         rejected(&source, "borrow conflict");
     }
 }
+
+#[test]
+fn a4_1c_second_index_and_projected_exclusive_alias_conflicts() {
+    for body in [
+        "let view = data.groups[0].items[replace(inout data)][0..1]\n return view[0]",
+        "let view = data.groups[0].items[0][0..1]\n update(inout data.groups[0].items[0][0..1])\n return view[0]",
+        "update(inout data.groups[0].items[replace(inout data)][0..1])\n return 0",
+    ] {
+        let source = format!(r#"
+            struct Group {{ items: Array(Array(Int)) }}
+            struct Root {{ groups: Array(Group) }}
+            fn replace(inout data: Root) -> Int {{
+                data = Root {{ groups: [Group {{ items: [[7]] }}] }}
+                return 0
+            }}
+            fn update(inout view: Slice(Int)) {{ view[0] = 7 }}
+            fn main() -> Int {{
+                var data = Root {{ groups: [Group {{ items: [[42]] }}] }}
+                {body}
+            }}
+        "#);
+        rejected(&source, "borrow conflict");
+    }
+}
+
+#[test]
+fn a4_1c_temporary_root_is_lexical_and_cannot_escape_or_be_exclusive() {
+    let prelude = r#"
+        struct Root { items: Array(Int) }
+        fn make() -> Root { return Root { items: [42] } }
+        fn update(inout view: Slice(Int)) { view[0] = 7 }
+    "#;
+    accepted(&format!(
+        "{prelude} fn main() -> Int {{ let view = make().items[0..1] \n return view[0] }}"
+    ));
+    let error = check(&format!(
+        "{prelude} fn bad() -> Slice(Int) {{ return make().items[0..1] }}"
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains("borrow escape") || error.contains("borrow return"),
+        "{error}"
+    );
+    rejected(
+        &format!("{prelude} fn bad() {{ update(inout make().items[0..1]) }}"),
+        "certified mutable projected owner",
+    );
+    rejected(
+        &format!("{prelude} fn bad() {{ let root = make() \n update(inout root.items[0..1]) }}"),
+        "certified mutable projected owner",
+    );
+}

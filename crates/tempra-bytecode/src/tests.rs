@@ -461,7 +461,7 @@ fn closure_isa_roundtrip_reserves_stable_opcode_ids() {
 
     assert_eq!(BytecodeInstr::MakeClosure(target, 0).opcode_id(), 53);
     assert_eq!(BytecodeInstr::CallClosure(signature_id, 1).opcode_id(), 54);
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 67);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 68);
     let bytes = encode_module(&module).unwrap();
     assert_eq!(bytes, encode_module(&module).unwrap());
     let decoded = decode_artifact(&bytes).unwrap();
@@ -835,7 +835,7 @@ fn borrowed_closure_bytecode_opcode_identity_and_fail_closed() {
         BytecodeInstr::MakeClosureRef(FunctionId(0), 1).opcode_id(),
         56
     );
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 67);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 68);
     assert!(matches!(
         verify_module(&module),
         Err(BytecodeVerifyError::Unsupported(_))
@@ -1459,7 +1459,7 @@ fn mutable_slice_isa_reserves_stable_opcode_ids() {
     assert_eq!(BytecodeInstr::InoutSliceGet(LocalId(0)).opcode_id(), 60);
     assert_eq!(BytecodeInstr::InoutSliceSet(LocalId(0)).opcode_id(), 61);
     assert_eq!(BytecodeInstr::InoutSliceLen(LocalId(0)).opcode_id(), 62);
-    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 67);
+    assert_eq!(crate::opcode::BYTECODE_OPCODE_COUNT, 68);
 }
 
 /// Construct a typed closure with independently chosen target access metadata.
@@ -1571,7 +1571,7 @@ fn a1_raw_borrow_cannot_be_stored_as_ordinary_value() {
 fn a1_previous_loadlocal_format_is_rejected() {
     let module = a1_callable_access_fixture(2, vec![true, false]);
     let mut bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &20_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &21_u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&9_u32.to_le_bytes());
     assert!(matches!(
         decode_artifact(&bytes),
@@ -1621,7 +1621,7 @@ fn a3_2a_read_return_contract_roundtrip_and_format() {
     assert_eq!(function.params[0], BytecodeType::ReadSlice);
     assert_eq!(function.locals[3], BytecodeType::ReadSlice);
     assert_eq!(encode_module(&artifact.module).unwrap(), encoded);
-    assert_eq!(&encoded[4..8], &20_u32.to_le_bytes());
+    assert_eq!(&encoded[4..8], &21_u32.to_le_bytes());
     let mut old = encoded;
     old[4..8].copy_from_slice(&11_u32.to_le_bytes());
     assert!(matches!(
@@ -1742,7 +1742,7 @@ fn a3_2b1_downgrade_opcode_roundtrip() {
     let module = a3_2b1_downgrade_fixture();
     assert_eq!(BytecodeInstr::ReadInoutSlice(LocalId(0)).opcode_id(), 63);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &20_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &21_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].return_borrow, Some(0));
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
@@ -1862,7 +1862,7 @@ fn a3_2b2_bytecode_read_array_roundtrip_and_last_use() {
     let module = a3_2b2_read_array_fixture();
     assert_eq!(BytecodeInstr::BorrowReadArray(LocalId(0)).opcode_id(), 64);
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &20_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &21_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(decoded.module.functions[0].code, module.functions[0].code);
 }
@@ -2500,7 +2500,7 @@ fn a4_1b3_whole_place_contract_roundtrip_and_missing_metadata() {
     module.add_function(target);
     let bytes = encode_module(&module).unwrap();
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     let mut previous = bytes.clone();
     previous[4..8].copy_from_slice(&16_u32.to_le_bytes());
     assert!(matches!(
@@ -2644,7 +2644,7 @@ fn a4_1c1_projected_roundtrip_and_invalid_contract() {
     let mut module = a4_1c1_projected_fixture();
     crate::verify::verify_module(&module).unwrap();
     let bytes = encode_module(&module).unwrap();
-    assert_eq!(&bytes[4..8], &20_u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &21_u32.to_le_bytes());
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
     assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
     assert_eq!(module.functions[0].code[2].opcode_id(), 65);
@@ -2717,7 +2717,7 @@ fn a4_1c2a_nested_static_path_roundtrip_and_rejects_malformed_paths() {
     crate::verify::verify_module(&module).unwrap();
     let bytes = encode_module(&module).unwrap();
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
     let mut previous = bytes;
     previous[4..8].copy_from_slice(&18_u32.to_le_bytes());
@@ -2765,7 +2765,7 @@ fn a4_1c2b1_indexed_projection_roundtrip_and_rejects_invalid_suffix() {
     assert_eq!(BytecodeInstr::ProjectReadIndexArray(suffix).opcode_id(), 66);
     let bytes = encode_module(&module).unwrap();
     let decoded = decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(decoded.header.format_version, 20);
+    assert_eq!(decoded.header.format_version, 21);
     assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
     let mut previous = bytes;
     previous[4..8].copy_from_slice(&19_u32.to_le_bytes());
@@ -2782,7 +2782,9 @@ fn a4_1c2b1_indexed_projection_roundtrip_and_rejects_invalid_suffix() {
             BytecodeInstr::ProjectReadIndexArray(suffix),
         ],
     );
-    assert!(crate::verify::verify_module(&repeated).is_err());
+    // Repeated indexed projection is now structurally valid. The erased
+    // selected runtime value is checked independently at each step.
+    crate::verify::verify_module(&repeated).unwrap();
 
     let mut conflicting = module.clone();
     conflicting.functions[0].max_stack = 2;
@@ -2814,5 +2816,197 @@ fn a4_1c2b1_indexed_projection_roundtrip_and_rejects_invalid_suffix() {
                 .contains("invalid indexed projection suffix"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn a4_1c_projected_exclusive_promotion_roundtrips_and_rejects_aliases() {
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let suffix = module.add_constant(BytecodeConstant::FieldList(vec![]));
+    let mut callee = BytecodeFunction::new(
+        "write".into(),
+        vec![BytecodeType::ExclusiveSlice],
+        BytecodeType::Unit,
+    );
+    callee.inout_params = vec![true];
+    callee.exclusive_slice_elements.insert(0, Shape::Int64);
+    callee.locals = vec![BytecodeType::ExclusiveSlice];
+    callee.code = vec![BytecodeInstr::Return];
+    let target = module.add_function(callee);
+    let mut caller =
+        BytecodeFunction::new("main".into(), vec![BytecodeType::Any], BytecodeType::Unit);
+    caller.locals = vec![BytecodeType::Any, BytecodeType::Any, BytecodeType::Any];
+    caller.max_stack = 4;
+    caller.code = vec![
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(1)),
+        BytecodeInstr::LoadLocal(LocalId(0)),
+        BytecodeInstr::StoreLocal(LocalId(2)),
+        BytecodeInstr::BorrowReadArray(LocalId(1)),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ProjectReadIndexArray(suffix),
+        BytecodeInstr::ConstI64(zero),
+        BytecodeInstr::ConstI64(one),
+        BytecodeInstr::BorrowProjectedSliceMut(LocalId(1)),
+        BytecodeInstr::Call(target, 1),
+        BytecodeInstr::Return,
+    ];
+    module.add_function(caller);
+    assert_eq!(
+        BytecodeInstr::BorrowProjectedSliceMut(LocalId(1)).opcode_id(),
+        67
+    );
+    let bytes = encode_module(&module).unwrap();
+    let decoded = decode_and_verify_artifact(&bytes).unwrap();
+    assert_eq!(decoded.header.format_version, 21);
+    assert_eq!(encode_module(&decoded.module).unwrap(), bytes);
+    let mut previous = bytes;
+    previous[4..8].copy_from_slice(&20_u32.to_le_bytes());
+    assert!(matches!(
+        decode_artifact(&previous),
+        Err(BytecodeSerializeError::UnsupportedVersion)
+    ));
+
+    let mut wrong = module.clone();
+    wrong.functions[1].code[9] = BytecodeInstr::BorrowProjectedSliceMut(LocalId(2));
+    assert!(crate::verify::verify_module(&wrong).is_err());
+    let mut alias = module.clone();
+    alias.functions[1].code.insert(7, BytecodeInstr::Dup);
+    alias.functions[1]
+        .code
+        .splice(12..12, [BytecodeInstr::Len, BytecodeInstr::Pop]);
+    assert!(crate::verify::verify_module(&alias).is_err());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReviewReadOrigin {
+    Fresh,
+    Downgraded,
+    Forwarded,
+    Joined,
+    FreshForwarded,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReviewProjection {
+    Read,
+    Exclusive,
+    Observe,
+}
+
+fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> BytecodeModule {
+    use crate::function::BytecodeType as T;
+    use crate::opcode::{BytecodeInstr as I, InstrOffset};
+    use crate::owned_layout::OwnedReadShape as Shape;
+    let mut module = BytecodeModule::new();
+    let zero = module.add_constant(BytecodeConstant::Int64(0));
+    let one = module.add_constant(BytecodeConstant::Int64(1));
+    let suffix = module.add_constant(BytecodeConstant::FieldList(vec![]));
+    let shape = Shape::Array(Box::new(Shape::Int64));
+    let mut observe = BytecodeFunction::new("observe".into(), vec![T::ExclusiveSlice], T::ReadSlice);
+    observe.inout_params = vec![true];
+    observe.exclusive_slice_elements.insert(0, shape.clone());
+    observe.return_borrow = Some(0);
+    observe.locals = observe.params.clone();
+    observe.max_stack = 2;
+    observe.code = vec![I::ConstI64(zero), I::ConstI64(one), I::ReadInoutSlice(LocalId(0)), I::Return];
+    let observe = module.add_function(observe);
+    let mut forward = BytecodeFunction::new("forward".into(), vec![T::ReadSlice], T::ReadSlice);
+    forward.return_borrow = Some(0);
+    forward.locals = forward.params.clone();
+    forward.max_stack = 1;
+    forward.code = vec![I::LoadLocal(LocalId(0)), I::Return];
+    let forward = module.add_function(forward);
+    let mut write = BytecodeFunction::new("write".into(), vec![T::ExclusiveSlice], T::Unit);
+    write.inout_params = vec![true];
+    write.exclusive_slice_elements.insert(0, shape);
+    write.locals = write.params.clone();
+    write.code = vec![I::Return];
+    let write = module.add_function(write);
+
+    let root = LocalId(2);
+    let view = LocalId(3);
+    let mut main = BytecodeFunction::new("main".into(), vec![T::Any, T::Bool], T::Unit);
+    main.locals = vec![T::Any, T::Bool, T::Any, T::ReadSlice];
+    main.max_stack = 3;
+    main.code = vec![I::LoadLocal(LocalId(0)), I::StoreLocal(root)];
+    let fresh = [I::BorrowReadArray(root), I::ConstI64(zero), I::ProjectReadIndexArray(suffix)];
+    let downgrade = [I::ConstI64(zero), I::ConstI64(one), I::BorrowProjectedSliceMut(root), I::Call(observe, 1)];
+    if matches!(origin, ReviewReadOrigin::Joined) {
+        main.code.push(I::LoadLocal(LocalId(1)));
+        let branch = main.code.len();
+        main.code.push(I::JumpIfFalse(InstrOffset(0)));
+        main.code.extend(fresh);
+        main.code.extend(downgrade);
+        main.code.push(I::StoreLocal(view));
+        let jump = main.code.len();
+        main.code.push(I::Jump(InstrOffset(0)));
+        let else_offset = InstrOffset(main.code.len());
+        main.code[branch] = I::JumpIfFalse(else_offset);
+        main.code.extend(fresh);
+        main.code.push(I::StoreLocal(view));
+        let join_offset = InstrOffset(main.code.len());
+        main.code[jump] = I::Jump(join_offset);
+        main.code.push(I::LoadLocal(view));
+    } else {
+        main.code.extend(fresh);
+        if matches!(origin, ReviewReadOrigin::Downgraded | ReviewReadOrigin::Forwarded) {
+            main.code.extend(downgrade);
+        }
+        if matches!(origin, ReviewReadOrigin::Forwarded | ReviewReadOrigin::FreshForwarded) {
+            main.code.extend([
+                I::Call(forward, 1), I::ConstI64(zero), I::ConstI64(one), I::Slice,
+                I::StoreLocal(view), I::LoadLocal(view),
+            ]);
+        }
+    }
+    match action {
+        ReviewProjection::Read => main.code.extend([I::ConstI64(zero), I::ProjectReadIndexArray(suffix), I::Len, I::Pop]),
+        ReviewProjection::Exclusive => main.code.extend([I::ConstI64(zero), I::ConstI64(one), I::BorrowProjectedSliceMut(root), I::Call(write, 1)]),
+        ReviewProjection::Observe => main.code.extend([I::Len, I::Pop]),
+    }
+    main.code.push(I::Return);
+    module.add_function(main);
+    module
+}
+
+#[test]
+fn a4_1c_review_rejects_reprojection() {
+    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+        let module = a4_1c_review_fixture(origin, ReviewProjection::Read);
+        let error = crate::verify::verify_module(&module)
+            .expect_err("review regression: accepted downgraded reprojection");
+        assert!(format!("{error:?}").contains("downgraded exclusive slice"), "{origin:?}: {error:?}");
+        assert!(decode_and_verify_artifact(&encode_module(&module).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn a4_1c_review_rejects_repromotion() {
+    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+        let module = a4_1c_review_fixture(origin, ReviewProjection::Exclusive);
+        let error = crate::verify::verify_module(&module)
+            .expect_err("review regression: accepted downgraded repromotion");
+        assert!(format!("{error:?}").contains("downgraded exclusive slice"), "{origin:?}: {error:?}");
+        assert!(decode_and_verify_artifact(&encode_module(&module).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn a4_1c_review_preserves_supported_reads_and_fresh_promotion() {
+    for origin in [ReviewReadOrigin::Fresh, ReviewReadOrigin::FreshForwarded] {
+        for action in [ReviewProjection::Read, ReviewProjection::Exclusive] {
+            let module = a4_1c_review_fixture(origin, action);
+            crate::verify::verify_module(&module).unwrap();
+            decode_and_verify_artifact(&encode_module(&module).unwrap()).unwrap();
+        }
+    }
+    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+        let module = a4_1c_review_fixture(origin, ReviewProjection::Observe);
+        crate::verify::verify_module(&module).unwrap();
+        decode_and_verify_artifact(&encode_module(&module).unwrap()).unwrap();
     }
 }

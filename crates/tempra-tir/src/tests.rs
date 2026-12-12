@@ -2279,3 +2279,202 @@ fn a4_1c2b1_tir_indexed_projection_requires_exact_element_type() {
         assert_eq!(verify_module(&builder.module).is_ok(), valid);
     }
 }
+
+#[test]
+fn a4_1c_tir_multi_projection_and_exclusive_promotion_require_exact_root() {
+    for (wrong_root, alias) in [(false, false), (true, false), (false, true)] {
+        let mut builder = ModuleBuilder::new();
+        let mut callee = builder.new_function("write", TirType::Unit);
+        callee.add_inout_param(TirType::Slice(Box::new(TirType::Int64)));
+        let block = callee.new_block();
+        callee.set_current_block(block);
+        callee.build_ret(None).unwrap();
+        let target = callee.func.id;
+        builder.add_function(callee.build());
+        let inner = TirType::Array(Box::new(TirType::Int64));
+        let root_ty = TirType::Array(Box::new(TirType::Array(Box::new(inner.clone()))));
+        let mut func = builder.new_function("main", TirType::Unit);
+        let param = func.add_param(root_ty.clone());
+        let block = func.new_block();
+        func.set_current_block(block);
+        let root = func.build_slot(root_ty.clone(), Some("root")).unwrap();
+        let other = func.build_slot(root_ty, Some("other")).unwrap();
+        func.build_store(root, param).unwrap();
+        func.build_store(other, param).unwrap();
+        let parent = func.build_borrow_read_array(root).unwrap();
+        let zero = func.build_const(TirConst::Int64(0)).unwrap();
+        let one = func.build_const(TirConst::Int64(1)).unwrap();
+        let first = func
+            .build_project_read_index_array(parent, zero, vec![], inner)
+            .unwrap();
+        let view = func
+            .build_project_read_index_array(first, zero, vec![], TirType::Int64)
+            .unwrap();
+        let loan = func
+            .build_borrow_projected_slice_inout(
+                if wrong_root { other } else { root },
+                view,
+                zero,
+                one,
+            )
+            .unwrap();
+        func.build_call(target, vec![loan]).unwrap();
+        if alias {
+            func.build_len(view).unwrap();
+        }
+        func.build_ret(None).unwrap();
+        builder.add_function(func.build());
+        assert_eq!(
+            verify_module(&builder.module).is_ok(),
+            !wrong_root && !alias
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReviewReadOrigin {
+    Fresh,
+    Downgraded,
+    Forwarded,
+    Joined,
+    FreshForwarded,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReviewProjection {
+    Read,
+    Exclusive,
+    Observe,
+}
+
+fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> TirModule {
+    let mut module = ModuleBuilder::new();
+    let array = TirType::Array(Box::new(TirType::Int64));
+    let slice = TirType::Slice(Box::new(array.clone()));
+    let mut observe = module.new_function("observe", slice.clone());
+    observe.add_inout_param(slice.clone());
+    observe.func.return_borrow = Some(0);
+    let entry = observe.new_block();
+    observe.set_current_block(entry);
+    let zero = observe.build_const(TirConst::Int64(0)).unwrap();
+    let one = observe.build_const(TirConst::Int64(1)).unwrap();
+    let view = observe.build_read_inout_slice(0, zero, one).unwrap();
+    observe.build_ret(Some(view)).unwrap();
+    let observe_id = observe.func.id;
+    module.add_function(observe.build());
+
+    let mut forward = module.new_function("forward", slice.clone());
+    let input = forward.add_param(slice.clone());
+    forward.func.return_borrow = Some(0);
+    let entry = forward.new_block();
+    forward.set_current_block(entry);
+    forward.build_ret(Some(input)).unwrap();
+    let forward_id = forward.func.id;
+    module.add_function(forward.build());
+
+    let mut write = module.new_function("write", TirType::Unit);
+    write.add_inout_param(slice.clone());
+    let entry = write.new_block();
+    write.set_current_block(entry);
+    write.build_ret(None).unwrap();
+    let write_id = write.func.id;
+    module.add_function(write.build());
+
+    let root_ty = TirType::Array(Box::new(TirType::Array(Box::new(array.clone()))));
+    let mut main = module.new_function("main", TirType::Unit);
+    let input = main.add_param(root_ty.clone());
+    let flag = main.add_param(TirType::Bool);
+    let entry = main.new_block();
+    main.set_current_block(entry);
+    let root = main.build_slot(root_ty, Some("root")).unwrap();
+    let slot = main.build_slot(slice, Some("view")).unwrap();
+    main.build_store(root, input).unwrap();
+    let zero = main.build_const(TirConst::Int64(0)).unwrap();
+    let one = main.build_const(TirConst::Int64(1)).unwrap();
+    let view = if matches!(origin, ReviewReadOrigin::Joined) {
+        let yes = main.new_block();
+        let no = main.new_block();
+        let join = main.new_block();
+        main.build_condbr(flag, yes, no).unwrap();
+        // Visit the fresh predecessor first. Adding only the certificate
+        // fact at the join must trigger another worklist iteration.
+        main.set_current_block(yes);
+        let root_read = main.build_borrow_read_array(root).unwrap();
+        let fresh = main
+            .build_project_read_index_array(root_read, zero, vec![], array.clone())
+            .unwrap();
+        main.build_store(slot, fresh).unwrap();
+        main.build_br(join).unwrap();
+        main.set_current_block(no);
+        let root_read = main.build_borrow_read_array(root).unwrap();
+        let fresh = main
+            .build_project_read_index_array(root_read, zero, vec![], array.clone())
+            .unwrap();
+        let loan = main
+            .build_borrow_projected_slice_inout(root, fresh, zero, one)
+            .unwrap();
+        let read = main.build_call(observe_id, vec![loan]).unwrap();
+        main.build_store(slot, read).unwrap();
+        main.build_br(join).unwrap();
+        main.set_current_block(join);
+        main.build_load(slot).unwrap()
+    } else {
+        let root_read = main.build_borrow_read_array(root).unwrap();
+        let mut read = main.build_project_read_index_array(root_read, zero, vec![], array).unwrap();
+        if matches!(origin, ReviewReadOrigin::Downgraded | ReviewReadOrigin::Forwarded) {
+            let loan = main.build_borrow_projected_slice_inout(root, read, zero, one).unwrap();
+            read = main.build_call(observe_id, vec![loan]).unwrap();
+        }
+        if matches!(origin, ReviewReadOrigin::Forwarded | ReviewReadOrigin::FreshForwarded) {
+            read = main.build_call(forward_id, vec![read]).unwrap();
+            read = main.build_slice(read, zero, one).unwrap();
+            main.build_store(slot, read).unwrap();
+            read = main.build_load(slot).unwrap();
+        }
+        read
+    };
+    match action {
+        ReviewProjection::Read => {
+            let projected = main.build_project_read_index_array(view, zero, vec![], TirType::Int64).unwrap();
+            main.build_len(projected).unwrap();
+        }
+        ReviewProjection::Exclusive => {
+            let loan = main.build_borrow_projected_slice_inout(root, view, zero, one).unwrap();
+            main.build_call(write_id, vec![loan]).unwrap();
+        }
+        ReviewProjection::Observe => { main.build_len(view).unwrap(); }
+    }
+    main.build_ret(None).unwrap();
+    module.add_function(main.build());
+    module.module
+}
+
+#[test]
+fn a4_1c_review_rejects_reprojection() {
+    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+        let errors = verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Read))
+            .expect_err("review regression: accepted downgraded reprojection");
+        assert!(format!("{errors:?}").contains("downgraded exclusive slice"), "{origin:?}: {errors:?}");
+    }
+}
+
+#[test]
+fn a4_1c_review_rejects_repromotion() {
+    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+        let errors = verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Exclusive))
+            .expect_err("review regression: accepted downgraded repromotion");
+        assert!(format!("{errors:?}").contains("downgraded exclusive slice"), "{origin:?}: {errors:?}");
+    }
+}
+
+#[test]
+fn a4_1c_review_preserves_supported_reads_and_fresh_promotion() {
+    for origin in [ReviewReadOrigin::Fresh, ReviewReadOrigin::FreshForwarded] {
+        for action in [ReviewProjection::Read, ReviewProjection::Exclusive] {
+            verify_module(&a4_1c_review_fixture(origin, action)).unwrap();
+        }
+    }
+    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+        verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Observe)).unwrap();
+    }
+}

@@ -118,6 +118,7 @@ pub fn disassemble_function(
                 out.push_str(&format!("MakeClosureRef @{} captures={}\n", id.0, captures));
             }
             BytecodeInstr::BorrowSliceMut(id)
+            | BytecodeInstr::BorrowProjectedSliceMut(id)
             | BytecodeInstr::InoutSliceGet(id)
             | BytecodeInstr::InoutSliceSet(id)
             | BytecodeInstr::InoutSliceLen(id)

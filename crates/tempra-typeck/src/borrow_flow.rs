@@ -5,7 +5,8 @@
 //! sources whose provenance is representable by a local binding identity: it
 //! is not a replacement for interprocedural BorrowSummary inference.
 //!
-//! No runtime repair, copy insertion or implicit lifetime extension occurs.
+//! No runtime repair or implicit copy insertion occurs. Explicit slices of
+//! certified owned temporaries materialize anonymous block-local storage.
 
 use crate::context::{FunctionSignature, TypeContext, TypeExpansionBudget};
 use crate::error::TypeError;
@@ -64,6 +65,7 @@ struct Analyzer<'a> {
     nodes: Vec<Node>,
     loops: Vec<LoopExit>,
     expression_loans: HashMap<Span, Option<Loan>>,
+    temporary_owners: HashMap<Span, BindingId>,
     block_loans: HashMap<Span, Option<Loan>>,
     errors: Vec<TypeError>,
     facts: Vec<BorrowFact>,
@@ -81,6 +83,7 @@ impl<'a> Analyzer<'a> {
             nodes: Vec::new(),
             loops: Vec::new(),
             expression_loans: HashMap::new(),
+            temporary_owners: HashMap::new(),
             block_loans: HashMap::new(),
             errors: Vec::new(),
             facts: Vec::new(),
@@ -382,6 +385,9 @@ impl<'a> Analyzer<'a> {
                     return None;
                 }
                 let mut owners = self.source_owners(&slice.object);
+                if let Some(owner) = self.temporary_owners.get(&slice.span) {
+                    owners.insert(*owner);
+                }
                 if owners.is_empty() {
                     if let Some(loan) = self.loan_of(&slice.object) {
                         owners = loan.owners;
@@ -955,66 +961,106 @@ impl<'a> Analyzer<'a> {
                 self.finish_operands(previous, held)
             }
             HirExpression::Slice(s) => {
-                // The indexed lowering first acquires the prefix array loan,
-                // then evaluates one dynamic index. Protect the original root
-                // for both that index and the final slice bounds.
-                let mut candidate = s.object.as_ref();
-                let mut suffix = 0;
-                while let HirExpression::Member(member) = candidate {
-                    suffix += 1;
-                    candidate = member.object.as_ref();
-                }
-                if let HirExpression::Index(indexed) = candidate {
-                    let mut root = indexed.object.as_ref();
-                    let mut prefix = 0;
+                // Match the lowering's owned projection chain. Hold the loan
+                // across indices and bounds, never reevaluating the root.
+                let mut root = s.object.as_ref();
+                let mut indices = Vec::new();
+                let mut depth = 0;
+                let mut prefix_expr = root;
+                let mut valid = matches!(
+                    self.ctx.facts.expr_types.get(&root.span()),
+                    Some(Type::Array(_))
+                );
+                let prefix = loop {
+                    let mut fields = 0;
                     while let HirExpression::Member(member) = root {
-                        prefix += 1;
+                        fields += 1;
+                        depth += 1;
                         root = member.object.as_ref();
                     }
-                    let root_owned =
-                        self.ctx
-                            .facts
-                            .expr_types
-                            .get(&root.span())
-                            .is_some_and(|ty| {
-                                self.plain_type(ty)
-                                    && match ty {
-                                        Type::Array(_) => prefix == 0,
-                                        Type::Struct(_, _) => prefix > 0,
-                                        _ => false,
-                                    }
-                            });
-                    let array_prefix = matches!(
-                        self.ctx.facts.expr_types.get(&indexed.object.span()),
-                        Some(Type::Array(_))
-                    );
-                    let array_terminal = matches!(
-                        self.ctx.facts.expr_types.get(&s.object.span()),
-                        Some(Type::Array(_))
-                    );
-                    let signed_index = matches!(
-                        self.ctx.facts.expr_types.get(&indexed.index.span()),
-                        Some(Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64)
-                    );
-                    if matches!(root, HirExpression::Name(_, _))
-                        && root_owned
-                        && array_prefix
-                        && array_terminal
-                        && signed_index
-                        && prefix + suffix + 1 < 64
-                    {
-                        if let Some(loan) = self.loan_of(expr) {
-                            previous = self.expr(&indexed.object, previous);
-                            let (next, held) = self.hold_loan(loan, previous);
-                            previous = self.expr(&indexed.index, next);
-                            previous = self.expr(&s.start, previous);
-                            previous = self.expr(&s.end, previous);
-                            previous = self.finish_operands(previous, vec![held]);
-                            return self.place_access(&s.object, previous, s.span, false);
-                        }
-                        // No proven root: continue evaluating the original
-                        // expressions and let the existing diagnostics fire.
+                    if let HirExpression::Index(indexed) = root {
+                        depth += 1;
+                        valid &= matches!(
+                            self.ctx.facts.expr_types.get(&indexed.object.span()),
+                            Some(Type::Array(_))
+                        ) && matches!(
+                            self.ctx.facts.expr_types.get(&indexed.index.span()),
+                            Some(Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64)
+                        );
+                        indices.push(indexed.index.as_ref());
+                        prefix_expr = indexed.object.as_ref();
+                        root = prefix_expr;
+                    } else {
+                        break fields;
                     }
+                };
+                let root_owned = self
+                    .ctx
+                    .facts
+                    .expr_types
+                    .get(&root.span())
+                    .is_some_and(|ty| {
+                        self.plain_type(ty)
+                            && match ty {
+                                Type::Array(_) => prefix == 0,
+                                Type::Struct(_, _) => prefix > 0,
+                                _ => false,
+                            }
+                    });
+                if valid && depth < 64 && root_owned {
+                    if !matches!(root, HirExpression::Name(_, _))
+                        && self.source_owners(root).is_empty()
+                    {
+                        // The unnamed owner is lexically local, just like a
+                        // named declaration. Borrow-return and block-escape
+                        // checks use its distinct identity, not a fake name.
+                        let id = self.bindings.len();
+                        self.bindings.push(Binding {
+                            name: "<projection temporary>".into(),
+                            span: root.span(),
+                            returnable_borrow_source: false,
+                            loan: None,
+                        });
+                        self.temporary_owners.insert(s.span, id);
+                        previous = self.expr(
+                            if indices.is_empty() {
+                                s.object.as_ref()
+                            } else {
+                                prefix_expr
+                            },
+                            previous,
+                        );
+                        let mut node = Node::default();
+                        node.defines.insert(id);
+                        previous = self.node(previous, node);
+                    } else {
+                        previous = self.expr(
+                            if indices.is_empty() {
+                                s.object.as_ref()
+                            } else {
+                                prefix_expr
+                            },
+                            previous,
+                        );
+                    }
+                    if let Some(loan) = self.loan_of(expr) {
+                        let (next, held) = self.hold_loan(loan, previous);
+                        previous = next;
+                        for index in indices.into_iter().rev() {
+                            previous = self.expr(index, previous);
+                        }
+                        previous = self.expr(&s.start, previous);
+                        previous = self.expr(&s.end, previous);
+                        previous = self.finish_operands(previous, vec![held]);
+                        return self.place_access(&s.object, previous, s.span, false);
+                    }
+                    // A certified root without provenance is a diagnostic,
+                    // not permission to evaluate its operands a second time.
+                    self.error(
+                        "borrow provenance unavailable: projected slice has no owner".into(),
+                        s.span,
+                    );
+                    return previous;
                 }
                 previous = self.expr(&s.object, previous);
                 let mut held = Vec::new();

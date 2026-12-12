@@ -4,13 +4,86 @@ use crate::value::{VmBorrow, VmClosure, VmValue};
 use std::collections::HashSet;
 use std::rc::Rc;
 use tempra_bytecode::bytecode::BytecodeModule;
-use tempra_bytecode::constant::BytecodeConstant;
+use tempra_bytecode::constant::{BytecodeConstant, ConstId};
 use tempra_bytecode::function::{BytecodeSignature, BytecodeType, FunctionId, SignatureId};
 use tempra_bytecode::opcode::BytecodeInstr;
 use tempra_bytecode::owned_layout::{
     OwnedEnumLayouts, OwnedReadShape, OwnedStructLayouts, MAX_OWNED_LAYOUT_DEPTH,
 };
 use tempra_bytecode::verify::{local_value_is_live, verify_module};
+
+/// Immutable edge in an indexed projection path. Edges are shared by
+/// descendants and by copied/forwarded descriptors, never by owned values.
+#[derive(Clone, Copy, Debug)]
+struct ProjectionStep {
+    parent: Option<u32>,
+    index: usize,
+    suffix: ConstId,
+    depth: usize,
+    marked: bool,
+}
+
+/// Frame-owned storage. On exhaustion of free entries, retain only paths
+/// reachable from physically present descriptors (including dead SSA slots).
+/// Allocation never occurs in a descendant frame for an ancestor's root.
+#[derive(Default)]
+struct ProjectionArena {
+    steps: Vec<Option<ProjectionStep>>,
+}
+
+impl ProjectionArena {
+    fn step(&self, id: u32) -> Result<ProjectionStep, VmError> {
+        self.steps
+            .get(id as usize)
+            .and_then(|step| *step)
+            .ok_or_else(|| VmError::Message("expired projection path".into()))
+    }
+
+    fn mark(&mut self, mut id: Option<u32>) -> Result<(), VmError> {
+        while let Some(current) = id {
+            let step = self
+                .steps
+                .get_mut(current as usize)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| VmError::Message("expired projection path".into()))?;
+            if step.marked {
+                break;
+            }
+            step.marked = true;
+            id = step.parent;
+        }
+        Ok(())
+    }
+
+    fn path(
+        &self,
+        id: Option<u32>,
+    ) -> Result<([Option<ProjectionStep>; MAX_OWNED_LAYOUT_DEPTH], usize), VmError> {
+        let mut path = [None; MAX_OWNED_LAYOUT_DEPTH];
+        let Some(id) = id else {
+            return Ok((path, 0));
+        };
+        let depth = self.step(id)?.depth;
+        if depth == 0 || depth > path.len() {
+            return Err(VmError::Message("projection depth limit exceeded".into()));
+        }
+        let mut current = Some(id);
+        for position in (0..depth).rev() {
+            let step = self.step(
+                current.ok_or_else(|| VmError::Message("invalid projection chain".into()))?,
+            )?;
+            if step.depth != position + 1 {
+                return Err(VmError::Message("invalid projection chain".into()));
+            }
+            path[position] = Some(step);
+            current = step.parent;
+        }
+        if current.is_some() {
+            return Err(VmError::Message("invalid projection chain".into()));
+        }
+        Ok((path, depth))
+    }
+}
 
 pub struct Frame {
     /// Unique lifetime identity; never reused within this interpreter.
@@ -22,6 +95,7 @@ pub struct Frame {
     /// Transient exclusive owner loans acquired by the caller for this frame.
     /// Release them on every normal return, including nested calls.
     pub inout_loans: Vec<(u64, u32)>,
+    projections: ProjectionArena,
 }
 
 pub type NativeResolver = fn(&str, &str) -> Option<fn(&[VmValue]) -> Result<VmValue, String>>;
@@ -121,6 +195,7 @@ impl<'a> Interpreter<'a> {
             locals,
             stack: Vec::with_capacity(initial_max_stack),
             inout_loans: Vec::new(),
+            projections: ProjectionArena::default(),
         };
 
         self.call_stack.push(initial_frame);
@@ -279,6 +354,7 @@ impl<'a> Interpreter<'a> {
             64 => "BorrowReadArray",
             65 => "BorrowReadFieldArray",
             66 => "ProjectReadIndexArray",
+            67 => "BorrowProjectedSliceMut",
             _ => "Unknown",
         }
     }
@@ -625,6 +701,44 @@ impl<'a> Interpreter<'a> {
                     let handle = self.borrow_slice_mut(local, start, end)?;
                     self.push(VmValue::BorrowedLocal(handle))?;
                 }
+                BytecodeInstr::BorrowProjectedSliceMut(local) => {
+                    let end =
+                        usize::try_from(self.pop_i64()?).map_err(|_| VmError::ExpectedIntIndex)?;
+                    let start =
+                        usize::try_from(self.pop_i64()?).map_err(|_| VmError::ExpectedIntIndex)?;
+                    let VmValue::ReadLoan(mut handle) = self.pop_raw()? else {
+                        return Err(VmError::Message(
+                            "exclusive projection requires a live read descriptor".into(),
+                        ));
+                    };
+                    let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
+                    if handle.owner_frame != frame.token
+                        || handle.local_id != local
+                        || handle.element.is_some()
+                    {
+                        return Err(VmError::Message(
+                            "exclusive projection root mismatch".into(),
+                        ));
+                    }
+                    let (_, parent_start, parent_end) = self.read_loan_bounds(handle)?;
+                    let len = parent_end - parent_start;
+                    if start > end || end > len {
+                        return Err(VmError::InvalidSliceRange { start, end, len });
+                    }
+                    let key = (handle.owner_frame, handle.local_id.0);
+                    self.ensure_no_live_read_loan(key)?;
+                    if self.borrowed_sources.contains(&key) || self.exclusive_sources.contains(&key)
+                    {
+                        return Err(VmError::Message(
+                            "conflicting exclusive projected slice".into(),
+                        ));
+                    }
+                    self.borrowed_sources.insert(key);
+                    self.exclusive_sources.insert(key);
+                    handle.mutable = true;
+                    handle.range = Some((parent_start + start, parent_start + end));
+                    self.push(VmValue::BorrowedLocal(handle))?;
+                }
                 BytecodeInstr::BorrowReadArray(local) => {
                     let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
                     let value = frame
@@ -711,12 +825,9 @@ impl<'a> Interpreter<'a> {
                         ));
                     };
                     let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
-                    if handle.owner_frame != frame.token
-                        || handle.indexed.is_some()
-                        || handle.element.is_some()
-                    {
+                    if handle.owner_frame != frame.token || handle.element.is_some() {
                         return Err(VmError::Message(
-                            "indexed projection requires an unprojected local array loan".into(),
+                            "indexed projection requires a local owned array loan".into(),
                         ));
                     }
                     let (buffer, start, end) = self.read_loan_bounds(handle)?;
@@ -735,7 +846,13 @@ impl<'a> Interpreter<'a> {
                         ));
                     }
                     let len = self.indexed_projected_array(selected, suffix)?.len();
-                    handle.indexed = Some((absolute, suffix));
+                    let frame = self.call_stack.last_mut().ok_or(VmError::MissingReturn)?;
+                    handle.indexed = Some(Self::append_projection(
+                        frame,
+                        handle.indexed,
+                        absolute,
+                        suffix,
+                    )?);
                     handle.range = Some((0, len));
                     self.push(VmValue::ReadLoan(handle))?;
                 }
@@ -801,13 +918,9 @@ impl<'a> Interpreter<'a> {
                         .ok_or_else(|| {
                             VmError::Message("exclusive slice owner is no longer alive".into())
                         })?;
-                    let Some(Some(VmValue::Array(buffer))) =
-                        owner.locals.get_mut(handle.local_id.0 as usize)
-                    else {
-                        return Err(VmError::ExpectedArrayOrSlice);
-                    };
-                    // The owner slot is updated, never the descriptor or a detached copy.
-                    // Physical COW preserves value semantics for independent array copies.
+                    // Validate immutably first (above), then perform COW at
+                    // each traversed array, all the way to the terminal slot.
+                    let buffer = Self::projection_buffer_mut(self.module, owner, handle)?;
                     Rc::make_mut(buffer)[start + index] = value;
                 }
                 BytecodeInstr::InoutSliceLen(local) => {
@@ -1806,6 +1919,7 @@ impl<'a> Interpreter<'a> {
             locals,
             stack: Vec::with_capacity(max_stack),
             inout_loans: Vec::new(),
+            projections: ProjectionArena::default(),
         });
         Ok(())
     }
@@ -1934,6 +2048,166 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn append_projection(
+        frame: &mut Frame,
+        parent: Option<u32>,
+        index: usize,
+        suffix: ConstId,
+    ) -> Result<u32, VmError> {
+        let depth = match parent {
+            Some(id) => frame.projections.step(id)?.depth + 1,
+            None => 1,
+        };
+        if depth > MAX_OWNED_LAYOUT_DEPTH {
+            return Err(VmError::Message("projection depth limit exceeded".into()));
+        }
+        let step = ProjectionStep {
+            parent,
+            index,
+            suffix,
+            depth,
+            marked: false,
+        };
+        if !frame.projections.steps.iter().any(Option::is_none) {
+            // The popped parent is an additional root. Every other descriptor
+            // for this owner is in this frame: projection is local-only and
+            // descendants have returned before this instruction can execute.
+            for entry in frame.projections.steps.iter_mut().flatten() {
+                entry.marked = false;
+            }
+            frame.projections.mark(parent)?;
+            for value in frame.stack.iter().chain(frame.locals.iter().flatten()) {
+                if let VmValue::ReadLoan(handle) | VmValue::BorrowedLocal(handle) = value {
+                    if handle.owner_frame == frame.token {
+                        frame.projections.mark(handle.indexed)?;
+                    }
+                }
+            }
+            for entry in &mut frame.projections.steps {
+                if entry.is_some_and(|entry| !entry.marked) {
+                    *entry = None;
+                }
+            }
+        }
+        if let Some((id, entry)) = frame
+            .projections
+            .steps
+            .iter_mut()
+            .enumerate()
+            .find(|(_, entry)| entry.is_none())
+        {
+            let id = u32::try_from(id)
+                .map_err(|_| VmError::Message("projection arena exhausted".into()))?;
+            *entry = Some(step);
+            return Ok(id);
+        }
+        let id = u32::try_from(frame.projections.steps.len())
+            .map_err(|_| VmError::Message("projection arena exhausted".into()))?;
+        frame
+            .projections
+            .steps
+            .try_reserve(1)
+            .map_err(|_| VmError::Message("projection arena allocation failed".into()))?;
+        frame.projections.steps.push(Some(step));
+        Ok(id)
+    }
+
+    /// Resolve the array selected by a descriptor, without owning any part of it.
+    fn projection_buffer<'root>(
+        &self,
+        owner: &'root Frame,
+        handle: VmBorrow,
+    ) -> Result<&'root [VmValue], VmError> {
+        let value = owner
+            .locals
+            .get(handle.local_id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
+        let mut buffer = if let Some(field) = handle.field {
+            self.projected_array(value, field)?
+        } else if let VmValue::Array(buffer) = value {
+            buffer.as_slice()
+        } else {
+            return Err(VmError::ExpectedArrayOrSlice);
+        };
+        if handle.indexed.is_none() {
+            return Ok(buffer);
+        }
+        let (path, depth) = owner.projections.path(handle.indexed)?;
+        for step in path[..depth].iter().flatten() {
+            let selected = buffer
+                .get(step.index)
+                .ok_or(VmError::IndexOutOfBounds(step.index))?;
+            buffer = self.indexed_projected_array(selected, step.suffix)?;
+        }
+        Ok(buffer)
+    }
+
+    /// The immutable traversal and exact element contract have already been
+    /// checked by the write instruction. Re-enter only the verified path and
+    /// COW each traversed array to preserve independent value copies.
+    fn projection_buffer_mut<'root>(
+        module: &BytecodeModule,
+        owner: &'root mut Frame,
+        handle: VmBorrow,
+    ) -> Result<&'root mut Rc<Vec<VmValue>>, VmError> {
+        fn fields<'v>(
+            mut value: &'v mut VmValue,
+            path: &[String],
+        ) -> Result<&'v mut VmValue, VmError> {
+            for field in path {
+                let VmValue::Struct { fields, .. } = value else {
+                    return Err(VmError::ExpectedArrayOrSlice);
+                };
+                value = fields
+                    .iter_mut()
+                    .find(|(name, _)| name == field)
+                    .map(|(_, value)| value)
+                    .ok_or(VmError::ExpectedArrayOrSlice)?;
+            }
+            Ok(value)
+        }
+        let (path, depth) = owner.projections.path(handle.indexed)?;
+        let mut current = owner
+            .locals
+            .get_mut(handle.local_id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
+        if let Some(field) = handle.field {
+            let prefix = module
+                .constants
+                .get(field.0 as usize)
+                .and_then(tempra_bytecode::owned_layout::projected_field_path)
+                .ok_or(VmError::InvalidConstant(field.0))?;
+            current = fields(current, prefix)?;
+        }
+        for step in path[..depth].iter().flatten() {
+            let VmValue::Array(buffer) = current else {
+                return Err(VmError::ExpectedArrayOrSlice);
+            };
+            current = Rc::make_mut(buffer)
+                .get_mut(step.index)
+                .ok_or(VmError::IndexOutOfBounds(step.index))?;
+            let suffix = module
+                .constants
+                .get(step.suffix.0 as usize)
+                .and_then(|c| {
+                    tempra_bytecode::owned_layout::indexed_projection_suffix(
+                        c,
+                        &module.owned_struct_layouts,
+                    )
+                })
+                .ok_or(VmError::InvalidConstant(step.suffix.0))?;
+            if let Some((_, suffix)) = suffix.split_first() {
+                current = fields(current, suffix)?;
+            }
+        }
+        let VmValue::Array(buffer) = current else {
+            return Err(VmError::ExpectedArrayOrSlice);
+        };
+        Ok(buffer)
+    }
+
     fn read_loan_bounds(&self, handle: VmBorrow) -> Result<(&[VmValue], usize, usize), VmError> {
         if handle.mutable {
             return Err(VmError::Message("read loan cannot authorize writes".into()));
@@ -1946,24 +2220,7 @@ impl<'a> Interpreter<'a> {
             .iter()
             .find(|frame| frame.token == handle.owner_frame)
             .ok_or_else(|| VmError::Message("read loan owner frame is no longer alive".into()))?;
-        let value = owner
-            .locals
-            .get(handle.local_id.0 as usize)
-            .and_then(Option::as_ref)
-            .ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
-        let buffer = if let Some(field) = handle.field {
-            self.projected_array(value, field)?
-        } else if let VmValue::Array(buffer) = value {
-            buffer.as_slice()
-        } else {
-            return Err(VmError::ExpectedArrayOrSlice);
-        };
-        let buffer = if let Some((index, suffix)) = handle.indexed {
-            let selected = buffer.get(index).ok_or(VmError::IndexOutOfBounds(index))?;
-            self.indexed_projected_array(selected, suffix)?
-        } else {
-            buffer
-        };
+        let buffer = self.projection_buffer(owner, handle)?;
         if start > end || end > buffer.len() {
             return Err(VmError::InvalidSliceRange {
                 start,
@@ -2012,7 +2269,7 @@ impl<'a> Interpreter<'a> {
         Ok(self.next_frame_token)
     }
 
-    fn slice_owner(&self, handle: VmBorrow) -> Result<&Vec<VmValue>, VmError> {
+    fn slice_owner(&self, handle: VmBorrow) -> Result<&[VmValue], VmError> {
         if !handle.mutable
             || !self
                 .exclusive_sources
@@ -2027,11 +2284,7 @@ impl<'a> Interpreter<'a> {
             .iter()
             .find(|frame| frame.token == handle.owner_frame)
             .ok_or_else(|| VmError::Message("exclusive slice owner is no longer alive".into()))?;
-        let Some(Some(VmValue::Array(buffer))) = owner.locals.get(handle.local_id.0 as usize)
-        else {
-            return Err(VmError::ExpectedArrayOrSlice);
-        };
-        Ok(buffer.as_ref())
+        self.projection_buffer(owner, handle)
     }
 
     /// Resolve an incoming whole-array exclusive parameter without cloning
@@ -2561,5 +2814,50 @@ fn contains_read_loan(value: &VmValue) -> bool {
         VmValue::Closure(closure) => closure.captures.iter().any(contains_read_loan),
         VmValue::Slice { parent, .. } => parent.iter().any(contains_read_loan),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod projection_arena_tests {
+    use super::*;
+    use tempra_bytecode::function::LocalId;
+
+    #[test]
+    fn a4_1c_arena_reclaims_dead_paths_and_preserves_retained_ancestors() {
+        let mut frame = Frame {
+            token: 1,
+            function_id: FunctionId(0),
+            ip: 0,
+            locals: vec![],
+            stack: vec![],
+            inout_loans: vec![],
+            projections: ProjectionArena::default(),
+        };
+        let parent = Interpreter::append_projection(&mut frame, None, 10, ConstId(0)).unwrap();
+        let child =
+            Interpreter::append_projection(&mut frame, Some(parent), 20, ConstId(1)).unwrap();
+        frame.locals.push(Some(VmValue::ReadLoan(VmBorrow {
+            owner_frame: 1,
+            local_id: LocalId(0),
+            mutable: false,
+            range: Some((0, 1)),
+            element: None,
+            field: None,
+            indexed: Some(child),
+        })));
+        for i in 0..1000 {
+            let temporary =
+                Interpreter::append_projection(&mut frame, None, i, ConstId(0)).unwrap();
+            let _ =
+                Interpreter::append_projection(&mut frame, Some(temporary), i, ConstId(1)).unwrap();
+            let (path, depth) = frame.projections.path(Some(child)).unwrap();
+            assert_eq!(depth, 2);
+            assert_eq!(path[0].unwrap().index, 10);
+            assert_eq!(path[1].unwrap().index, 20);
+        }
+        assert!(frame.projections.steps.len() <= 4);
+        frame.locals.clear();
+        let _ = Interpreter::append_projection(&mut frame, None, 99, ConstId(0)).unwrap();
+        assert!(frame.projections.steps.len() <= 4);
     }
 }

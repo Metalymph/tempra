@@ -138,6 +138,10 @@ pub fn format_instr(instr: &TirInstr) -> String {
             "%{} = borrow_slice_inout {:?}, %{}, %{}",
             res.0, source, start.0, end.0
         ),
+        TirInstr::BorrowProjectedSliceInout(res, slot, parent, start, end) => format!(
+            "%{} = borrow_projected_slice_inout ${}, %{}, %{}, %{}",
+            res.0, slot.0, parent.0, start.0, end.0
+        ),
         TirInstr::InoutSliceGet(res, parameter, index) => format!(
             "%{} = inout_slice_get arg{}, %{}",
             res.0, parameter, index.0

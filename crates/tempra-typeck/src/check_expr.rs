@@ -2843,7 +2843,25 @@ fn check_function_call(
                                 expr.span(),
                             ),
                         },
-                        _ => ctx.error("inout slice requires a direct mutable owner", expr.span()),
+                        _ => {
+                            let mut root = slice.object.as_ref();
+                            loop {
+                                root = match root {
+                                    HirExpression::Member(member) => member.object.as_ref(),
+                                    HirExpression::Index(index) => index.object.as_ref(),
+                                    _ => break,
+                                };
+                            }
+                            let valid = matches!(root, HirExpression::Name(_, name)
+                                if ctx.scopes.lookup(name).is_some_and(|info| info.is_mutable
+                                    && !info.is_consumed && matches!(&info.ty, Type::Array(_) | Type::Struct(_, _))));
+                            if !valid {
+                                ctx.error(
+                                    "inout slice requires a certified mutable projected owner",
+                                    expr.span(),
+                                );
+                            }
+                        }
                     }
                 }
                 _ => ctx.error(
@@ -2885,6 +2903,21 @@ fn check_function_call(
                     None
                 };
                 let arg_ty = check_expression(ctx, arg_expr, expected_arg_ty.as_ref());
+                if resolved_inout[i] {
+                    if let HirExpression::Slice(slice) = &**arg_expr {
+                        if !matches!(slice.object.as_ref(), HirExpression::Name(_, _))
+                            && !matches!(
+                                ctx.facts.expr_types.get(&slice.object.span()),
+                                Some(Type::Array(_))
+                            )
+                        {
+                            ctx.error(
+                                "inout projected slice requires an array terminal",
+                                slice.span,
+                            );
+                        }
+                    }
+                }
                 arg_types.push(arg_ty);
             }
             None => arg_types.push(Type::Error),

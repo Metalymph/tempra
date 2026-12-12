@@ -588,6 +588,7 @@ fn opcode_ids_are_unique_and_within_bounds() {
         BytecodeInstr::ReadInoutSlice(LocalId(0)),
         BytecodeInstr::BorrowReadArray(LocalId(0)),
         BytecodeInstr::ProjectReadIndexArray(tempra_bytecode::constant::ConstId(0)),
+        BytecodeInstr::BorrowProjectedSliceMut(LocalId(0)),
         BytecodeInstr::BorrowReadFieldArray(
             LocalId(0),
             tempra_bytecode::constant::ConstId(0),

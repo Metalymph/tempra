@@ -216,6 +216,8 @@ pub enum TirInstr {
     BorrowInout(TirValueId, TirSlotId),
     /// Exclusive subview consumed by a direct call; bounds are relative to source.
     BorrowSliceInout(TirValueId, TirSliceSource, TirValueId, TirValueId),
+    /// Promote a verified local projection into a direct-call exclusive operand.
+    BorrowProjectedSliceInout(TirValueId, TirSlotId, TirValueId, TirValueId, TirValueId),
     /// Access an element or length of an incoming exclusive slice parameter.
     InoutSliceGet(TirValueId, usize, TirValueId),
     InoutSliceSet(usize, TirValueId, TirValueId),

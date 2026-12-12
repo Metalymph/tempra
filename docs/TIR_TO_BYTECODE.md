@@ -472,3 +472,28 @@ required. Whole-root conflict tracking and conservative Panic effects apply.
 The index and suffix are retained by value without retaining an array Rc.
 Ordinary erased ABI identity, multiple indices, incoming inout roots,
 projected writes, temporary roots and HIR/VM parity remain outside this gate.
+
+
+### A4.1c — Projected ownership completion (candidate)
+
+Lower a certified owned local or materialized expression root once, acquire a
+read loan to the first array prefix, and then lower each index left-to-right,
+followed by its static suffix through `ProjectReadIndexArray`. The exact
+intermediate and terminal TIR types must match the owned layout. Finally lower
+slice bounds. The source borrow-flow holds the root during every index and
+bound evaluation and through the last use of the resulting descriptor.
+
+For a mutable local projected slice argument, `BorrowProjectedSliceInout`
+records the root, parent view and bounds and is emitted as opcode 67 at the
+direct callsite. It cannot be stored, returned or captured as a raw exclusive
+value. Promotion requires that the consumed parent has the exact root origin
+and that no competing loan remains live. A possibly downgraded exclusive read
+descriptor retains its element certificate and cannot be reprojected or
+promoted; the verifier preserves this may-fact across forwarding, subviews,
+slots and CFG joins. A fresh loan from the root remains valid after the read
+ends. Temporary owned roots instead use
+anonymous frame slots and read loans with lexical non-escape checks. Physical
+storage is not necessarily released at lexical scope exit. Repeated index
+projection can allocate arena metadata; the effect analysis conservatively
+records Alloc and Panic. Incoming whole-place aliases and general projected
+non-slice inout arguments remain outside the gate.

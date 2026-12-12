@@ -66,7 +66,7 @@ const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
 // v16: exact exclusive-slice element contracts.
 // v17: exact erased whole-place inout contracts.
-const FORMAT_VERSION: u32 = 20;
+const FORMAT_VERSION: u32 = 21;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -403,6 +403,7 @@ fn write_instr(w: &mut impl Write, instr: &BytecodeInstr) -> io::Result<()> {
             write_u32(w, id.0)
         }
         BytecodeInstr::BorrowSliceMut(id)
+        | BytecodeInstr::BorrowProjectedSliceMut(id)
         | BytecodeInstr::InoutSliceGet(id)
         | BytecodeInstr::InoutSliceSet(id)
         | BytecodeInstr::InoutSliceLen(id)
@@ -889,6 +890,9 @@ fn read_instr(r: &mut impl Read) -> Result<BytecodeInstr, BytecodeSerializeError
             ConstId(read_u32(r)?),
         )),
         66 => Ok(BytecodeInstr::ProjectReadIndexArray(ConstId(read_u32(r)?))),
+        67 => Ok(BytecodeInstr::BorrowProjectedSliceMut(LocalId(read_u32(
+            r,
+        )?))),
         58 => {
             let target_id = FunctionId(read_u32(r)?);
             let mut count = [0u8; 2];

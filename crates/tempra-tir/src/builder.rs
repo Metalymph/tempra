@@ -147,6 +147,21 @@ impl FunctionBuilder {
         self.push_instr(TirInstr::InoutSliceSet(parameter, index, value))
     }
 
+    /// Exclusively borrow a projected array interval for a direct call.
+    pub fn build_borrow_projected_slice_inout(
+        &mut self,
+        slot: TirSlotId,
+        parent: TirValueId,
+        start: TirValueId,
+        end: TirValueId,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowProjectedSliceInout(
+            id, slot, parent, start, end,
+        ))?;
+        Ok(id)
+    }
+
     pub fn build_inout_slice_len(&mut self, parameter: usize) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
         self.push_instr(TirInstr::InoutSliceLen(id, parameter))?;

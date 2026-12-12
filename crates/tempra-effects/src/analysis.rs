@@ -1173,7 +1173,12 @@ fn classify_instruction(
     verified_value_types: Option<&HashMap<TirValueId, TirType>>,
     allocating_whole_place_slots: &HashSet<TirSlotId>,
 ) -> Option<(CapabilitySet, DirectCapabilitySource)> {
-    if matches!(instruction, TirInstr::BorrowSliceInout(_, _, _, _)) {
+    if matches!(
+        instruction,
+        TirInstr::BorrowSliceInout(_, _, _, _)
+            | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+    ) {
         return Some((
             CapabilitySet::singleton(Capability::Panic)
                 .union(CapabilitySet::singleton(Capability::Alloc)),
@@ -1296,13 +1301,14 @@ fn classify_instruction(
             }
             return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
         }
-        TirInstr::BorrowSliceInout(_, _, _, _) | TirInstr::ReadInoutSlice(_, _, _, _) => {
+        TirInstr::BorrowSliceInout(_, _, _, _)
+        | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
+        | TirInstr::ReadInoutSlice(_, _, _, _)
+        | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::InoutSliceSet(_, _, _) | TirInstr::InoutSliceLen(_, _) => return None,
-        TirInstr::Slice(_, _, _, _)
-        | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
-        | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => {
+        TirInstr::Slice(_, _, _, _) | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::Bytes(_, _) => (Capability::Alloc, DirectCapabilitySource::Bytes),
@@ -1436,6 +1442,7 @@ fn record_instruction_type(
         | TirInstr::BindInout(_, _)
         | TirInstr::Store(_, _)
         | TirInstr::BorrowSliceInout(_, _, _, _)
+        | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
         | TirInstr::InoutSliceSet(_, _, _) => None,
     };
 

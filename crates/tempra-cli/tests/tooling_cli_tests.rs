@@ -7,12 +7,8 @@ fn test_cli_check_json_valid() {
     let file_path = temp_dir.join("cli_valid.tmpr");
     fs::write(&file_path, "fn main() { let x = 123; }").unwrap();
 
-    let output = Command::new("cargo")
+    let output = Command::new(env!("CARGO_BIN_EXE_tempra"))
         .args([
-            "run",
-            "--bin",
-            "tempra",
-            "--",
             "check",
             "--json",
             &file_path.to_string_lossy(),
@@ -35,12 +31,8 @@ fn test_cli_diagnostics_json_invalid() {
     let file_path = temp_dir.join("cli_invalid.tmpr");
     fs::write(&file_path, "fn main() { let x: String = 123; }").unwrap();
 
-    let output = Command::new("cargo")
+    let output = Command::new(env!("CARGO_BIN_EXE_tempra"))
         .args([
-            "run",
-            "--bin",
-            "tempra",
-            "--",
             "diagnostics",
             "--json",
             &file_path.to_string_lossy(),
@@ -66,12 +58,8 @@ fn test_cli_symbols_json() {
     let file_path = temp_dir.join("cli_symbols.tmpr");
     fs::write(&file_path, "struct Point { x: Int64 } fn add(a: Int64) {}").unwrap();
 
-    let output = Command::new("cargo")
+    let output = Command::new(env!("CARGO_BIN_EXE_tempra"))
         .args([
-            "run",
-            "--bin",
-            "tempra",
-            "--",
             "symbols",
             "--json",
             &file_path.to_string_lossy(),

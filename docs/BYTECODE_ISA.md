@@ -401,3 +401,184 @@ struct/enum graphs; Option and Result remain built-in reserved enum names.
 MakeEnum retains its opcode and validates known certified payload types; VM
 checks actual erased payloads. Read-loan extraction checks the selected variant
 and all of its payloads recursively. No general typed Any ABI is introduced.
+
+### Format 16 — Exclusive slice element contracts (A4.1b.1 candidate)
+
+Immediately after each function's parameter access flags and before its return
+type, format 16 writes a `u32` count followed by `(u32 parameter_index,
+OwnedReadShape element)` entries in ascending parameter order. Each shape uses
+the existing bounded owned-layout encoding. Every `ExclusiveSlice` parameter
+has exactly one entry; no other parameter has an entry. Duplicate entries,
+missing contracts, invalid indices and unsupported shapes are rejected. The
+admitted shapes in this increment are Bool, Int64, UInt64, UInt8, Float64 and
+String. Aggregate shapes are reserved for later certification. Format 15
+artifacts are not decoded as format 16. The 65 opcodes and their encodings
+are unchanged.
+
+`InoutSliceGet` produces the certified stack type. `InoutSliceSet` requires a
+matching type or `Any` subject to a concrete runtime check. The borrow
+provenance verifier rejects a known exclusive reborrow with a different
+element shape, even for an empty interval. The VM checks each element of an
+initially borrowed erased interval without copying it, retains the certificate
+on the handle and enforces it on reads and writes. Nested typed reborrows retain
+the certificate. Read-only downgrades retain the leaf certificate and the
+existing lifetime checks. This is not a general typed array ABI.
+
+### A4.1b.2 — Exclusive aggregate elements (candidate)
+
+Format 16 already encodes recursive `OwnedReadShape` contracts, so no wire
+change or new instruction is required. `InoutSliceGet` and `InoutSliceSet`
+use the existing erased `Any` stack representation for aggregates; the
+verifier validates each complete contract root, including the depth of
+nominal references, and rejects absent, recursive or inconsistent layouts.
+Every reborrow from a typed exclusive parameter compares the full shape,
+not the erased stack type, including empty intervals. Whole-place aggregate
+reborrows are not admitted by this increment. The VM resolves a compact
+function/parameter contract key and validates the concrete initial interval
+and both the existing and replacement element before mutation. An ordinary
+`Any` argument or return of an exclusive-slice function must hold an owned
+value; exact ordinary aggregate ABI identity is not yet certified. Owned
+shape checking is bounded by the existing depth limit. Read-loan extraction
+of erased structural values now uses that same depth bound.
+
+### A4.1b.3 — Whole-place contracts (candidate)
+
+Format 17 adds a second canonical `u32` count and sorted `(u32 parameter,
+OwnedReadShape)` entries after the exclusive slice element table, before the
+return type. This table is required exactly for `Any` parameters marked
+`inout`; other parameters must not have entries. Scalar and String whole-place
+loans retain their exact stack type. Duplicate entries, excess counts and
+unclosed owned nominal layouts are rejected. Format 16 is not decoded as 17.
+
+The verifier compares exact whole-place parameter contracts on direct reborrow,
+including structurally empty values. It also checks leaf slice reborrows against
+the enclosing array contract. The VM checks actual owner values at entry and
+replacement values before writes through whole-place aliases. Hidden exclusive
+captures are checked at closure construction and invocation; capturing an
+incoming exclusive parameter remains prohibited. Existing frame,
+single-write, provenance and indirect callable restrictions remain. The 65
+opcodes and their encodings are unchanged.
+
+### A4.1c.1 — Direct nominal field read loan (candidate)
+
+Format 18 adds opcode 65 `BorrowReadFieldArray(local, owner_name, field_name)`;
+all operands are u32 IDs. The two constant IDs must name a certified nominal
+struct layout and an array field. The root is a frame-owned non-parameter
+local. The verifier tracks the entire root for initialization, conflicts,
+non-escape and last-use; sibling field disjointness is not inferred.
+The VM validates the concrete erased root against its complete nominal layout
+before constructing the non-owning descriptor. The descriptor stores the
+original frame, root slot, field constant ID and absolute array interval;
+no array Rc is retained. Forwarded read returns preserve the field identity.
+
+### A4.1c.2a — Nested static field paths (candidate)
+
+Format 19 extends opcode 65 `BorrowReadFieldArray(local, owner_name, path)`
+without changing its operand widths or the opcode count. A single field uses
+the existing String constant; a multi-field path uses the existing ordered
+FieldList constant (at least two entries). The path must be nonempty, contain
+nonempty names, and remain below the owned-layout depth limit. The verifier
+resolves every intermediate field to a certified nominal struct and requires
+an array terminal. The VM retains the same constant ID across subviews and
+borrowed returns; it walks the path by reference without cloning the root or
+retaining any buffer Rc. Root-level conflict tracking is unchanged. Indexed
+paths, projected exclusive loans and temporary owners remain outside this gate.
+
+### A4.1c.2b.1 — Single indexed read projection (candidate)
+
+Format 20 adds opcode 66 `ProjectReadIndexArray(suffix)`, with one u32
+constant ID. It consumes a local frame read loan and a signed Int64 index,
+producing a read loan over the selected array. The suffix is a FieldList:
+empty for an array element that is itself an array, otherwise the exact
+selected nominal name followed by a nonempty certified static field path.
+The verifier rejects invalid suffixes, nonlocal loan origins, incoming
+exclusive aliases and repeated indexed projection of the same descriptor.
+The VM validates the index within the source interval, checks selected owned
+values and nominal identity, and records the absolute index and suffix ID.
+The resulting descriptor remains Copy and non-owning. Existing subviews and
+borrowed returns preserve both fields. Multiple indices, projected writes,
+temporary roots and structural disjointness are not certified.
+
+
+### A4.1c — Projected ownership completion (candidate)
+
+Format 21 retains opcodes 65/66 and permits repeated `ProjectReadIndexArray`
+operations on a proven local root; each consumes a read descriptor and a
+signed index, then checks the actual selected array or nominal suffix. The
+absolute index is recorded once in an immutable root-frame arena edge. Paths
+share their parent edges, have a bounded depth, and are reclaimed when no
+physically present descriptor (or retained ancestor) references them. The arena
+may allocate; this is not a zero-allocation runtime contract.
+
+Opcode 67 `BorrowProjectedSliceMut(local)` encodes a single u32 local ID.
+Stack input, bottom to top: `ReadSlice`, signed start, signed end; output:
+`ExclusiveSlice`. The verifier requires exact local-root provenance, initialized
+non-incoming storage, and no competing live read or pending exclusive access.
+The runtime independently checks bounds, origin and active loans and converts
+the descriptor to an exclusive handle for a verified direct call. Existing
+exclusive element contracts, release, reborrow and downgrade rules apply.
+A downgraded read descriptor retains its exclusive element certificate and
+is not a valid input to opcode 66 or 67. Verification propagates this may-fact
+through direct borrowed returns, subviews, locals, duplication and CFG joins.
+A fresh local-root loan after the earlier read ends remains supported.
+Mutation walks the stored path and uses COW at each traversed array. No pointer
+or owned buffer is kept in the descriptor. The earlier single-write restriction
+for exclusive roots still applies. Format 20 is rejected by format 21.
+
+
+### A4.1d–f candidate — byte views and scalar cursor (format 23)
+
+`BorrowReadBytes(LocalId)` (opcode 68) has no stack operands and pushes one
+read-only Slice(UInt8) descriptor. Its local must be an initialized,
+frame-owned String; incoming inout aliases are not accepted by this draft.
+The view borrows the actual UTF-8 storage and uses byte offsets. The existing
+`Slice`, `GetIndex`, `Len`, direct read-slice calls and returns preserve its
+loan identity. Array reprojection and exclusive promotion are forbidden.
+The previous formats 21 and 22 are rejected. Opcode 46 (`Bytes`) is
+reserved and rejected by verification and execution; it no longer constructs
+an owning byte slice. `Slice` consumes an existing certified read view.
+Opcode 69 (`StringScalarAt`) pops a signed byte offset and a String, then
+pushes one owned scalar String. Negative, out-of-bounds and non-boundary
+offsets fail. This candidate is pending executable validation.
+
+### A4.1d–f dynamic-slice candidate (format 24)
+
+Opcode 70 `BorrowReadFieldBytes(local, owner_name, path)` uses a frame-owned
+nominal root and an exactly verified String field terminal. Opcode 71
+`ProjectReadIndexBytes(suffix)` consumes a certified array read descriptor
+and an Int64 index; the selected element (possibly through a nominal
+field suffix) must be a String. Both produce immutable UTF-8 byte views.
+The VM validates the concrete terminal; indexed paths use the existing
+frame projection arena. Neither operation copies the terminal byte buffer.
+The verifier preserves a conservative may-be-byte-view fact across loads,
+stores, subviews, direct return-borrow forwarding and control-flow joins.
+It forbids re-projection and exclusive promotion of such descriptors.
+Opcode 46 remains retired; IDs 0–69 are unchanged. Static storage is not
+implemented by this candidate. Executable validation is pending.
+
+### A4.1d–f internal static byte candidate (format 25)
+
+Opcode 72, `ConstStaticBytes(ConstId)`, pushes a read-only module-relative
+UTF-8 byte view. Constant tag 7 encodes its immutable UTF-8 payload using the
+existing string encoding. Ordinary String constants are not static producers.
+The return contract uses explicit tags: 0 Owned, 1 Borrowed with u32 parameter
+index, 2 Static. All prior opcode identities are unchanged; format 24 is
+rejected. Static views have checked ranges, no frame token and no exclusive
+promotion. Mixed static/parameter returns use the Borrowed contract. The
+module is borrowed for execution; host/native/opaque aggregate boundaries
+remain closed. No source syntax or persistent host lease is introduced.
+
+### Format 26: immutable scalar array storage (candidate)
+
+Format 26 preserves prior opcode and return-provenance tags. Constant tag 8
+encodes a homogeneous immutable scalar array: one kind byte, a little-endian
+u32 element count, then the payload. Kind 0 is Bool (canonical bytes 0 or 1),
+1 is Int64, 2 is UInt64, 3 is UInt8, 4 is Float64 (exact IEEE bits). The 64-bit
+payloads are little-endian. Unknown kinds, noncanonical booleans and insufficient
+payload bytes are rejected; typed empty arrays are valid. Opcode 73
+`ConstStaticArray(ConstId)` requires the matching constant kind and yields a
+read-only view. Opcode 72 `ConstStaticBytes` remains distinct; both resolve to
+module-relative `StaticView` in the VM, with checked element ranges and no
+frame token. Host/native ingress and egress, opaque aggregation and exclusive
+promotion remain closed. Format 25 is incompatible. The Rust VM enum name
+changes from `StaticBytes` to `StaticView`; this is not a source-language change.

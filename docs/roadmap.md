@@ -951,3 +951,265 @@ replacement and conservative exclusion of borrowed variants. Semantic revision
 specialization (A4.1a.2c.3), nested refutable patterns, generalized ABI identity
 and the remaining P0.7 ownership gates stay open. This increment does not
 establish full ownership conformance or a formal proof.
+
+### A4.1a.2c.3 — Generic enum certification (candidate)
+
+Preserve checked constructor type arguments in HIR and canonical enum
+specialization identities in TIR. Instantiate all variant payloads with the
+existing bounded generic substitution algorithm and mixed nominal closure
+proof. Add regressions for distinct specializations, finite nesting, owned
+read loans, borrowed variants, expansion limits and serialized artifacts.
+Semantic revision 27; format 15 and the existing opcode set are unchanged.
+Concrete expected-type constructor resolution is retained; generic callable
+constructor bodies with unresolved arguments, recursive layouts, generalized
+ABI identity and the remaining P0.7/M5 gates remain open. Validation and final
+review are required before closing this increment.
+
+### A4.1b.1 — Typed exclusive slice leaf elements (candidate)
+
+First increment of exclusive loan generalization: persist exact owned element
+contracts for direct exclusive slice parameters using the existing shape codec;
+verify contracts and reborrow compatibility independently of source lowering.
+Extend the scalar slice path to String elements, including direct mutation,
+reborrow and read-only downgrade. Verify concrete erased intervals at the VM
+boundary and preserve allocation-sensitive effects and loan liveness.
+Semantic revision 28, format 16, existing opcode set unchanged. Aggregate
+exclusive elements and non-scalar whole-place loans remain open, as do A4.1b,
+P0.7 and M5. The existing single-write owner restriction also remains:
+sequential exclusive calls after a downgraded view's last use are in scope,
+but whole-owner reassignment after an exclusive slice borrow remains a known
+frontend/bytecode conformance gap to resolve in A4.1b/A4.3 before A4.5.
+This is a bounded implementation candidate, not a proof.
+
+### A4.1b.2 — Exclusive aggregate elements (candidate)
+
+Generalize direct exclusive slice loans to concrete owned structural and
+nominal aggregates. Reuse complete nominal closure certification, persist
+exact recursive contracts in format 16, and retain their identity in VM
+handles across equal-shape reborrows and read downgrades. Validate erased
+intervals and replacement values recursively, preserving COW and existing
+liveness restrictions. Ordinary aggregate ABI identity remains erased;
+ownedness is checked at the new direct-call boundaries. Semantic revision
+29; no new opcodes or dependencies. Non-scalar whole-place loans and
+reborrows from them, direct Unit elements, projected owners, the single-write
+restriction, HIR/VM parity, P0.7 and M5 remain open. This candidate requires
+executable validation and final review; it is not a formal proof.
+
+### A4.1b.3 — Whole-place owned contracts (candidate)
+
+Retain exact leaf types and independently serialized owned aggregate contracts
+for direct whole-place `inout` parameters. Check closed layouts in TIR and
+bytecode, reject reborrow shape changes, validate owner and replacement values
+at the VM boundary, and record allocation effects of materializing non-array
+owned bound values. Semantic revision 30; bytecode format 17; no new opcodes or
+dependencies. Whole-place aggregate slice/read subview generalization,
+projected owners, single-write relaxation, indirect/ordinary erased ABI
+certification, HIR/VM parity, P0.7 and M5 remain open. Executable validation and
+final review are required; this is not a formal proof.
+
+### A4.1c.1 — Direct nominal field read loans (validated baseline)
+
+First bounded projected-owner increment: direct array fields of certified
+owned structs (including concrete generic specializations) retain root-slot
+provenance through non-owning read views, subviews and verified direct read
+returns. Whole-root conflicts remain conservative; no disjoint-field alias
+proof is attempted. Semantic revision 31, bytecode format 18, opcode 65 added.
+Nested/indexed and exclusive projections, temporary owners, whole-place
+inout projections, single-write relaxation, legacy slices, HIR/VM parity,
+P0.7 and M5 remain open. Historical scope; executable validation and review completed in b468f57.
+Not a formal proof.
+
+### A4.1c.2a — Nested static field paths (validated baseline)
+
+Generalize direct nominal field reads to nonempty static field chains ending
+in an array of certified owned elements. Reuse opcode 65 and the constant
+pool's String/FieldList representations; preserve a Copy non-owning descriptor
+and whole-root liveness, including during bounds evaluation and forwarding.
+Semantic revision 32, bytecode format 19, opcode count 66; no new dependencies.
+Dynamic indices (A4.1c.2b), exclusive projected owners, temporary roots,
+whole-place inout projections, structural disjointness, legacy slice removal,
+HIR/VM parity, P0.7 and M5 remain open. Executable validation and review completed in 6684f4d.
+Not a formal proof.
+
+### A4.1c.2b.1 — Single indexed read projection (validated baseline)
+
+Certify one signed dynamic index surrounded by optional static nominal field
+chains on a local owned root. Acquire the prefix before index evaluation,
+retain the absolute index and suffix in the Copy non-owning descriptor, and
+preserve whole-root liveness and direct read-return provenance. Semantic
+revision 33, format 20, opcode 66 added (67 total), no new dependencies.
+Multiple dynamic indices (A4.1c.2b.2), exclusive projected owners, temporary
+roots, whole-place inout projections, structural disjointness, legacy slice
+removal, single-write relaxation, HIR/VM parity, P0.7 and M5 remain open.
+Executable validation and review completed in 9bd46cc. Not a formal proof.
+
+
+### A4.1c — Projected ownership completion (validated baseline)
+
+Consolidated local-root projection gate on 9bd46cc: ordered repeated signed
+indices with optional static nominal field chains, read subviews and returns,
+exclusive projected slice direct calls and reborrows, and non-escaping read
+views of certified owned expression temporaries. Root acquisition precedes
+index and bound evaluation. A root-frame arena owns immutable indexed path
+metadata, reclaims unreachable entries and keeps descriptors Copy and non-owning.
+Exclusive mutation traverses the verified path and uses COW at each array.
+Anonymous temporary slots have a lexical non-escape boundary; their physical
+storage may remain until slot reuse or frame exit. Arena growth is classified
+as Alloc in addition to Panic. Semantic revision 35 (34 before the verifier
+review correction), bytecode format 21,
+opcode 67 added (68 total), no new dependencies.
+
+The TIR and bytecode verifiers conservatively preserve the possible exclusive
+element certificate on downgraded reads across forwarding, slicing and CFG
+joins; such descriptors cannot be reprojected or promoted. A fresh root read
+can be acquired after the previous loan ends. The review correction passed executable validation and review; consolidated
+commit fdde348. Projection of
+incoming whole-place inout aliases, general exclusive place arguments other than
+slices, structural disjointness, single-write relaxation, legacy slice removal,
+static/byte views, full HIR/VM parity, P0.7 and M5 remain open. No formal proof
+or certification of all projected places is claimed. Subsequent implementation
+and publication proceed by macro gate, not individual micro-feature: A4.1d–f,
+A4.2, A4.3, A4.4, A4.5, then Ownership Conformance Part II integration.
+
+
+### A4.1d–f — Slice model completion (work in progress)
+
+Cumulative candidate on baseline c390ad3. The preceding revision 36 / format
+22 draft (frame-owned `String.bytes()`) passed local executable validation.
+The current candidate adds Unicode scalar iteration and removes the legacy
+owning `VmValue::Slice` representation from the VM. `Bytes` (opcode 46) is
+reserved and rejected; `Slice` requires an existing certified read view.
+`StringScalarAt` (opcode 69) extracts an owned scalar String using a checked
+UTF-8 byte offset. Direct String iteration and the owned String iterator use
+incremental byte cursors. This does not certify allocation-free iteration or
+asymptotic runtime cost. Semantic revision 37, bytecode format 23, 70 opcode
+IDs including the retired opcode 46. No new dependencies.
+
+The revision 37 / format 23 candidate passed the workspace gate on Darwin
+ARM64 (validated tree `7614d9b959ba6ed84550b2b979e101e75781a714`).
+The next cumulative dynamic-slice candidate is revision 38 / format 24.
+It adds projected String byte terminals (opcodes 70 and 71), immutable
+byte-view provenance preserved across subviews, direct-call forwarding and
+CFG joins, and local borrowed slice iterators represented as a certified
+read slot plus an independent integer cursor. Indexed projection arena
+allocation remains visible to effects. HIR string loops advance incrementally
+and HIR slice iterator copies have independent cursors.
+
+Executable validation of revision 38 is pending. Static storage and static
+return provenance remain open: v0.4 requires proof of actual immutable static
+storage, and ordinary `let` or `comptime` cannot supply it. No new public
+static source syntax is introduced by this candidate. General iterator
+forwarding, aggregate representation and assignment beyond supported local
+construction/copy/next are not certified. HIR still uses owning SliceParent
+storage; TIR interpreter loan parity and the final macro conformance gate
+remain open. P0.7 and M5 remain open. No formal proof is claimed.
+
+The revision 38 / format 24 dynamic-slice candidate passed the workspace gate
+on Darwin ARM64 (validated tree `ecc05a20f2a426c05330e8f3c6ee04d4582ba611`).
+The subsequent lifetime candidate (semantic revision 39, format 24 unchanged)
+replaces HIR owning SliceParent buffers with weak lexical slot references and
+field/index paths. Lexical scopes own temporary and shadowed declaration roots;
+byte observations resolve the original UTF-8 buffer without a byte-vector copy.
+Ordinary HIR function and closure return paths reject directly expired views.
+HIR raw/host aggregate boundaries, mutable slot generation and ordinary array
+copy-on-write parity are not certified by this change. Local SliceIter
+reassignment is allowed only with the same single certified read origin; the
+lowering stores both RHS components before replacing either destination component.
+The TIR micro-step interpreter gains private slot-bound byte views, subviews,
+length, indexing and direct-call forwarding; public entry/return does not accept
+frame loans. Its array, projected and exclusive loan execution coverage remains
+open. Static source/storage origin and static return provenance are still open;
+no new public syntax or implicit static promotion is introduced. General iterator
+ABI, structural borrow contracts and the final macro gate remain open. Executable
+validation of revision 39 passed the workspace gate on Darwin ARM64 (validated
+Git tree `5156b012077e275b53afb7f52a934e1744a36204`, 2,035 passing tests,
+one ignored benchmark). P0.7 and M5 remain open.
+
+The runtime integrity candidate (semantic revision 40, bytecode format 24)
+adds generation-checked HIR owner slots, copy-on-write mutation of array
+storage on supported direct assignment and slice-write paths, and independent
+owned ArrayIter cursors. Whole-slot replacement and ordinary array writes
+invalidate old HIR descriptors; writes through an existing slice preserve its
+generation. Projection traversal detaches owning array copies along the path.
+HIR ordinary returns recursively reject expired views, including views inside
+aggregates; public main/function/closure value boundaries reject dynamic views.
+This does not certify raw RuntimeEnv or all host-provided mutable storage, nor
+introduce runtime exclusivity for untyped HIR slices. The HIR remains a reference
+interpreter, and its owning values may incur allocations when copying or scanning.
+The VM rejects both read and exclusive/whole-place frame descriptors at external
+value boundaries, including native results discarded by Unit-returning calls.
+Internal verified closure captures and direct-call borrowing remain separate.
+Controlled execution failures release frames and outstanding source loans before
+reentry. Host aggregate inspection has a conservative nesting limit (128),
+not a general resource-budget or hostile-host isolation guarantee.
+
+Executable validation of revision 40 is pending. General borrowed iterator ABI,
+static storage origin and static return provenance, general projected mutable
+place handling, TIR array/exclusive execution parity, full host boundary parity
+and the final slice conformance gate remain open. No new static syntax or
+implicit promotion is introduced. No formal proof is claimed.
+
+The revision 40 / format 24 runtime integrity v2 candidate passed its workspace
+and roadmap gates (Darwin ARM64, tree `d3cf330ef727c2ff22d363f8afc51a7a8cf79806`,
+2,049 passing tests and one ignored benchmark). Revision 41 / format 24 adds a
+restricted direct-call borrowed iterator ABI. A closed generic `Iterator`
+observer taking one builtin SliceIter of a scalar or String item can copy its
+cursor by value, or advance the caller's cursor via inout. Source certification
+requires a concrete specialization, the recognized non-escaping body and a
+live read origin. TIR lowering splits the parameter into a read slice and an
+integer cursor, reusing verified scalar inout for the latter. The ordinary
+aggregate, callback and external ABI restrictions are unchanged. This is not
+a general structural iterator contract or transitive forwarding proof.
+The first revision 41 workspace run compiled successfully but failed four
+positive ABI regressions at the call-site lowering contract: checked Int items
+were reconstructed as Int64. The correction admits only this existing source
+alias at the item boundary, retains the checked specialization identity, and
+rejects unrelated erased scalar types. Regression coverage includes the full
+primitive compatibility matrix and distinct inferred/explicit integer
+specializations through verified artifact roundtrip. Executable validation of
+the corrected revision 41 is pending. Static proof rejection tests
+and the proposed internal storage contract are documented in
+`SLICE_STATIC_PROVENANCE_DESIGN.md`. No static storage or new return provenance
+encoding is implemented; no implicit promotion is allowed. General borrowed
+iterator contracts, static storage and return provenance, full backend parity,
+the final slice gate, P0.7 and M5 remain open.
+
+The revision 41 ABI v2 candidate passed the workspace and roadmap gates
+(user-reported tree `94a3872cecb60ff319827598749d81a45e9f7088`, all 14 named
+regressions passed). Revision 42 / format 25 introduces an internal immutable
+UTF-8 module byte producer, explicit Owned/Borrowed/Static return contracts,
+verified forwarding and conservative mixed provenance joins. The TIR
+interpreter and VM resolve the module data without retaining producer frames.
+Public entry, return, native and opaque aggregate/capture boundaries remain
+closed to these descriptors. No public static declaration, implicit promotion,
+static array storage, general borrowed iterator forwarding or full interpreter
+parity is claimed. Executable validation, the final slice conformance gate,
+P0.7 and M5 remain open.
+
+Revision 42 / format 25 passed executable validation at tree
+`be406876f418eea51b2a52c936535bf9160472ad`: 2,074 passed, zero failed,
+one ignored benchmark. Revision 43 / format 26 is the consolidated slice
+integration candidate. It adds internal immutable scalar array storage
+(Bool, Int64, UInt64, UInt8, Float64), checked module-relative views in TIR
+and Ergal, canonical encoding including typed empty arrays, and closed
+same-module acyclic iterator forwarding chains ending in a certified observer.
+The forwarding ABI preserves the read descriptor and by-value/exclusive
+cursor distinction, and emits actual direct calls for effect propagation.
+See `SLICE_CONFORMANCE_GATE.md` for the acceptance boundary. Executable
+validation remains pending; no public storage syntax, module-unload lease,
+static aggregate persistence, unrestricted iterator ABI, or complete HIR/TIR
+array and exclusive parity is certified. A4.1d–f, P0.7 and M5 remain open.
+
+The first revision 43 integration run compiled and completed the workspace
+suite at tree `96e15dfe85bf401250781c85acd14c3918e77f38` (2,088 passed,
+2 failed, one ignored). Both failures were in HIR execution of certified
+iterator forwarding chains: the runtime still required a terminal observer
+at the initial call boundary. Integration v2 records the checked symbolic
+edge identity in HIR, rechecks the entire acyclic same-module chain and
+cursor access mode before execution, and instantiates the next concrete
+contract on a local clone of each wrapper. Normal function frames and
+comptime accounting are retained; unchecked or corrupted edges fail closed.
+The TIR lowering requires the same checked edge identity. No wire or semantic
+revision increment is needed relative to the unaccepted revision 43 candidate.
+Executable validation of the correction remains pending; closure blockers
+in `SLICE_CONFORMANCE_GATE.md` remain open.

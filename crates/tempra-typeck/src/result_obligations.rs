@@ -387,10 +387,10 @@ fn result_pattern_variant(pattern: &HirPattern) -> Option<&str> {
     }
 }
 
-/// R2.5a: infer consumption only for a direct, unconditional,
-/// exhaustive Ok/Err match on a Result parameter.
-///
-/// More complex control flow and transitive contracts belong to later phases.
+// R2.5a: infer consumption only for a direct, unconditional,
+// exhaustive Ok/Err match on a Result parameter.
+//
+// More complex control flow and transitive contracts belong to later phases.
 
 // R2.5c: multiparameter consumption contracts.
 //

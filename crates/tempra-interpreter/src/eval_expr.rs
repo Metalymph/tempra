@@ -2,7 +2,9 @@ use crate::arithmetic::div_u8;
 use crate::control_flow::ControlFlow;
 use crate::env::RuntimeEnv;
 use crate::interpreter::Interpreter;
-use crate::value::{OptionValue, RegexValue, StructInstance, Value};
+use crate::value::{
+    BorrowPlace, OptionValue, OwnerSlot, RegexValue, SliceParent, SliceValue, StructInstance, Value,
+};
 use std::collections::HashMap;
 use tempra_hir::*;
 use tempra_runtime::{
@@ -352,508 +354,7 @@ impl Interpreter {
                     },
                 }
             }
-            HirExpression::Binary(binary) => {
-                // Phase 7: Special handling for Assignment to avoid evaluating LHS as an expression
-                // (which would incorrectly trigger 'get' hooks instead of 'set' hooks)
-                if binary.op == HirBinaryOp::Assign {
-                    let right = match self.eval_expression_internal(&binary.right, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-
-                    match &*binary.left {
-                        HirExpression::Name(_, name) => {
-                            if !env.update(name, right.clone()) {
-                                env.insert(name.clone(), right.clone());
-                            }
-                            return Ok(ControlFlow::Value(right));
-                        }
-                        HirExpression::Member(m) => {
-                            // Target: m.object . m.field
-                            if let HirExpression::Name(_, obj_name) = &*m.object {
-                                let mut obj_val = env
-                                    .get(obj_name)
-                                    .ok_or_else(|| format!("Variable {} not found", obj_name))?;
-                                if let Value::Struct(ref mut s) = obj_val {
-                                    s.fields.insert(m.field.clone(), right.clone());
-                                    if !env.update(obj_name, obj_val.clone()) {
-                                        env.insert(obj_name.clone(), obj_val);
-                                    }
-                                    return Ok(ControlFlow::Value(right));
-                                } else {
-                                    return Err("Member assignment target is not a struct".into());
-                                }
-                            } else {
-                                return Err("Complex member assignment not yet supported".into());
-                            }
-                        }
-                        // Phase 7: Index assignment xs[i] = v
-                        HirExpression::Index(idx) => {
-                            let receiver_name = Self::extract_receiver_name(&idx.object)
-                                .ok_or("Invalid index assignment target")?;
-                            let obj = env
-                                .get(&receiver_name)
-                                .ok_or_else(|| format!("Variable '{}' not found", receiver_name))?;
-                            let idx_val = match self.eval_expression_internal(&idx.index, env)? {
-                                ControlFlow::Value(v) => v,
-                                cf => return Ok(cf),
-                            };
-
-                            match obj {
-                                Value::Array(arr) => {
-                                    if let Value::Int64(i) = idx_val {
-                                        let idx = i as usize;
-                                        let mut arr_mut = arr.borrow_mut();
-                                        if idx >= arr_mut.len() {
-                                            return Ok(ControlFlow::Crash(format!(
-                                                "Index out of bounds: {} for length {}",
-                                                i,
-                                                arr_mut.len()
-                                            )));
-                                        }
-                                        arr_mut[idx] = right.clone();
-                                        return Ok(ControlFlow::Value(right));
-                                    }
-                                    return Err("Index must be Int64".into());
-                                }
-                                Value::Slice(slice) => {
-                                    if let Value::Int64(i) = idx_val {
-                                        let idx = i as usize;
-                                        if idx >= slice.len() {
-                                            return Ok(ControlFlow::Crash(format!(
-                                                "Index out of bounds: {} for slice length {}",
-                                                i,
-                                                slice.len()
-                                            )));
-                                        }
-                                        match &slice.parent {
-                                            crate::value::SliceParent::Values(v) => {
-                                                v.borrow_mut()[slice.start + idx] = right.clone();
-                                            }
-                                            crate::value::SliceParent::Bytes(_) => {
-                                                return Err(
-                                                    "Cannot assign to byte slice element".into()
-                                                );
-                                            }
-                                        }
-                                        return Ok(ControlFlow::Value(right));
-                                    }
-                                    return Err("Index must be Int64".into());
-                                }
-                                Value::Struct(_) | Value::Enum(_) => {
-                                    // User-defined set hook
-                                    return self.eval_method_call_inout(
-                                        &receiver_name,
-                                        "set",
-                                        vec![idx_val, right],
-                                        env,
-                                    );
-                                }
-                                _ => {
-                                    return Err(format!(
-                                        "Cannot assign to index of type {}",
-                                        obj.type_name()
-                                    )
-                                    .into());
-                                }
-                            }
-                        }
-                        // Phase 7: Slice assignment xs[a..b] = values
-                        HirExpression::Slice(slc) => {
-                            let receiver_name = Self::extract_receiver_name(&slc.object)
-                                .ok_or("Invalid slice assignment target")?;
-                            let obj = env
-                                .get(&receiver_name)
-                                .ok_or_else(|| format!("Variable '{}' not found", receiver_name))?;
-                            let start_val = match self.eval_expression_internal(&slc.start, env)? {
-                                ControlFlow::Value(v) => v,
-                                cf => return Ok(cf),
-                            };
-                            let end_val = match self.eval_expression_internal(&slc.end, env)? {
-                                ControlFlow::Value(v) => v,
-                                cf => return Ok(cf),
-                            };
-
-                            match obj {
-                                Value::Array(arr) => {
-                                    if let (Value::Int64(start_i), Value::Int64(end_i)) =
-                                        (start_val, end_val)
-                                    {
-                                        let start = start_i as usize;
-                                        let end = end_i as usize;
-                                        if start > end {
-                                            return Err(format!(
-                                                "Slice start > end: {} > {}",
-                                                start, end
-                                            )
-                                            .into());
-                                        }
-                                        let slice_len = end - start;
-
-                                        // RHS can be Array or Slice
-                                        let rhs_values = match right {
-                                            Value::Array(ref a) => a.borrow().clone(),
-                                            Value::Slice(ref s) => s.to_vec(),
-                                            _ => {
-                                                return Err(
-                                                    "Slice assignment RHS must be array or slice"
-                                                        .into(),
-                                                );
-                                            }
-                                        };
-
-                                        // Runtime length check
-                                        if rhs_values.len() != slice_len {
-                                            return Ok(ControlFlow::Crash(format!(
-                                                "slice assignment length mismatch: expected {}, got {}",
-                                                slice_len,
-                                                rhs_values.len()
-                                            )));
-                                        }
-
-                                        let mut arr_mut = arr.borrow_mut();
-                                        if end > arr_mut.len() {
-                                            return Ok(ControlFlow::Crash(format!(
-                                                "Slice bounds out of range: [{}..{}] for length {}",
-                                                start,
-                                                end,
-                                                arr_mut.len()
-                                            )));
-                                        }
-                                        for (j, val) in rhs_values.into_iter().enumerate() {
-                                            arr_mut[start + j] = val;
-                                        }
-                                        return Ok(ControlFlow::Value(right));
-                                    }
-                                    return Err("Slice bounds must be Int64".into());
-                                }
-                                Value::Slice(slice) => {
-                                    if let (Value::Int64(start_i), Value::Int64(end_i)) =
-                                        (start_val, end_val)
-                                    {
-                                        let start = start_i as usize;
-                                        let end = end_i as usize;
-                                        if start > end {
-                                            return Err(format!(
-                                                "Slice start > end: {} > {}",
-                                                start, end
-                                            )
-                                            .into());
-                                        }
-                                        let sub_slice_len = end - start;
-                                        if end > slice.len() {
-                                            return Ok(ControlFlow::Crash(format!(
-                                                "Slice bounds out of range: [{}..{}] for slice length {}",
-                                                start,
-                                                end,
-                                                slice.len()
-                                            )));
-                                        }
-
-                                        // RHS can be Array or Slice
-                                        let rhs_values = match right {
-                                            Value::Array(ref a) => a.borrow().clone(),
-                                            Value::Slice(ref s) => s.to_vec(),
-                                            _ => {
-                                                return Err(
-                                                    "Slice assignment RHS must be array or slice"
-                                                        .into(),
-                                                );
-                                            }
-                                        };
-
-                                        if rhs_values.len() != sub_slice_len {
-                                            return Ok(ControlFlow::Crash(format!(
-                                                "slice assignment length mismatch: expected {}, got {}",
-                                                sub_slice_len,
-                                                rhs_values.len()
-                                            )));
-                                        }
-
-                                        match &slice.parent {
-                                            crate::value::SliceParent::Values(v) => {
-                                                let mut v_mut = v.borrow_mut();
-                                                for (j, val) in rhs_values.into_iter().enumerate() {
-                                                    v_mut[slice.start + start + j] = val;
-                                                }
-                                            }
-                                            crate::value::SliceParent::Bytes(_) => {
-                                                return Err("Cannot assign to byte slice".into());
-                                            }
-                                        }
-                                        return Ok(ControlFlow::Value(right));
-                                    }
-                                    return Err("Slice bounds must be Int64".into());
-                                }
-                                Value::Struct(_) | Value::Enum(_) => {
-                                    // User-defined set_slice hook
-                                    return self.eval_method_call_inout(
-                                        &receiver_name,
-                                        "set_slice",
-                                        vec![start_val, end_val, right],
-                                        env,
-                                    );
-                                }
-                                _ => {
-                                    return Err(format!(
-                                        "Cannot assign to slice of type {}",
-                                        obj.type_name()
-                                    )
-                                    .into());
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err("Invalid assignment target".into());
-                        }
-                    }
-                }
-
-                let mut v_left = None;
-
-                // Special handling for short-circuiting logical operators and pipe
-                if binary.op == HirBinaryOp::And {
-                    let left = match self.eval_expression_internal(&binary.left, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    if let Value::Bool(false) = left {
-                        return Ok(ControlFlow::Value(Value::Bool(false)));
-                    } else if let Value::Command(ref cmd_left) = left {
-                        let res_v = run_command(self.mode, cmd_left)?;
-                        let success = match res_v {
-                            Value::Result(ref r) => match r.as_ref() {
-                                crate::value::ValueResult::Ok(Value::CommandResult(cr)) => {
-                                    cr.success
-                                }
-                                crate::value::ValueResult::Err(_) => false,
-                                _ => unreachable!(),
-                            },
-                            _ => unreachable!(),
-                        };
-                        if !success {
-                            return Ok(ControlFlow::Value(res_v));
-                        }
-                        let right = match self.eval_expression_internal(&binary.right, env)? {
-                            ControlFlow::Value(v) => v,
-                            cf => return Ok(cf),
-                        };
-                        if let Value::Command(cmd_right) = right {
-                            return run_command(self.mode, &cmd_right).map(ControlFlow::Value);
-                        } else {
-                            return Err(
-                                "&& right operand must be Command if left is Command".into()
-                            );
-                        }
-                    }
-                    v_left = Some(left);
-                } else if binary.op == HirBinaryOp::Or {
-                    let left = match self.eval_expression_internal(&binary.left, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    if let Value::Bool(true) = left {
-                        return Ok(ControlFlow::Value(Value::Bool(true)));
-                    } else if let Value::Command(ref cmd_left) = left {
-                        let res_v = run_command(self.mode, cmd_left)?;
-                        let success = match res_v {
-                            Value::Result(ref r) => match r.as_ref() {
-                                crate::value::ValueResult::Ok(Value::CommandResult(cr)) => {
-                                    cr.success
-                                }
-                                crate::value::ValueResult::Err(_) => false,
-                                _ => unreachable!(),
-                            },
-                            _ => unreachable!(),
-                        };
-                        if success {
-                            return Ok(ControlFlow::Value(res_v));
-                        }
-                        let right = match self.eval_expression_internal(&binary.right, env)? {
-                            ControlFlow::Value(v) => v,
-                            cf => return Ok(cf),
-                        };
-                        if let Value::Command(cmd_right) = right {
-                            return run_command(self.mode, &cmd_right).map(ControlFlow::Value);
-                        } else {
-                            return Err(
-                                "|| right operand must be Command if left is Command".into()
-                            );
-                        }
-                    }
-                    v_left = Some(left);
-                } else if binary.op == HirBinaryOp::Pipe {
-                    let left = match self.eval_expression_internal(&binary.left, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    let right = match self.eval_expression_internal(&binary.right, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    if let (Value::Command(cmd_left), Value::Command(cmd_right)) = (left, right) {
-                        return pipe_commands(self.mode, &cmd_left, &cmd_right)
-                            .map(ControlFlow::Value);
-                    } else {
-                        return Err("| operator expects Commands".into());
-                    }
-                }
-
-                let left = if let Some(v) = v_left {
-                    v
-                } else {
-                    match self.eval_expression_internal(&binary.left, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    }
-                };
-
-                let right = match self.eval_expression_internal(&binary.right, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-
-                match binary.op {
-                    HirBinaryOp::Add => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            integer_value(add_i64(a, b), Value::Int64)
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            unsigned_value(add_u64(a, b), Value::UInt64)
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::UInt8(a.wrapping_add(b))))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Float64(a + b)))
-                        }
-                        (Value::String(a), Value::String(b)) => {
-                            Ok(ControlFlow::Value(Value::String(a + &b)))
-                        }
-                        _ => Err("+ operator mismatch".into()),
-                    },
-                    HirBinaryOp::Sub => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            integer_value(sub_i64(a, b), Value::Int64)
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            unsigned_value(sub_u64(a, b), Value::UInt64)
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::UInt8(a.wrapping_sub(b))))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Float64(a - b)))
-                        }
-                        _ => Err("- operator mismatch".into()),
-                    },
-                    HirBinaryOp::Mul => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            integer_value(mul_i64(a, b), Value::Int64)
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            unsigned_value(mul_u64(a, b), Value::UInt64)
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::UInt8(a.wrapping_mul(b))))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Float64(a * b)))
-                        }
-                        _ => Err("* operator mismatch".into()),
-                    },
-                    HirBinaryOp::Div => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            integer_value(div_i64(a, b), Value::Int64)
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            unsigned_value(div_u64(a, b), Value::UInt64)
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            integer_value(div_u8(a, b), Value::UInt8)
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Float64(a / b)))
-                        }
-                        _ => Err("/ operator mismatch".into()),
-                    },
-                    HirBinaryOp::Eq => Ok(ControlFlow::Value(Value::Bool(left == right))),
-                    HirBinaryOp::NotEq => Ok(ControlFlow::Value(Value::Bool(left != right))),
-                    HirBinaryOp::Less => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a < b)))
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a < b)))
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a < b)))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a < b)))
-                        }
-                        _ => Err("< operator mismatch".into()),
-                    },
-                    HirBinaryOp::LessEq => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a <= b)))
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a <= b)))
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a <= b)))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a <= b)))
-                        }
-                        _ => Err("<= operator mismatch".into()),
-                    },
-                    HirBinaryOp::Greater => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a > b)))
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a > b)))
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a > b)))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a > b)))
-                        }
-                        _ => Err("> operator mismatch".into()),
-                    },
-                    HirBinaryOp::GreaterEq => match (left, right) {
-                        (Value::Int64(a), Value::Int64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a >= b)))
-                        }
-                        (Value::UInt64(a), Value::UInt64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a >= b)))
-                        }
-                        (Value::UInt8(a), Value::UInt8(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a >= b)))
-                        }
-                        (Value::Float64(a), Value::Float64(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a >= b)))
-                        }
-                        _ => Err(">= operator mismatch".into()),
-                    },
-                    HirBinaryOp::And => match (left, right) {
-                        (Value::Bool(a), Value::Bool(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a && b)))
-                        }
-                        _ => Err("&& requires Bool".into()),
-                    },
-                    HirBinaryOp::Or => match (left, right) {
-                        (Value::Bool(a), Value::Bool(b)) => {
-                            Ok(ControlFlow::Value(Value::Bool(a || b)))
-                        }
-                        _ => Err("|| requires Bool".into()),
-                    },
-                    _ => Err("Unsupported binary operator".into()),
-                }
-            }
+            HirExpression::Binary(binary) => self.eval_binary(binary, env),
             HirExpression::IsType(is_expr) => {
                 let value = match self.eval_expression_internal(&is_expr.value, env)? {
                     ControlFlow::Value(v) => v,
@@ -901,842 +402,11 @@ impl Interpreter {
                     )))
                 }
             }
-            HirExpression::Call(call) => {
-                if call.inout_arguments.iter().any(|exclusive| *exclusive) {
-                    return self.eval_explicit_inout_call(call, env);
-                }
-                if let HirExpression::Member(member) = &*call.callee {
-                    if let Some((identity, function)) =
-                        self.resolve_module_member_function(member, env)
-                    {
-                        let mut positional_values = Vec::new();
-                        let mut named_values = HashMap::new();
-                        for argument in &call.args {
-                            match argument {
-                                HirCallArgument::Positional(expression) => {
-                                    match self.eval_expression_internal(expression, env)? {
-                                        ControlFlow::Value(value) => positional_values.push(value),
-                                        flow => return Ok(flow),
-                                    }
-                                }
-                                HirCallArgument::Named(named) => {
-                                    match self.eval_expression_internal(&named.value, env)? {
-                                        ControlFlow::Value(value) => {
-                                            named_values.insert(named.name.clone(), value);
-                                        }
-                                        flow => return Ok(flow),
-                                    }
-                                }
-                            }
-                        }
-                        return self.bind_and_call_user_function(
-                            call,
-                            &identity,
-                            &function,
-                            positional_values,
-                            named_values,
-                        );
-                    }
-                    if let HirExpression::Name(_, ref obj_name) = *member.object {
-                        if obj_name == "fs" {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::Filesystem,
-                                format!("fs.{}", member.field),
-                            )?;
-                            let mut args = Vec::new();
-                            let mut named_args = HashMap::new();
-                            for arg in &call.args {
-                                match arg {
-                                    HirCallArgument::Positional(arg_expr) => {
-                                        match self.eval_expression_internal(arg_expr, env)? {
-                                            ControlFlow::Value(v) => args.push(v),
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                    HirCallArgument::Named(n) => {
-                                        match self.eval_expression_internal(&n.value, env)? {
-                                            ControlFlow::Value(v) => {
-                                                named_args.insert(n.name.clone(), v);
-                                            }
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                }
-                            }
-                            return self.eval_fs_builtin(&member.field, &args, &named_args);
-                        }
-                        if obj_name == "env" {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::Environment,
-                                format!("env.{}", member.field),
-                            )?;
-                            let mut args = Vec::new();
-                            let mut named_args = HashMap::new();
-                            for arg in &call.args {
-                                match arg {
-                                    HirCallArgument::Positional(arg_expr) => {
-                                        match self.eval_expression_internal(arg_expr, env)? {
-                                            ControlFlow::Value(v) => args.push(v),
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                    HirCallArgument::Named(n) => {
-                                        match self.eval_expression_internal(&n.value, env)? {
-                                            ControlFlow::Value(v) => {
-                                                named_args.insert(n.name.clone(), v);
-                                            }
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                }
-                            }
-                            return self.eval_env_builtin(&member.field, &args, &named_args);
-                        }
-                        if obj_name == "os" {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::HostOs,
-                                format!("os.{}", member.field),
-                            )?;
-                            let mut args = Vec::new();
-                            let mut named_args = HashMap::new();
-                            for arg in &call.args {
-                                match arg {
-                                    HirCallArgument::Positional(arg_expr) => {
-                                        match self.eval_expression_internal(arg_expr, env)? {
-                                            ControlFlow::Value(v) => args.push(v),
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                    HirCallArgument::Named(n) => {
-                                        match self.eval_expression_internal(&n.value, env)? {
-                                            ControlFlow::Value(v) => {
-                                                named_args.insert(n.name.clone(), v);
-                                            }
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                }
-                            }
-                            return self.eval_os_builtin(&member.field, &args, &named_args);
-                        }
-                        if obj_name == "Regex" {
-                            let mut args = Vec::new();
-                            for arg in &call.args {
-                                match arg {
-                                    HirCallArgument::Positional(arg_expr) => {
-                                        match self.eval_expression_internal(arg_expr, env)? {
-                                            ControlFlow::Value(v) => args.push(v),
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                    HirCallArgument::Named(_) => {
-                                        return Err(
-                                            "Regex constructors only support positional arguments"
-                                                .into(),
-                                        );
-                                    }
-                                }
-                            }
-                            let re = Self::eval_regex_constructor(&member.field, &args)?;
-                            return Ok(ControlFlow::Value(Value::Regex(re)));
-                        }
-                    }
-                    let obj = match self.eval_expression_internal(&member.object, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    return match obj {
-                        Value::String(s) => {
-                            let mut args = Vec::new();
-                            let mut named_args = HashMap::new();
-                            for arg in &call.args {
-                                match arg {
-                                    HirCallArgument::Positional(arg_expr) => {
-                                        match self.eval_expression_internal(arg_expr, env)? {
-                                            ControlFlow::Value(v) => args.push(v),
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                    HirCallArgument::Named(n) => {
-                                        match self.eval_expression_internal(&n.value, env)? {
-                                            ControlFlow::Value(v) => {
-                                                named_args.insert(n.name.clone(), v);
-                                            }
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                }
-                            }
-                            return self
-                                .eval_string_method(&s, &member.field, &args, &named_args)
-                                .map(ControlFlow::Value);
-                        }
-                        Value::Array(arr) => {
-                            if member.field == "len" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'len' expects 0 arguments".into());
-                                }
-                                return Ok(ControlFlow::Value(Value::Int64(
-                                    arr.borrow().len() as i64
-                                )));
-                            }
-                            if member.field == "is_empty" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'is_empty' expects 0 arguments".into());
-                                }
-                                return Ok(ControlFlow::Value(Value::Bool(
-                                    arr.borrow().is_empty(),
-                                )));
-                            }
-                            if member.field == "iter" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'iter' expects 0 arguments".into());
-                                }
-                                return Ok(ControlFlow::Value(Value::ArrayIter(
-                                    crate::value::ArrayIterValue {
-                                        array: arr.clone(),
-                                        index: std::rc::Rc::new(std::cell::RefCell::new(0)),
-                                    },
-                                )));
-                            }
-                            if member.field == "first" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'first' expects 0 arguments".into());
-                                }
-                                let borrowed = arr.borrow();
-                                return if borrowed.is_empty() {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
-                                } else {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
-                                        Box::new(borrowed[0].clone()),
-                                    ))))
-                                };
-                            }
-                            if member.field == "last" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'last' expects 0 arguments".into());
-                                }
-                                let borrowed = arr.borrow();
-                                return if borrowed.is_empty() {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
-                                } else {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
-                                        Box::new(borrowed[borrowed.len() - 1].clone()),
-                                    ))))
-                                };
-                            }
-                            return Err(
-                                format!("Unknown method '{}' on Array", member.field).into()
-                            );
-                        }
-                        Value::Slice(slice) => {
-                            if member.field == "len" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'len' expects 0 arguments".into());
-                                }
-                                return Ok(ControlFlow::Value(Value::Int64(slice.len() as i64)));
-                            }
-                            if member.field == "is_empty" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'is_empty' expects 0 arguments".into());
-                                }
-                                return Ok(ControlFlow::Value(Value::Bool(slice.is_empty())));
-                            }
-                            if member.field == "iter" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'iter' expects 0 arguments".into());
-                                }
-                                return Ok(ControlFlow::Value(Value::SliceIter(
-                                    crate::value::SliceIterValue {
-                                        slice: slice.clone(),
-                                        index: std::rc::Rc::new(std::cell::RefCell::new(0)),
-                                    },
-                                )));
-                            }
-                            if member.field == "first" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'first' expects 0 arguments".into());
-                                }
-                                return if slice.is_empty() {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
-                                } else {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
-                                        Box::new(slice.get(0).unwrap()),
-                                    ))))
-                                };
-                            }
-                            if member.field == "last" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'last' expects 0 arguments".into());
-                                }
-                                return if slice.is_empty() {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
-                                } else {
-                                    Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
-                                        Box::new(slice.get(slice.len() - 1).unwrap()),
-                                    ))))
-                                };
-                            }
-                            return Err(
-                                format!("Unknown method '{}' on Slice", member.field).into()
-                            );
-                        }
-                        Value::ArrayIter(iter) => {
-                            if member.field == "next" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'next' expects 0 arguments".into());
-                                }
-                                let mut idx = iter.index.borrow_mut();
-                                let arr = iter.array.borrow();
-                                if *idx < arr.len() {
-                                    let val = arr[*idx].clone();
-                                    *idx += 1;
-                                    return Ok(ControlFlow::Value(Value::Option(
-                                        crate::value::OptionValue::Some(Box::new(val)),
-                                    )));
-                                } else {
-                                    return Ok(ControlFlow::Value(Value::Option(
-                                        crate::value::OptionValue::None,
-                                    )));
-                                }
-                            }
-                            return Err(
-                                format!("Unknown method '{}' on ArrayIter", member.field).into()
-                            );
-                        }
-                        Value::SliceIter(iter) => {
-                            if member.field == "next" {
-                                if !call.args.is_empty() {
-                                    return Err("Method 'next' expects 0 arguments".into());
-                                }
-                                let mut idx = iter.index.borrow_mut();
-                                if *idx < iter.slice.len() {
-                                    let val = iter.slice.get(*idx).unwrap();
-                                    *idx += 1;
-                                    return Ok(ControlFlow::Value(Value::Option(
-                                        crate::value::OptionValue::Some(Box::new(val)),
-                                    )));
-                                } else {
-                                    return Ok(ControlFlow::Value(Value::Option(
-                                        crate::value::OptionValue::None,
-                                    )));
-                                }
-                            }
-                            return Err(
-                                format!("Unknown method '{}' on SliceIter", member.field).into()
-                            );
-                        }
-                        Value::Command(cmd) => {
-                            if member.field != "run" {
-                                return Err(format!(
-                                    "Unknown method '{}' on Command",
-                                    member.field
-                                )
-                                .into());
-                            }
-                            return run_command(self.mode, &cmd).map(ControlFlow::Value);
-                        }
-                        Value::Regex(re) => {
-                            let mut args = Vec::new();
-                            for arg in &call.args {
-                                match arg {
-                                    HirCallArgument::Positional(arg_expr) => {
-                                        match self.eval_expression_internal(arg_expr, env)? {
-                                            ControlFlow::Value(v) => args.push(v),
-                                            cf => return Ok(cf),
-                                        }
-                                    }
-                                    HirCallArgument::Named(_) => {
-                                        return Err(
-                                            "Regex methods only support positional arguments"
-                                                .into(),
-                                        );
-                                    }
-                                }
-                            }
-                            return Self::eval_regex_method(&re, &member.field, &args)
-                                .map(ControlFlow::Value);
-                        }
-                        Value::Struct(s) => {
-                            if let Some(Value::Closure(c)) = s.fields.get(&member.field) {
-                                let mut args = Vec::new();
-                                for arg in &call.args {
-                                    match arg {
-                                        HirCallArgument::Positional(arg_expr) => {
-                                            match self.eval_expression_internal(arg_expr, env)? {
-                                                ControlFlow::Value(v) => args.push(v),
-                                                cf => return Ok(cf),
-                                            }
-                                        }
-                                        HirCallArgument::Named(_) => {
-                                            return Err(
-                                                "Closure fields only support positional arguments"
-                                                    .into(),
-                                            );
-                                        }
-                                    }
-                                }
-                                return self.call_closure_internal(c, args);
-                            }
-
-                            // Phase 6: Check for methods (e.g. TypeName.methodName)
-                            let method_name = format!("{}.{}", s.name, member.field);
-                            if let Some((identity, function)) =
-                                self.resolve_user_function(&method_name)
-                            {
-                                let mut args = Vec::new();
-                                args.push(Value::Struct(s.clone())); // Pass self
-                                for arg in &call.args {
-                                    match arg {
-                                        HirCallArgument::Positional(arg_expr) => {
-                                            match self.eval_expression_internal(arg_expr, env)? {
-                                                ControlFlow::Value(v) => args.push(v),
-                                                cf => return Ok(cf),
-                                            }
-                                        }
-                                        HirCallArgument::Named(n) => {
-                                            return Err(format!(
-                                                "Named argument '{}' not supported for methods yet",
-                                                n.name
-                                            )
-                                            .into());
-                                        }
-                                    }
-                                }
-                                return self.call_resolved_function_internal(
-                                    &identity, &function, None, args,
-                                );
-                            }
-
-                            return Err(format!(
-                                "Field '{}' is not a closure and no method '{}' found",
-                                member.field, method_name
-                            )
-                            .into());
-                        }
-                        _ => Err(format!(
-                            "Type {} has no method '{}'",
-                            obj.type_name(),
-                            member.field
-                        )
-                        .into()),
-                    };
-                }
-
-                let mut positional_values = Vec::new();
-                let mut named_values = HashMap::new();
-                for arg in &call.args {
-                    match arg {
-                        HirCallArgument::Positional(e) => {
-                            match self.eval_expression_internal(e, env)? {
-                                ControlFlow::Value(v) => positional_values.push(v),
-                                cf => return Ok(cf),
-                            }
-                        }
-                        HirCallArgument::Named(n) => {
-                            match self.eval_expression_internal(&n.value, env)? {
-                                ControlFlow::Value(v) => {
-                                    named_values.insert(n.name.clone(), v);
-                                }
-                                cf => return Ok(cf),
-                            }
-                        }
-                    }
-                }
-
-                if let HirExpression::Name(_, name) = &*call.callee {
-                    // Builtins
-                    match name.as_str() {
-                        "compile_error" => {
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("message"))
-                                .ok_or("Missing argument 'message' for compile_error")?;
-                            if let Value::String(message) = val {
-                                return Err(message.clone().into());
-                            }
-                            return Err("compile_error requires a String argument".into());
-                        }
-                        "exit" => {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::Exit,
-                                "exit",
-                            )?;
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("code"))
-                                .ok_or("Missing argument 'code' for exit")?;
-                            if let Value::Int64(code) = val {
-                                return Ok(ControlFlow::Exit(*code as i32));
-                            } else {
-                                return Err("exit requires an Int64 argument".into());
-                            }
-                        }
-                        "print" => {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::Output,
-                                "print",
-                            )?;
-                            let mut s = String::new();
-                            let mut newline = true;
-                            for val in positional_values.iter() {
-                                s.push_str(&value_to_string(val));
-                            }
-                            if let Some(Value::Bool(b)) = named_values.get("newline") {
-                                newline = *b;
-                            }
-                            if newline {
-                                println!("{}", s);
-                            } else {
-                                print!("{}", s);
-                                use std::io::Write;
-                                let _ = std::io::stdout().flush();
-                            }
-                            return Ok(ControlFlow::Value(Value::Unit));
-                        }
-                        "crash" => {
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("message"))
-                                .ok_or("Missing argument 'message' for crash")?;
-                            return Ok(ControlFlow::Crash(value_to_string(val)));
-                        }
-                        "fmt" => {
-                            let mut separator = "";
-                            if let Some(Value::String(sep)) = named_values.get("separator") {
-                                separator = sep;
-                            }
-                            let s = positional_values
-                                .iter()
-                                .map(value_to_string)
-                                .collect::<Vec<_>>()
-                                .join(separator);
-                            return Ok(ControlFlow::Value(Value::String(s)));
-                        }
-                        "read_line" => {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::Input,
-                                "read_line",
-                            )?;
-                            let mut trim_newline = true;
-                            if let Some(Value::Bool(b)) = named_values.get("trim_newline") {
-                                trim_newline = *b;
-                            }
-
-                            let mut input = String::new();
-                            return match std::io::stdin().read_line(&mut input) {
-                                Ok(_) => {
-                                    if trim_newline && input.ends_with('\n') {
-                                        input.pop();
-                                        if input.ends_with('\r') {
-                                            input.pop();
-                                        }
-                                    }
-                                    Ok(ControlFlow::Value(Value::Result(Box::new(
-                                        crate::value::ValueResult::Ok(Value::String(input)),
-                                    ))))
-                                }
-                                Err(e) => Ok(ControlFlow::Value(Value::Result(Box::new(
-                                    crate::value::ValueResult::Err(Value::Error(format!(
-                                        "Failed to read stdin: {}",
-                                        e
-                                    ))),
-                                )))),
-                            };
-                        }
-                        "cmd" => {
-                            let program = match positional_values
-                                .first()
-                                .or_else(|| named_values.get("program"))
-                            {
-                                Some(Value::String(s)) => s.clone(),
-                                _ => return Err("cmd requires a String program name".into()),
-                            };
-
-                            let mut cmd_args = Vec::new();
-                            // If second arg is an array, use it as args?
-                            // No, prompt says cmd("grep", "hello", "file.txt").
-                            // So positional args 1..N are command args.
-                            for v in positional_values.iter().skip(1) {
-                                cmd_args.push(value_to_string(v));
-                            }
-
-                            let mut cwd = None;
-                            if let Some(Value::String(s)) = named_values.get("cwd") {
-                                cwd = Some(s.clone());
-                            }
-                            let mut check = false;
-                            if let Some(Value::Bool(b)) = named_values.get("check") {
-                                check = *b;
-                            }
-
-                            return Ok(ControlFlow::Value(Value::Command(
-                                crate::value::CommandValue {
-                                    program,
-                                    args: cmd_args,
-                                    cwd,
-                                    check,
-                                },
-                            )));
-                        }
-                        "Ok" => {
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("value"))
-                                .ok_or("Missing argument for Ok")?;
-                            return Ok(ControlFlow::Value(Value::Result(Box::new(
-                                crate::value::ValueResult::Ok(val.clone()),
-                            ))));
-                        }
-                        "Err" => {
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("error"))
-                                .ok_or("Missing argument for Err")?;
-                            return Ok(ControlFlow::Value(Value::Result(Box::new(
-                                crate::value::ValueResult::Err(val.clone()),
-                            ))));
-                        }
-                        "Some" => {
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("value"))
-                                .ok_or("Missing argument for Some")?;
-                            return Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
-                                Box::new(val.clone()),
-                            ))));
-                        }
-                        "expect" => {
-                            let cond_val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("condition"))
-                                .ok_or("Missing argument 'condition' for expect")?;
-                            let msg_val = positional_values
-                                .get(1)
-                                .or_else(|| named_values.get("message"));
-
-                            if let Value::Bool(b) = cond_val {
-                                if *b {
-                                    return Ok(ControlFlow::Value(Value::Unit));
-                                } else {
-                                    let msg = if let Some(m) = msg_val {
-                                        value_to_string(m)
-                                    } else {
-                                        "expectation failed".to_string()
-                                    };
-                                    return Ok(ControlFlow::Crash(msg));
-                                }
-                            } else {
-                                return Err("expect requires a Bool as first argument".into());
-                            }
-                        }
-                        "dbg" => {
-                            crate::comptime::reject_effect_during_comptime(
-                                self.mode,
-                                crate::comptime::ComptimeEffect::Output,
-                                "dbg",
-                            )?;
-                            let val = positional_values
-                                .first()
-                                .or_else(|| named_values.get("value"))
-                                .ok_or("Missing argument for dbg")?;
-                            let mut label = "dbg";
-                            if let Some(Value::String(s)) = named_values.get("label") {
-                                label = s;
-                            }
-                            // dbg! style: show quotes for strings, readable structs
-                            println!("{}: {}", label, val.to_repr());
-                            return Ok(ControlFlow::Value(val.clone()));
-                        }
-                        _ => {}
-                    }
-                    // Check env for local closure
-                    if let Some(Value::Closure(c)) = env.get(name) {
-                        return self.call_closure_internal(&c, positional_values);
-                    }
-
-                    // User function
-                    let (identity, function) = self
-                        .resolve_user_function(name)
-                        .ok_or_else(|| format!("Function {} not found", name))?;
-                    self.bind_and_call_user_function(
-                        call,
-                        &identity,
-                        &function,
-                        positional_values,
-                        named_values,
-                    )
-                } else {
-                    // Try evaluating callee as a complex expression (e.g. (fn(x){x})(1))
-                    let callee_val = match self.eval_expression_internal(&call.callee, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    if let Value::Closure(c) = callee_val {
-                        return self.call_closure_internal(&c, positional_values);
-                    }
-                    Err(format!("Value of type {} is not callable", callee_val.type_name()).into())
-                }
-            }
-            HirExpression::Member(member) => {
-                let obj = match self.eval_expression_internal(&member.object, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                match obj {
-                    Value::Struct(s) => s
-                        .fields
-                        .get(&member.field)
-                        .cloned()
-                        .map(ControlFlow::Value)
-                        .ok_or_else(|| format!("Field {} not found", member.field).into()),
-                    Value::CommandResult(r) => match member.field.as_str() {
-                        "exit_code" => Ok(ControlFlow::Value(Value::Int64(r.exit_code as i64))),
-                        "stdout" => Ok(ControlFlow::Value(Value::String(r.stdout.clone()))),
-                        "stderr" => Ok(ControlFlow::Value(Value::String(r.stderr.clone()))),
-                        "success" => Ok(ControlFlow::Value(Value::Bool(r.success))),
-                        _ => {
-                            Err(format!("Field {} not found on CommandResult", member.field).into())
-                        }
-                    },
-                    Value::Command(c) => match member.field.as_str() {
-                        "program" => Ok(ControlFlow::Value(Value::String(c.program.clone()))),
-                        "args" => Ok(ControlFlow::Value(Value::Array(std::rc::Rc::new(
-                            std::cell::RefCell::new(
-                                c.args.iter().map(|s| Value::String(s.clone())).collect(),
-                            ),
-                        )))),
-                        _ => Err(format!("Field {} not found on Command", member.field).into()),
-                    },
-                    _ => Err("Member access requires a struct, Command, or CommandResult".into()),
-                }
-            }
-            HirExpression::Index(index) => {
-                let obj = match self.eval_expression_internal(&index.object, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                let idx_val = match self.eval_expression_internal(&index.index, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                match (&obj, &idx_val) {
-                    (Value::Array(arr), Value::Int64(i)) => {
-                        let arr_ref = arr.borrow();
-                        Ok(arr_ref
-                            .get(*i as usize)
-                            .cloned()
-                            .ok_or_else(|| format!("Index out of bounds: {}", i))
-                            .map(ControlFlow::Value)?)
-                    }
-                    (Value::Slice(slice), Value::Int64(i)) => Ok(slice
-                        .get(*i as usize)
-                        .ok_or_else(|| format!("Index out of bounds: {}", i))
-                        .map(ControlFlow::Value)?),
-                    (Value::Array(_), _) | (Value::Slice(_), _) => {
-                        Err("Index must be Int64".into())
-                    }
-                    (obj, _idx) => {
-                        // Phase 7: User-defined get hook
-                        self.eval_method_call(obj.clone(), "get", vec![idx_val.clone()], env)
-                    }
-                }
-            }
-            HirExpression::Slice(slice) => {
-                let obj = match self.eval_expression_internal(&slice.object, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                let start_val = match self.eval_expression_internal(&slice.start, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                let end_val = match self.eval_expression_internal(&slice.end, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-
-                let (parent, parent_len, start_offset) = match obj {
-                    Value::Array(arr) => {
-                        let len = arr.borrow().len();
-                        (crate::value::SliceParent::Values(arr.clone()), len, 0)
-                    }
-                    Value::Slice(s) => (s.parent.clone(), s.len(), s.start),
-                    _ => {
-                        // Phase 7: User-defined slice hook
-                        return self.eval_method_call(obj, "slice", vec![start_val, end_val], env);
-                    }
-                };
-
-                if let (Value::Int64(start), Value::Int64(end)) = (start_val, end_val) {
-                    if start < 0 || end < 0 || start > end || end > parent_len as i64 {
-                        return Ok(ControlFlow::Crash(format!(
-                            "Slice bounds out of range: [{}..{}] for length {}",
-                            start, end, parent_len
-                        )));
-                    }
-                    Ok(ControlFlow::Value(Value::Slice(crate::value::SliceValue {
-                        parent,
-                        start: start_offset + start as usize,
-                        end: start_offset + end as usize,
-                    })))
-                } else {
-                    Err("Slice bounds must be integers".into())
-                }
-            }
-            HirExpression::If(if_expr) => {
-                let condition_res;
-                let mut bindings = Vec::new();
-                let mut is_pattern_match = false;
-
-                if let HirExpression::IsPattern(is_pat) = &*if_expr.condition {
-                    is_pattern_match = true;
-                    let val = match self.eval_expression_internal(&is_pat.value, env)? {
-                        ControlFlow::Value(v) => v,
-                        cf => return Ok(cf),
-                    };
-                    if Self::value_matches_pattern(&val, &is_pat.pattern, &mut bindings) {
-                        condition_res = Ok(ControlFlow::Value(Value::Bool(true)));
-                    } else {
-                        condition_res = Ok(ControlFlow::Value(Value::Bool(false)));
-                    }
-                } else {
-                    condition_res = self.eval_expression_internal(&if_expr.condition, env);
-                }
-
-                let cond = match condition_res? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                let is_true = match cond {
-                    Value::Bool(b) => b,
-                    _ => return Err("If condition must be a Bool".into()),
-                };
-
-                if is_true {
-                    if is_pattern_match && !bindings.is_empty() {
-                        env.push_scope();
-                        for (name, val) in bindings {
-                            env.insert(name, val);
-                        }
-                        let res = self.eval_block(&if_expr.then_block, env);
-                        env.pop_scope();
-                        res
-                    } else {
-                        self.eval_block(&if_expr.then_block, env)
-                    }
-                } else if let Some(else_branch) = &if_expr.else_branch {
-                    self.eval_expression_internal(else_branch, env)
-                } else {
-                    Ok(ControlFlow::Value(Value::Unit))
-                }
-            }
+            HirExpression::Call(call) => self.eval_call(call, env),
+            HirExpression::Member(member) => self.eval_member_expression(member, env),
+            HirExpression::Index(index) => self.eval_index_expression(index, env),
+            HirExpression::Slice(slice) => self.eval_slice_expression(slice, env),
+            HirExpression::If(if_expr) => self.eval_if_expression(if_expr, env),
             HirExpression::Block(block) => self.eval_block(block, env),
             HirExpression::Tuple(_, exprs) => {
                 let mut vals = Vec::new();
@@ -1760,110 +430,762 @@ impl Interpreter {
                     std::cell::RefCell::new(vals),
                 ))))
             }
-            HirExpression::StructLiteral(s) => {
-                let mut fields = HashMap::new();
-                for (name, expr) in &s.fields {
-                    match self.eval_expression_internal(expr, env)? {
-                        ControlFlow::Value(v) => {
-                            fields.insert(name.clone(), v);
-                        }
-                        cf => return Ok(cf),
-                    }
+            HirExpression::StructLiteral(s) => self.eval_struct_literal(s, env),
+            HirExpression::For(for_expr) => self.eval_for_expression(for_expr, env),
+            // Minimal implementations for others to make it compile
+            HirExpression::Try(e) => {
+                let val = match self.eval_expression_internal(&e.expr, env)? {
+                    ControlFlow::Value(v) => v,
+                    cf => return Ok(cf),
+                };
+                match val {
+                    Value::Result(res) => match res.as_ref() {
+                        crate::value::ValueResult::Ok(v) => Ok(ControlFlow::Value(v.clone())),
+                        crate::value::ValueResult::Err(v) => Ok(ControlFlow::Return(
+                            Value::Result(Box::new(crate::value::ValueResult::Err(v.clone()))),
+                        )),
+                    },
+                    _ => Err("'?' expects a Result value".into()),
                 }
-
-                let struct_name = Self::get_type_name(&s.ty);
-                // Fill defaults
-                if let Some(def) = self.resolve_struct(&struct_name) {
-                    for field in &def.fields {
-                        if !fields.contains_key(&field.name) {
-                            if let Some(default_expr) = &field.default_value {
-                                // Evaluate default expression in the CURRENT environment
-                                match self.eval_expression_internal(default_expr, env)? {
-                                    ControlFlow::Value(v) => {
-                                        fields.insert(field.name.clone(), v);
-                                    }
-                                    cf => return Ok(cf),
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Ok(ControlFlow::Value(Value::Struct(StructInstance {
-                    name: struct_name,
-                    fields,
-                })))
             }
-            HirExpression::For(for_expr) => {
-                let iterable = match self.eval_expression_internal(&for_expr.iterable, env)? {
+            HirExpression::Unwrap(e) => {
+                let val = match self.eval_expression_internal(&e.expr, env)? {
+                    ControlFlow::Value(v) => v,
+                    cf => return Ok(cf),
+                };
+                match val {
+                    Value::Result(res) => match res.as_ref() {
+                        crate::value::ValueResult::Ok(v) => Ok(ControlFlow::Value(v.clone())),
+                        crate::value::ValueResult::Err(v) => {
+                            Ok(ControlFlow::Crash(format!("Unwrap failed: {}", v)))
+                        }
+                    },
+                    _ => Err("'!' expects a Result value".into()),
+                }
+            }
+            HirExpression::Match(match_expr) => self.eval_match_expression(match_expr, env),
+            HirExpression::Closure(c) => self.eval_closure_expression(c, env),
+            HirExpression::Comptime(e) => {
+                if self.mode == crate::interpreter::EvalMode::Comptime {
+                    self.eval_expression_internal(&e.expression, env)
+                } else {
+                    self.evaluate_comptime(
+                        &e.expression,
+                        env,
+                        crate::comptime::ComptimeEvalConfig::default(),
+                    )
+                    .map(ControlFlow::Value)
+                    .map_err(crate::interpreter::InterpreterEvalError::from)
+                }
+            }
+        }
+    }
+
+    // Keep unrelated assignments and process/logical operations off arithmetic recursion paths.
+    #[inline(never)]
+    fn eval_binary(
+        &mut self,
+        binary: &HirBinary,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        match binary.op {
+            HirBinaryOp::Assign => return self.eval_assignment(binary, env),
+            HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Pipe => {
+                return self.eval_logical_binary(binary, env);
+            }
+            _ => {}
+        }
+        let left = match self.eval_expression_internal(&binary.left, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        let right = match self.eval_expression_internal(&binary.right, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        Self::apply_binary_operator(binary.op, left, right)
+    }
+
+    #[inline(never)]
+    fn eval_assignment(
+        &mut self,
+        binary: &HirBinary,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let right = match self.eval_expression_internal(&binary.right, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+
+        match &*binary.left {
+            HirExpression::Name(_, name) => {
+                if !env.update(name, right.clone()) {
+                    env.insert(name.clone(), right.clone());
+                }
+                Ok(ControlFlow::Value(right))
+            }
+            HirExpression::Member(m) => {
+                // Target: m.object . m.field
+                if let HirExpression::Name(_, obj_name) = &*m.object {
+                    let mut obj_val = env
+                        .get(obj_name)
+                        .ok_or_else(|| format!("Variable {} not found", obj_name))?;
+                    if let Value::Struct(ref mut s) = obj_val {
+                        s.fields.insert(m.field.clone(), right.clone());
+                        if !env.update(obj_name, obj_val.clone()) {
+                            env.insert(obj_name.clone(), obj_val);
+                        }
+                        Ok(ControlFlow::Value(right))
+                    } else {
+                        Err("Member assignment target is not a struct".into())
+                    }
+                } else {
+                    Err("Complex member assignment not yet supported".into())
+                }
+            }
+            // Phase 7: Index assignment xs[i] = v
+            HirExpression::Index(idx) => {
+                let receiver_name = Self::extract_receiver_name(&idx.object)
+                    .ok_or("Invalid index assignment target")?;
+                let owner_place = env
+                    .borrow_place(&receiver_name)
+                    .ok_or_else(|| format!("Variable '{}' not found", receiver_name))?;
+                let obj = owner_place
+                    .with_value(Clone::clone)
+                    .ok_or("assignment owner is unavailable")?;
+                let idx_val = match self.eval_expression_internal(&idx.index, env)? {
                     ControlFlow::Value(v) => v,
                     cf => return Ok(cf),
                 };
 
-                // Obtain an iterator value from the iterable via the Iterable protocol.
-                // String is a built-in special case: iterate chars as String values.
-                // All other types must support iter() → iterator that supports next().
-                let mut iterator: Option<Value> = None;
-                let char_values: Option<Vec<Value>> = match &iterable {
-                    Value::String(s) => {
-                        Some(s.chars().map(|c| Value::String(c.to_string())).collect())
-                    }
+                match obj {
                     Value::Array(arr) => {
-                        iterator = Some(Value::ArrayIter(crate::value::ArrayIterValue {
-                            array: arr.clone(),
-                            index: std::rc::Rc::new(std::cell::RefCell::new(0)),
-                        }));
-                        None
+                        if let Value::Int64(i) = idx_val {
+                            let idx = i as usize;
+                            let len = arr.borrow().len();
+                            if idx >= len {
+                                return Ok(ControlFlow::Crash(format!(
+                                    "Index out of bounds: {} for length {}",
+                                    i, len
+                                )));
+                            }
+                            drop(arr);
+                            owner_place
+                                .mutate_array(true, |values| {
+                                    *values.get_mut(idx)? = right.clone();
+                                    Some(())
+                                })
+                                .ok_or("array owner is unavailable")?;
+                            return Ok(ControlFlow::Value(right));
+                        }
+                        Err("Index must be Int64".into())
                     }
                     Value::Slice(slice) => {
-                        iterator = Some(Value::SliceIter(crate::value::SliceIterValue {
-                            slice: slice.clone(),
-                            index: std::rc::Rc::new(std::cell::RefCell::new(0)),
-                        }));
-                        None
+                        if !slice.is_live() {
+                            return Err("expired slice descriptor".into());
+                        }
+                        if let Value::Int64(i) = idx_val {
+                            let idx = i as usize;
+                            if idx >= slice.len() {
+                                return Ok(ControlFlow::Crash(format!(
+                                    "Index out of bounds: {} for slice length {}",
+                                    i,
+                                    slice.len()
+                                )));
+                            }
+                            match &slice.parent {
+                                SliceParent::Values(place) => {
+                                    place
+                                        .mutate_array(false, |values| {
+                                            *values.get_mut(slice.start.checked_add(idx)?)? =
+                                                right.clone();
+                                            Some(())
+                                        })
+                                        .ok_or("expired slice owner")?;
+                                }
+                                crate::value::SliceParent::Bytes(_) => {
+                                    return Err("Cannot assign to byte slice element".into());
+                                }
+                            }
+                            return Ok(ControlFlow::Value(right));
+                        }
+                        Err("Index must be Int64".into())
+                    }
+                    Value::Struct(_) | Value::Enum(_) => {
+                        // User-defined set hook
+                        self.eval_method_call_inout(
+                            &receiver_name,
+                            "set",
+                            vec![idx_val, right],
+                            env,
+                        )
+                    }
+                    _ => Err(format!("Cannot assign to index of type {}", obj.type_name()).into()),
+                }
+            }
+            // Phase 7: Slice assignment xs[a..b] = values
+            HirExpression::Slice(slc) => {
+                let receiver_name = Self::extract_receiver_name(&slc.object)
+                    .ok_or("Invalid slice assignment target")?;
+                let owner_place = env
+                    .borrow_place(&receiver_name)
+                    .ok_or_else(|| format!("Variable '{}' not found", receiver_name))?;
+                let obj = owner_place
+                    .with_value(Clone::clone)
+                    .ok_or("assignment owner is unavailable")?;
+                let start_val = match self.eval_expression_internal(&slc.start, env)? {
+                    ControlFlow::Value(v) => v,
+                    cf => return Ok(cf),
+                };
+                let end_val = match self.eval_expression_internal(&slc.end, env)? {
+                    ControlFlow::Value(v) => v,
+                    cf => return Ok(cf),
+                };
+
+                match obj {
+                    Value::Array(arr) => {
+                        if let (Value::Int64(start_i), Value::Int64(end_i)) = (start_val, end_val) {
+                            let start = start_i as usize;
+                            let end = end_i as usize;
+                            if start > end {
+                                return Err(
+                                    format!("Slice start > end: {} > {}", start, end).into()
+                                );
+                            }
+                            let slice_len = end - start;
+
+                            // RHS can be Array or Slice
+                            let rhs_values = match right {
+                                Value::Array(ref a) => a.borrow().clone(),
+                                Value::Slice(ref s) => {
+                                    s.to_vec().ok_or("expired slice descriptor")?
+                                }
+                                _ => {
+                                    return Err(
+                                        "Slice assignment RHS must be array or slice".into()
+                                    );
+                                }
+                            };
+
+                            // Runtime length check
+                            if rhs_values.len() != slice_len {
+                                return Ok(ControlFlow::Crash(format!(
+                                    "slice assignment length mismatch: expected {}, got {}",
+                                    slice_len,
+                                    rhs_values.len()
+                                )));
+                            }
+
+                            let len = arr.borrow().len();
+                            if end > len {
+                                return Ok(ControlFlow::Crash(format!(
+                                    "Slice bounds out of range: [{}..{}] for length {}",
+                                    start, end, len
+                                )));
+                            }
+                            drop(arr);
+                            owner_place
+                                .mutate_array(true, |values| {
+                                    let target = values.get_mut(start..end)?;
+                                    for (slot, val) in target.iter_mut().zip(rhs_values) {
+                                        *slot = val;
+                                    }
+                                    Some(())
+                                })
+                                .ok_or("array owner is unavailable")?;
+                            return Ok(ControlFlow::Value(right));
+                        }
+                        Err("Slice bounds must be Int64".into())
+                    }
+                    Value::Slice(slice) => {
+                        if !slice.is_live() {
+                            return Err("expired slice descriptor".into());
+                        }
+                        if let (Value::Int64(start_i), Value::Int64(end_i)) = (start_val, end_val) {
+                            let start = start_i as usize;
+                            let end = end_i as usize;
+                            if start > end {
+                                return Err(
+                                    format!("Slice start > end: {} > {}", start, end).into()
+                                );
+                            }
+                            let sub_slice_len = end - start;
+                            if end > slice.len() {
+                                return Ok(ControlFlow::Crash(format!(
+                                    "Slice bounds out of range: [{}..{}] for slice length {}",
+                                    start,
+                                    end,
+                                    slice.len()
+                                )));
+                            }
+
+                            // RHS can be Array or Slice
+                            let rhs_values = match right {
+                                Value::Array(ref a) => a.borrow().clone(),
+                                Value::Slice(ref s) => {
+                                    s.to_vec().ok_or("expired slice descriptor")?
+                                }
+                                _ => {
+                                    return Err(
+                                        "Slice assignment RHS must be array or slice".into()
+                                    );
+                                }
+                            };
+
+                            if rhs_values.len() != sub_slice_len {
+                                return Ok(ControlFlow::Crash(format!(
+                                    "slice assignment length mismatch: expected {}, got {}",
+                                    sub_slice_len,
+                                    rhs_values.len()
+                                )));
+                            }
+
+                            match &slice.parent {
+                                SliceParent::Values(place) => {
+                                    place
+                                        .mutate_array(false, |values| {
+                                            let target = values.get_mut(
+                                                slice.start.checked_add(start)?
+                                                    ..slice.start.checked_add(end)?,
+                                            )?;
+                                            for (slot, val) in target.iter_mut().zip(rhs_values) {
+                                                *slot = val;
+                                            }
+                                            Some(())
+                                        })
+                                        .ok_or("expired slice owner")?;
+                                }
+                                crate::value::SliceParent::Bytes(_) => {
+                                    return Err("Cannot assign to byte slice".into());
+                                }
+                            }
+                            return Ok(ControlFlow::Value(right));
+                        }
+                        Err("Slice bounds must be Int64".into())
+                    }
+                    Value::Struct(_) | Value::Enum(_) => {
+                        // User-defined set_slice hook
+                        self.eval_method_call_inout(
+                            &receiver_name,
+                            "set_slice",
+                            vec![start_val, end_val, right],
+                            env,
+                        )
+                    }
+                    _ => Err(format!("Cannot assign to slice of type {}", obj.type_name()).into()),
+                }
+            }
+            _ => Err("Invalid assignment target".into()),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_logical_binary(
+        &mut self,
+        binary: &HirBinary,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let mut v_left = None;
+
+        // Special handling for short-circuiting logical operators and pipe
+        if binary.op == HirBinaryOp::And {
+            let left = match self.eval_expression_internal(&binary.left, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            };
+            if let Value::Bool(false) = left {
+                return Ok(ControlFlow::Value(Value::Bool(false)));
+            } else if let Value::Command(ref cmd_left) = left {
+                let res_v = run_command(self.mode, cmd_left)?;
+                let success = match res_v {
+                    Value::Result(ref r) => match r.as_ref() {
+                        crate::value::ValueResult::Ok(Value::CommandResult(cr)) => cr.success,
+                        crate::value::ValueResult::Err(_) => false,
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                if !success {
+                    return Ok(ControlFlow::Value(res_v));
+                }
+                let right = match self.eval_expression_internal(&binary.right, env)? {
+                    ControlFlow::Value(v) => v,
+                    cf => return Ok(cf),
+                };
+                if let Value::Command(cmd_right) = right {
+                    return run_command(self.mode, &cmd_right).map(ControlFlow::Value);
+                } else {
+                    return Err("&& right operand must be Command if left is Command".into());
+                }
+            }
+            v_left = Some(left);
+        } else if binary.op == HirBinaryOp::Or {
+            let left = match self.eval_expression_internal(&binary.left, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            };
+            if let Value::Bool(true) = left {
+                return Ok(ControlFlow::Value(Value::Bool(true)));
+            } else if let Value::Command(ref cmd_left) = left {
+                let res_v = run_command(self.mode, cmd_left)?;
+                let success = match res_v {
+                    Value::Result(ref r) => match r.as_ref() {
+                        crate::value::ValueResult::Ok(Value::CommandResult(cr)) => cr.success,
+                        crate::value::ValueResult::Err(_) => false,
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                if success {
+                    return Ok(ControlFlow::Value(res_v));
+                }
+                let right = match self.eval_expression_internal(&binary.right, env)? {
+                    ControlFlow::Value(v) => v,
+                    cf => return Ok(cf),
+                };
+                if let Value::Command(cmd_right) = right {
+                    return run_command(self.mode, &cmd_right).map(ControlFlow::Value);
+                } else {
+                    return Err("|| right operand must be Command if left is Command".into());
+                }
+            }
+            v_left = Some(left);
+        } else if binary.op == HirBinaryOp::Pipe {
+            let left = match self.eval_expression_internal(&binary.left, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            };
+            let right = match self.eval_expression_internal(&binary.right, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            };
+            if let (Value::Command(cmd_left), Value::Command(cmd_right)) = (left, right) {
+                return pipe_commands(self.mode, &cmd_left, &cmd_right).map(ControlFlow::Value);
+            } else {
+                return Err("| operator expects Commands".into());
+            }
+        }
+
+        let left = if let Some(v) = v_left {
+            v
+        } else {
+            match self.eval_expression_internal(&binary.left, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            }
+        };
+
+        let right = match self.eval_expression_internal(&binary.right, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+
+        Self::apply_binary_operator(binary.op, left, right)
+    }
+
+    #[inline(never)]
+    fn apply_binary_operator(
+        op: HirBinaryOp,
+        left: Value,
+        right: Value,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        match op {
+            HirBinaryOp::Add => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => integer_value(add_i64(a, b), Value::Int64),
+                (Value::UInt64(a), Value::UInt64(b)) => {
+                    unsigned_value(add_u64(a, b), Value::UInt64)
+                }
+                (Value::UInt8(a), Value::UInt8(b)) => {
+                    Ok(ControlFlow::Value(Value::UInt8(a.wrapping_add(b))))
+                }
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Float64(a + b)))
+                }
+                (Value::String(a), Value::String(b)) => {
+                    Ok(ControlFlow::Value(Value::String(a + &b)))
+                }
+                _ => Err("+ operator mismatch".into()),
+            },
+            HirBinaryOp::Sub => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => integer_value(sub_i64(a, b), Value::Int64),
+                (Value::UInt64(a), Value::UInt64(b)) => {
+                    unsigned_value(sub_u64(a, b), Value::UInt64)
+                }
+                (Value::UInt8(a), Value::UInt8(b)) => {
+                    Ok(ControlFlow::Value(Value::UInt8(a.wrapping_sub(b))))
+                }
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Float64(a - b)))
+                }
+                _ => Err("- operator mismatch".into()),
+            },
+            HirBinaryOp::Mul => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => integer_value(mul_i64(a, b), Value::Int64),
+                (Value::UInt64(a), Value::UInt64(b)) => {
+                    unsigned_value(mul_u64(a, b), Value::UInt64)
+                }
+                (Value::UInt8(a), Value::UInt8(b)) => {
+                    Ok(ControlFlow::Value(Value::UInt8(a.wrapping_mul(b))))
+                }
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Float64(a * b)))
+                }
+                _ => Err("* operator mismatch".into()),
+            },
+            HirBinaryOp::Div => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => integer_value(div_i64(a, b), Value::Int64),
+                (Value::UInt64(a), Value::UInt64(b)) => {
+                    unsigned_value(div_u64(a, b), Value::UInt64)
+                }
+                (Value::UInt8(a), Value::UInt8(b)) => integer_value(div_u8(a, b), Value::UInt8),
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Float64(a / b)))
+                }
+                _ => Err("/ operator mismatch".into()),
+            },
+            HirBinaryOp::Eq => Ok(ControlFlow::Value(Value::Bool(left == right))),
+            HirBinaryOp::NotEq => Ok(ControlFlow::Value(Value::Bool(left != right))),
+            HirBinaryOp::Less => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => Ok(ControlFlow::Value(Value::Bool(a < b))),
+                (Value::UInt64(a), Value::UInt64(b)) => Ok(ControlFlow::Value(Value::Bool(a < b))),
+                (Value::UInt8(a), Value::UInt8(b)) => Ok(ControlFlow::Value(Value::Bool(a < b))),
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Bool(a < b)))
+                }
+                _ => Err("< operator mismatch".into()),
+            },
+            HirBinaryOp::LessEq => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => Ok(ControlFlow::Value(Value::Bool(a <= b))),
+                (Value::UInt64(a), Value::UInt64(b)) => Ok(ControlFlow::Value(Value::Bool(a <= b))),
+                (Value::UInt8(a), Value::UInt8(b)) => Ok(ControlFlow::Value(Value::Bool(a <= b))),
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Bool(a <= b)))
+                }
+                _ => Err("<= operator mismatch".into()),
+            },
+            HirBinaryOp::Greater => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => Ok(ControlFlow::Value(Value::Bool(a > b))),
+                (Value::UInt64(a), Value::UInt64(b)) => Ok(ControlFlow::Value(Value::Bool(a > b))),
+                (Value::UInt8(a), Value::UInt8(b)) => Ok(ControlFlow::Value(Value::Bool(a > b))),
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Bool(a > b)))
+                }
+                _ => Err("> operator mismatch".into()),
+            },
+            HirBinaryOp::GreaterEq => match (left, right) {
+                (Value::Int64(a), Value::Int64(b)) => Ok(ControlFlow::Value(Value::Bool(a >= b))),
+                (Value::UInt64(a), Value::UInt64(b)) => Ok(ControlFlow::Value(Value::Bool(a >= b))),
+                (Value::UInt8(a), Value::UInt8(b)) => Ok(ControlFlow::Value(Value::Bool(a >= b))),
+                (Value::Float64(a), Value::Float64(b)) => {
+                    Ok(ControlFlow::Value(Value::Bool(a >= b)))
+                }
+                _ => Err(">= operator mismatch".into()),
+            },
+            HirBinaryOp::And => match (left, right) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(ControlFlow::Value(Value::Bool(a && b))),
+                _ => Err("&& requires Bool".into()),
+            },
+            HirBinaryOp::Or => match (left, right) {
+                (Value::Bool(a), Value::Bool(b)) => Ok(ControlFlow::Value(Value::Bool(a || b))),
+                _ => Err("|| requires Bool".into()),
+            },
+            _ => Err("Unsupported binary operator".into()),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_for_expression(
+        &mut self,
+        for_expr: &HirForExpr,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let iterable = match self.eval_expression_internal(&for_expr.iterable, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+
+        // Obtain an iterator value from the iterable via the Iterable protocol.
+        // String is a built-in special case: iterate chars as String values.
+        // All other types must support iter() → iterator that supports next().
+        let mut iterator: Option<Value> = None;
+        let string: Option<&str> = match &iterable {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(arr) => {
+                iterator = Some(Value::ArrayIter(crate::value::ArrayIterValue {
+                    array: arr.clone(),
+                    index: 0,
+                }));
+                None
+            }
+            Value::Slice(slice) => {
+                if !slice.is_live() {
+                    return Err("expired slice descriptor".into());
+                }
+                iterator = Some(Value::SliceIter(crate::value::SliceIterValue {
+                    slice: slice.clone(),
+                    index: 0,
+                }));
+                None
+            }
+            Value::Struct(s) => {
+                // Custom Iterable: call iter() method
+                let method_name = format!("{}.iter", s.name);
+                if let Some((identity, function)) = self.resolve_user_function(&method_name) {
+                    let iter_val = match self.call_resolved_function_internal(
+                        &identity,
+                        &function,
+                        None,
+                        vec![iterable.clone()],
+                    )? {
+                        ControlFlow::Value(v) => v,
+                        cf => return Ok(cf),
+                    };
+                    iterator = Some(iter_val);
+                } else {
+                    return Err(format!(
+                        "type '{}' does not implement Iterable (no 'iter' method)",
+                        s.name
+                    )
+                    .into());
+                }
+                None
+            }
+            other => {
+                return Err(
+                    format!("value of type '{}' is not iterable", other.type_name()).into(),
+                );
+            }
+        };
+
+        // Helper: collect items via next() on an iterator Value
+        let mut collected: Vec<Value> = Vec::new();
+
+        if let Some(text) = string {
+            for scalar in text.chars() {
+                let item = Value::String(scalar.to_string());
+                self.tick_comptime()?;
+                env.push_scope();
+                env.insert(for_expr.binding.clone(), item);
+
+                if let Some(filter_expr) = &for_expr.filter {
+                    let filter_res = match self.eval_expression_internal(filter_expr, env)? {
+                        ControlFlow::Value(v) => v,
+                        cf => {
+                            env.pop_scope();
+                            return Ok(cf);
+                        }
+                    };
+                    if let Value::Bool(b) = filter_res {
+                        if !b {
+                            env.pop_scope();
+                            continue;
+                        }
+                    } else {
+                        env.pop_scope();
+                        return Err("for filter must be Bool".into());
+                    }
+                }
+
+                match self.eval_block(&for_expr.body, env)? {
+                    ControlFlow::Value(v) => {
+                        collected.push(v);
+                    }
+                    ControlFlow::Return(v) => {
+                        env.pop_scope();
+                        return Ok(ControlFlow::Return(v));
+                    }
+                    ControlFlow::Exit(code) => {
+                        env.pop_scope();
+                        return Ok(ControlFlow::Exit(code));
+                    }
+                    ControlFlow::Crash(msg) => {
+                        env.pop_scope();
+                        return Ok(ControlFlow::Crash(msg));
+                    }
+                    ControlFlow::Break => {
+                        env.pop_scope();
+                        break;
+                    }
+                    ControlFlow::Continue => {
+                        env.pop_scope();
+                        continue;
+                    }
+                }
+                env.pop_scope();
+            }
+        } else if let Some(mut iter_val) = iterator {
+            // Protocol path: repeatedly call next() until None
+            loop {
+                // Call next() on the iterator
+                let next_result = match &mut iter_val {
+                    Value::ArrayIter(iter) => {
+                        let arr = iter.array.borrow();
+                        if iter.index < arr.len() {
+                            let val = arr[iter.index].clone();
+                            iter.index += 1;
+                            Value::Option(crate::value::OptionValue::Some(Box::new(val)))
+                        } else {
+                            Value::Option(crate::value::OptionValue::None)
+                        }
+                    }
+                    Value::SliceIter(iter) => {
+                        if !iter.slice.is_live() {
+                            return Err("expired slice iterator".into());
+                        }
+                        if iter.index < iter.slice.len() {
+                            let val = iter.slice.get(iter.index).ok_or("expired slice iterator")?;
+                            iter.index += 1;
+                            Value::Option(crate::value::OptionValue::Some(Box::new(val)))
+                        } else {
+                            Value::Option(crate::value::OptionValue::None)
+                        }
                     }
                     Value::Struct(s) => {
-                        // Custom Iterable: call iter() method
-                        let method_name = format!("{}.iter", s.name);
+                        // Custom Iterator: call next(inout self)
+                        // Use call_function_with_env to recover the mutated self from the env.
+                        let method_name = format!("{}.next", s.name);
                         if let Some((identity, function)) = self.resolve_user_function(&method_name)
                         {
-                            let iter_val = match self.call_resolved_function_internal(
+                            let self_param_name = function
+                                .parameters
+                                .first()
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "self".to_string());
+                            let (cf, post_env) = self.call_resolved_function_with_env_internal(
                                 &identity,
                                 &function,
                                 None,
-                                vec![iterable.clone()],
-                            )? {
+                                vec![Value::Struct(s.clone())],
+                            )?;
+                            // Update iter_val to reflect mutated self
+                            if let Some(updated_self) = post_env.get(&self_param_name) {
+                                iter_val = updated_self.clone();
+                            }
+                            match cf {
                                 ControlFlow::Value(v) => v,
-                                cf => return Ok(cf),
-                            };
-                            iterator = Some(iter_val);
+                                other => return Ok(other),
+                            }
                         } else {
-                            return Err(format!(
-                                "type '{}' does not implement Iterable (no 'iter' method)",
-                                s.name
-                            )
-                            .into());
+                            return Err(
+                                format!("iterator type '{}' has no 'next' method", s.name).into()
+                            );
                         }
-                        None
                     }
                     other => {
                         return Err(format!(
-                            "value of type '{}' is not iterable",
+                            "value of type '{}' is not an iterator",
                             other.type_name()
                         )
                         .into());
                     }
                 };
 
-                // Helper: collect items via next() on an iterator Value
-                let mut collected: Vec<Value> = Vec::new();
-
-                if let Some(char_vals) = char_values {
-                    // String fast path: already have the values
-                    for item in char_vals {
+                match next_result {
+                    Value::Option(crate::value::OptionValue::None) => break,
+                    Value::Option(crate::value::OptionValue::Some(item)) => {
                         self.tick_comptime()?;
                         env.push_scope();
-                        env.insert(for_expr.binding.clone(), item);
+                        env.insert(for_expr.binding.clone(), *item);
 
                         if let Some(filter_expr) = &for_expr.filter {
                             let filter_res =
@@ -1912,271 +1234,1233 @@ impl Interpreter {
                         }
                         env.pop_scope();
                     }
-                } else if let Some(mut iter_val) = iterator {
-                    // Protocol path: repeatedly call next() until None
-                    loop {
-                        // Call next() on the iterator
-                        let next_result = match &iter_val {
-                            Value::ArrayIter(iter) => {
-                                let mut idx = iter.index.borrow_mut();
-                                let arr = iter.array.borrow();
-                                if *idx < arr.len() {
-                                    let val = arr[*idx].clone();
-                                    *idx += 1;
-                                    Value::Option(crate::value::OptionValue::Some(Box::new(val)))
-                                } else {
-                                    Value::Option(crate::value::OptionValue::None)
-                                }
+                    other => {
+                        return Err(format!("next() returned unexpected value: {:?}", other).into());
+                    }
+                }
+            }
+        }
+
+        Ok(ControlFlow::Value(Value::Array(std::rc::Rc::new(
+            std::cell::RefCell::new(collected),
+        ))))
+    }
+
+    #[inline(never)]
+    fn eval_match_expression(
+        &mut self,
+        match_expr: &HirMatch,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let value = match self.eval_expression_internal(&match_expr.value, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+
+        for arm in &match_expr.arms {
+            let mut bindings = Vec::new();
+            if Self::value_matches_pattern(&value, &arm.pattern, &mut bindings) {
+                env.push_scope();
+                for (name, val) in bindings {
+                    env.insert(name, val);
+                }
+
+                let mut guard_passed = true;
+                if let Some(guard) = &arm.guard {
+                    let guard_result = match self.eval_expression_internal(guard, env)? {
+                        ControlFlow::Value(Value::Bool(b)) => b,
+                        ControlFlow::Value(_) => {
+                            unreachable!("typechecker ensures guard is Bool")
+                        }
+                        cf => {
+                            env.pop_scope();
+                            return Ok(cf);
+                        }
+                    };
+                    guard_passed = guard_result;
+                }
+
+                if guard_passed {
+                    let res = self.eval_expression_internal(&arm.value, env);
+                    env.pop_scope();
+                    return res;
+                } else {
+                    env.pop_scope(); // guard failed, continue to next arm
+                }
+            }
+        }
+
+        Ok(ControlFlow::Crash(format!(
+            "non-exhaustive match: no arm matched value {}",
+            value.to_repr()
+        )))
+    }
+
+    #[inline(never)]
+    fn eval_closure_expression(
+        &mut self,
+        c: &HirClosure,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let mut captures = HashMap::new();
+        let mut self_cell = None;
+        for cap in &c.captures {
+            match cap {
+                HirCapture::Named(named) => {
+                    let val = match named.mode {
+                        HirCaptureMode::Inout => env.get_raw(&named.name),
+                        _ => env.get(&named.name),
+                    }
+                    .ok_or_else(|| {
+                        format!("Capture variable '{}' not found in environment", named.name)
+                    })?;
+                    captures.insert(named.name.clone(), val);
+                }
+                HirCapture::RecursiveSelf(_) => {
+                    let cell = Value::Cell(std::rc::Rc::new(OwnerSlot::new(Value::Unit)));
+                    captures.insert("self".into(), cell.clone());
+                    self_cell = Some(cell);
+                }
+            }
+        }
+        let closure = std::rc::Rc::new(crate::value::ClosureValue {
+            params: c.parameters.clone(),
+            body: c.body.clone(),
+            captures,
+            is_recursive: self_cell.is_some(),
+        });
+        let val = Value::Closure(closure.clone());
+        if let Some(Value::Cell(inner)) = self_cell {
+            inner.replace(val.clone());
+        }
+        Ok(ControlFlow::Value(val))
+    }
+
+    #[inline(never)]
+    fn eval_if_expression(
+        &mut self,
+        if_expr: &HirIf,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let condition_res;
+        let mut bindings = Vec::new();
+        let mut is_pattern_match = false;
+
+        if let HirExpression::IsPattern(is_pat) = &*if_expr.condition {
+            is_pattern_match = true;
+            let val = match self.eval_expression_internal(&is_pat.value, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            };
+            if Self::value_matches_pattern(&val, &is_pat.pattern, &mut bindings) {
+                condition_res = Ok(ControlFlow::Value(Value::Bool(true)));
+            } else {
+                condition_res = Ok(ControlFlow::Value(Value::Bool(false)));
+            }
+        } else {
+            condition_res = self.eval_expression_internal(&if_expr.condition, env);
+        }
+
+        let cond = match condition_res? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        let is_true = match cond {
+            Value::Bool(b) => b,
+            _ => return Err("If condition must be a Bool".into()),
+        };
+
+        if is_true {
+            if is_pattern_match && !bindings.is_empty() {
+                env.push_scope();
+                for (name, val) in bindings {
+                    env.insert(name, val);
+                }
+                let res = self.eval_block(&if_expr.then_block, env);
+                env.pop_scope();
+                res
+            } else {
+                self.eval_block(&if_expr.then_block, env)
+            }
+        } else if let Some(else_branch) = &if_expr.else_branch {
+            self.eval_expression_internal(else_branch, env)
+        } else {
+            Ok(ControlFlow::Value(Value::Unit))
+        }
+    }
+
+    #[inline(never)]
+    fn eval_struct_literal(
+        &mut self,
+        s: &HirStructLiteral,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let mut fields = HashMap::new();
+        for (name, expr) in &s.fields {
+            match self.eval_expression_internal(expr, env)? {
+                ControlFlow::Value(v) => {
+                    fields.insert(name.clone(), v);
+                }
+                cf => return Ok(cf),
+            }
+        }
+
+        let struct_name = Self::get_type_name(&s.ty);
+        // Fill defaults
+        if let Some(def) = self.resolve_struct(&struct_name) {
+            for field in &def.fields {
+                if !fields.contains_key(&field.name) {
+                    if let Some(default_expr) = &field.default_value {
+                        // Evaluate default expression in the CURRENT environment
+                        match self.eval_expression_internal(default_expr, env)? {
+                            ControlFlow::Value(v) => {
+                                fields.insert(field.name.clone(), v);
                             }
-                            Value::SliceIter(iter) => {
-                                let mut idx = iter.index.borrow_mut();
-                                if *idx < iter.slice.len() {
-                                    let val = iter.slice.get(*idx).unwrap();
-                                    *idx += 1;
-                                    Value::Option(crate::value::OptionValue::Some(Box::new(val)))
-                                } else {
-                                    Value::Option(crate::value::OptionValue::None)
-                                }
+                            cf => return Ok(cf),
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ControlFlow::Value(Value::Struct(StructInstance {
+            name: struct_name,
+            fields,
+        })))
+    }
+
+    #[inline(never)]
+    fn eval_index_expression(
+        &mut self,
+        index: &HirIndex,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let obj = match self.eval_expression_internal(&index.object, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        let idx_val = match self.eval_expression_internal(&index.index, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        self.eval_index_value(obj, idx_val, env)
+    }
+
+    fn eval_index_value(
+        &mut self,
+        obj: Value,
+        idx_val: Value,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        match (&obj, &idx_val) {
+            (Value::Array(arr), Value::Int64(i)) => {
+                let arr_ref = arr.borrow();
+                Ok(arr_ref
+                    .get(*i as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("Index out of bounds: {}", i))
+                    .map(ControlFlow::Value)?)
+            }
+            (Value::Slice(slice), Value::Int64(i)) => Ok(slice
+                .get(*i as usize)
+                .ok_or_else(|| format!("Index out of bounds: {}", i))
+                .map(ControlFlow::Value)?),
+            (Value::Array(_), _) | (Value::Slice(_), _) => Err("Index must be Int64".into()),
+            (obj, _idx) => {
+                // Phase 7: User-defined get hook
+                self.eval_method_call(obj.clone(), "get", vec![idx_val.clone()], env)
+            }
+        }
+    }
+
+    /// Evaluate a borrow receiver once. Existing places are resolved without
+    /// cloning the terminal value; rvalues are owned by the lexical scope.
+    /// User-defined access hooks retain ordinary value semantics.
+    #[inline(never)]
+    fn eval_borrow_receiver(
+        &mut self,
+        expr: &HirExpression,
+        env: &mut RuntimeEnv,
+    ) -> Result<Result<BorrowPlace, ControlFlow>, crate::interpreter::InterpreterEvalError> {
+        let evaluated = match expr {
+            HirExpression::Name(_, name) if name != "None" => {
+                if let Some(place) = env.borrow_place(name) {
+                    self.tick_comptime()?;
+                    return Ok(Ok(place));
+                }
+                self.eval_expression_internal(expr, env)?
+            }
+            HirExpression::Member(member) => {
+                self.tick_comptime()?;
+                let base = match self.eval_borrow_receiver(&member.object, env)? {
+                    Ok(place) => place,
+                    Err(flow) => return Ok(Err(flow)),
+                };
+                let is_struct = base
+                    .with_value(|value| matches!(value, Value::Struct(_)))
+                    .ok_or("borrow receiver is unavailable")?;
+                if is_struct {
+                    let projected = base.field(member.field.clone());
+                    projected
+                        .with_value(|_| ())
+                        .ok_or("borrowed field is unavailable")?;
+                    return Ok(Ok(projected));
+                }
+                let obj = base
+                    .with_value(Clone::clone)
+                    .ok_or("borrow receiver is unavailable")?;
+                Self::eval_member_value(obj, member)?
+            }
+            HirExpression::Index(index) => {
+                self.tick_comptime()?;
+                let base = match self.eval_borrow_receiver(&index.object, env)? {
+                    Ok(place) => place,
+                    Err(flow) => return Ok(Err(flow)),
+                };
+                let is_array = base
+                    .with_value(|value| matches!(value, Value::Array(_)))
+                    .ok_or("borrow receiver is unavailable")?;
+                let ordinary = if is_array {
+                    None
+                } else {
+                    Some(
+                        base.with_value(Clone::clone)
+                            .ok_or("borrow receiver is unavailable")?,
+                    )
+                };
+                let idx = match self.eval_expression_internal(&index.index, env)? {
+                    ControlFlow::Value(value) => value,
+                    flow => return Ok(Err(flow)),
+                };
+                if is_array {
+                    let Value::Int64(idx) = idx else {
+                        return Err("Index must be Int64".into());
+                    };
+                    let idx =
+                        usize::try_from(idx).map_err(|_| "negative borrow projection index")?;
+                    let projected = base.index(idx);
+                    projected
+                        .with_value(|_| ())
+                        .ok_or("borrowed index out of bounds")?;
+                    return Ok(Ok(projected));
+                }
+                let obj = ordinary.ok_or("borrow receiver is unavailable")?;
+                self.eval_index_value(obj, idx, env)?
+            }
+            _ => self.eval_expression_internal(expr, env)?,
+        };
+        match evaluated {
+            ControlFlow::Value(value) => Ok(Ok(env.temporary_place(value))),
+            flow => Ok(Err(flow)),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_slice_expression(
+        &mut self,
+        slice: &HirSlice,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let place = match self.eval_borrow_receiver(&slice.object, env)? {
+            Ok(place) => place,
+            Err(flow) => return Ok(flow),
+        };
+        let start_val = match self.eval_expression_internal(&slice.start, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        let end_val = match self.eval_expression_internal(&slice.end, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+
+        let parent = place
+            .with_value(|value| match value {
+                Value::Array(array) => array
+                    .try_borrow()
+                    .ok()
+                    .map(|values| (SliceParent::Values(place.clone()), values.len(), 0)),
+                Value::Slice(view) if view.is_live() => {
+                    Some((view.parent.clone(), view.len(), view.start))
+                }
+                _ => None,
+            })
+            .ok_or("slice owner is unavailable")?;
+        let (parent, parent_len, start_offset) = if let Some(parent) = parent {
+            parent
+        } else {
+            let obj = place
+                .with_value(Clone::clone)
+                .ok_or("slice owner is unavailable")?;
+            if matches!(obj, Value::Slice(_)) {
+                return Err("expired slice descriptor".into());
+            }
+            return self.eval_method_call(obj, "slice", vec![start_val, end_val], env);
+        };
+
+        if let (Value::Int64(start), Value::Int64(end)) = (start_val, end_val) {
+            if start < 0 || end < 0 || start > end || end > parent_len as i64 {
+                return Ok(ControlFlow::Crash(format!(
+                    "Slice bounds out of range: [{}..{}] for length {}",
+                    start, end, parent_len
+                )));
+            }
+            Ok(ControlFlow::Value(Value::Slice(crate::value::SliceValue {
+                parent,
+                start: start_offset + start as usize,
+                end: start_offset + end as usize,
+            })))
+        } else {
+            Err("Slice bounds must be integers".into())
+        }
+    }
+
+    #[inline(never)]
+    fn eval_member_expression(
+        &mut self,
+        member: &HirMember,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let obj = match self.eval_expression_internal(&member.object, env)? {
+            ControlFlow::Value(v) => v,
+            cf => return Ok(cf),
+        };
+        Self::eval_member_value(obj, member)
+    }
+
+    fn eval_member_value(
+        obj: Value,
+        member: &HirMember,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        match obj {
+            Value::Struct(s) => s
+                .fields
+                .get(&member.field)
+                .cloned()
+                .map(ControlFlow::Value)
+                .ok_or_else(|| format!("Field {} not found", member.field).into()),
+            Value::CommandResult(r) => match member.field.as_str() {
+                "exit_code" => Ok(ControlFlow::Value(Value::Int64(r.exit_code as i64))),
+                "stdout" => Ok(ControlFlow::Value(Value::String(r.stdout.clone()))),
+                "stderr" => Ok(ControlFlow::Value(Value::String(r.stderr.clone()))),
+                "success" => Ok(ControlFlow::Value(Value::Bool(r.success))),
+                _ => Err(format!("Field {} not found on CommandResult", member.field).into()),
+            },
+            Value::Command(c) => match member.field.as_str() {
+                "program" => Ok(ControlFlow::Value(Value::String(c.program.clone()))),
+                "args" => Ok(ControlFlow::Value(Value::Array(std::rc::Rc::new(
+                    std::cell::RefCell::new(
+                        c.args.iter().map(|s| Value::String(s.clone())).collect(),
+                    ),
+                )))),
+                _ => Err(format!("Field {} not found on Command", member.field).into()),
+            },
+            _ => Err("Member access requires a struct, Command, or CommandResult".into()),
+        }
+    }
+
+    // Unknown names fall through to local closures and user functions.
+    #[inline(never)]
+    fn eval_builtin_call(
+        &mut self,
+        name: &str,
+        positional_values: &[Value],
+        named_values: &HashMap<String, Value>,
+    ) -> Option<Result<ControlFlow, crate::interpreter::InterpreterEvalError>> {
+        match name {
+            "compile_error" => Some((|| {
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("message"))
+                    .ok_or("Missing argument 'message' for compile_error")?;
+                if let Value::String(message) = val {
+                    return Err(message.clone().into());
+                }
+                Err("compile_error requires a String argument".into())
+            })()),
+            "exit" => Some((|| {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::Exit,
+                    "exit",
+                )?;
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("code"))
+                    .ok_or("Missing argument 'code' for exit")?;
+                if let Value::Int64(code) = val {
+                    Ok(ControlFlow::Exit(*code as i32))
+                } else {
+                    Err("exit requires an Int64 argument".into())
+                }
+            })()),
+            "print" => Some((|| {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::Output,
+                    "print",
+                )?;
+                let mut s = String::new();
+                let mut newline = true;
+                for val in positional_values.iter() {
+                    s.push_str(&value_to_string(val));
+                }
+                if let Some(Value::Bool(b)) = named_values.get("newline") {
+                    newline = *b;
+                }
+                if newline {
+                    println!("{}", s);
+                } else {
+                    print!("{}", s);
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                Ok(ControlFlow::Value(Value::Unit))
+            })()),
+            "crash" => Some((|| {
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("message"))
+                    .ok_or("Missing argument 'message' for crash")?;
+                Ok(ControlFlow::Crash(value_to_string(val)))
+            })()),
+            "fmt" => Some({
+                let mut separator = "";
+                if let Some(Value::String(sep)) = named_values.get("separator") {
+                    separator = sep;
+                }
+                let s = positional_values
+                    .iter()
+                    .map(value_to_string)
+                    .collect::<Vec<_>>()
+                    .join(separator);
+                Ok(ControlFlow::Value(Value::String(s)))
+            }),
+            "read_line" => Some((|| {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::Input,
+                    "read_line",
+                )?;
+                let mut trim_newline = true;
+                if let Some(Value::Bool(b)) = named_values.get("trim_newline") {
+                    trim_newline = *b;
+                }
+
+                let mut input = String::new();
+                match std::io::stdin().read_line(&mut input) {
+                    Ok(_) => {
+                        if trim_newline && input.ends_with('\n') {
+                            input.pop();
+                            if input.ends_with('\r') {
+                                input.pop();
                             }
-                            Value::Struct(s) => {
-                                // Custom Iterator: call next(inout self)
-                                // Use call_function_with_env to recover the mutated self from the env.
-                                let method_name = format!("{}.next", s.name);
-                                if let Some((identity, function)) =
-                                    self.resolve_user_function(&method_name)
-                                {
-                                    let self_param_name = function
-                                        .parameters
-                                        .first()
-                                        .map(|p| p.name.clone())
-                                        .unwrap_or_else(|| "self".to_string());
-                                    let (cf, post_env) = self
-                                        .call_resolved_function_with_env_internal(
-                                            &identity,
-                                            &function,
-                                            None,
-                                            vec![iter_val.clone()],
-                                        )?;
-                                    // Update iter_val to reflect mutated self
-                                    if let Some(updated_self) = post_env.get(&self_param_name) {
-                                        iter_val = updated_self.clone();
-                                    }
-                                    match cf {
-                                        ControlFlow::Value(v) => v,
-                                        other => return Ok(other),
-                                    }
-                                } else {
-                                    return Err(format!(
-                                        "iterator type '{}' has no 'next' method",
-                                        s.name
-                                    )
-                                    .into());
-                                }
-                            }
-                            other => {
-                                return Err(format!(
-                                    "value of type '{}' is not an iterator",
-                                    other.type_name()
-                                )
-                                .into());
-                            }
+                        }
+                        Ok(ControlFlow::Value(Value::Result(Box::new(
+                            crate::value::ValueResult::Ok(Value::String(input)),
+                        ))))
+                    }
+                    Err(e) => Ok(ControlFlow::Value(Value::Result(Box::new(
+                        crate::value::ValueResult::Err(Value::Error(format!(
+                            "Failed to read stdin: {}",
+                            e
+                        ))),
+                    )))),
+                }
+            })()),
+            "cmd" => Some((|| {
+                let program = match positional_values
+                    .first()
+                    .or_else(|| named_values.get("program"))
+                {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err("cmd requires a String program name".into()),
+                };
+
+                let mut cmd_args = Vec::new();
+                // If second arg is an array, use it as args?
+                // No, prompt says cmd("grep", "hello", "file.txt").
+                // So positional args 1..N are command args.
+                for v in positional_values.iter().skip(1) {
+                    cmd_args.push(value_to_string(v));
+                }
+
+                let mut cwd = None;
+                if let Some(Value::String(s)) = named_values.get("cwd") {
+                    cwd = Some(s.clone());
+                }
+                let mut check = false;
+                if let Some(Value::Bool(b)) = named_values.get("check") {
+                    check = *b;
+                }
+
+                Ok(ControlFlow::Value(Value::Command(
+                    crate::value::CommandValue {
+                        program,
+                        args: cmd_args,
+                        cwd,
+                        check,
+                    },
+                )))
+            })()),
+            "Ok" => Some((|| {
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("value"))
+                    .ok_or("Missing argument for Ok")?;
+                Ok(ControlFlow::Value(Value::Result(Box::new(
+                    crate::value::ValueResult::Ok(val.clone()),
+                ))))
+            })()),
+            "Err" => Some((|| {
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("error"))
+                    .ok_or("Missing argument for Err")?;
+                Ok(ControlFlow::Value(Value::Result(Box::new(
+                    crate::value::ValueResult::Err(val.clone()),
+                ))))
+            })()),
+            "Some" => Some((|| {
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("value"))
+                    .ok_or("Missing argument for Some")?;
+                Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
+                    Box::new(val.clone()),
+                ))))
+            })()),
+            "expect" => Some((|| {
+                let cond_val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("condition"))
+                    .ok_or("Missing argument 'condition' for expect")?;
+                let msg_val = positional_values
+                    .get(1)
+                    .or_else(|| named_values.get("message"));
+
+                if let Value::Bool(b) = cond_val {
+                    if *b {
+                        Ok(ControlFlow::Value(Value::Unit))
+                    } else {
+                        let msg = if let Some(m) = msg_val {
+                            value_to_string(m)
+                        } else {
+                            "expectation failed".to_string()
                         };
+                        Ok(ControlFlow::Crash(msg))
+                    }
+                } else {
+                    Err("expect requires a Bool as first argument".into())
+                }
+            })()),
+            "dbg" => Some((|| {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::Output,
+                    "dbg",
+                )?;
+                let val = positional_values
+                    .first()
+                    .or_else(|| named_values.get("value"))
+                    .ok_or("Missing argument for dbg")?;
+                let mut label = "dbg";
+                if let Some(Value::String(s)) = named_values.get("label") {
+                    label = s;
+                }
+                // dbg! style: show quotes for strings, readable structs
+                println!("{}: {}", label, val.to_repr());
+                Ok(ControlFlow::Value(val.clone()))
+            })()),
+            _ => None,
+        }
+    }
 
-                        match next_result {
-                            Value::Option(crate::value::OptionValue::None) => break,
-                            Value::Option(crate::value::OptionValue::Some(item)) => {
-                                self.tick_comptime()?;
-                                env.push_scope();
-                                env.insert(for_expr.binding.clone(), *item);
+    // Keep call and member dispatch out of the recursive expression frame.
+    // In particular, ordinary recursive closures must not reserve stack for
+    // unrelated collection, regex, I/O and String iterator method temporaries.
+    #[inline(never)]
+    fn eval_call(
+        &mut self,
+        call: &HirCall,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        if let Some(contract) = &call.borrowed_iterator {
+            return self.eval_borrowed_iterator_call(call, contract, env);
+        }
+        if call.inout_arguments.iter().any(|exclusive| *exclusive) {
+            return self.eval_explicit_inout_call(call, env);
+        }
+        if let HirExpression::Member(member) = &*call.callee {
+            return self.eval_member_call(call, member, env);
+        }
 
-                                if let Some(filter_expr) = &for_expr.filter {
-                                    let filter_res =
-                                        match self.eval_expression_internal(filter_expr, env)? {
-                                            ControlFlow::Value(v) => v,
-                                            cf => {
-                                                env.pop_scope();
-                                                return Ok(cf);
-                                            }
-                                        };
-                                    if let Value::Bool(b) = filter_res {
-                                        if !b {
-                                            env.pop_scope();
-                                            continue;
-                                        }
-                                    } else {
-                                        env.pop_scope();
-                                        return Err("for filter must be Bool".into());
-                                    }
-                                }
+        let mut positional_values = Vec::new();
+        let mut named_values = HashMap::new();
+        for arg in &call.args {
+            match arg {
+                HirCallArgument::Positional(e) => match self.eval_expression_internal(e, env)? {
+                    ControlFlow::Value(v) => positional_values.push(v),
+                    cf => return Ok(cf),
+                },
+                HirCallArgument::Named(n) => match self.eval_expression_internal(&n.value, env)? {
+                    ControlFlow::Value(v) => {
+                        named_values.insert(n.name.clone(), v);
+                    }
+                    cf => return Ok(cf),
+                },
+            }
+        }
 
-                                match self.eval_block(&for_expr.body, env)? {
-                                    ControlFlow::Value(v) => {
-                                        collected.push(v);
-                                    }
-                                    ControlFlow::Return(v) => {
-                                        env.pop_scope();
-                                        return Ok(ControlFlow::Return(v));
-                                    }
-                                    ControlFlow::Exit(code) => {
-                                        env.pop_scope();
-                                        return Ok(ControlFlow::Exit(code));
-                                    }
-                                    ControlFlow::Crash(msg) => {
-                                        env.pop_scope();
-                                        return Ok(ControlFlow::Crash(msg));
-                                    }
-                                    ControlFlow::Break => {
-                                        env.pop_scope();
-                                        break;
-                                    }
-                                    ControlFlow::Continue => {
-                                        env.pop_scope();
-                                        continue;
-                                    }
-                                }
-                                env.pop_scope();
+        if let HirExpression::Name(_, name) = &*call.callee {
+            if let Some(result) = self.eval_builtin_call(name, &positional_values, &named_values) {
+                return result;
+            }
+            // Check env for local closure
+            if let Some(Value::Closure(c)) = env.get(name) {
+                return self.call_closure_internal(&c, positional_values);
+            }
+
+            // User function
+            let (identity, function) = self
+                .resolve_user_function(name)
+                .ok_or_else(|| format!("Function {} not found", name))?;
+            self.bind_and_call_user_function(
+                call,
+                &identity,
+                &function,
+                positional_values,
+                named_values,
+            )
+        } else {
+            // Try evaluating callee as a complex expression (e.g. (fn(x){x})(1))
+            let callee_val = match self.eval_expression_internal(&call.callee, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            };
+            if let Value::Closure(c) = callee_val {
+                return self.call_closure_internal(&c, positional_values);
+            }
+            Err(format!("Value of type {} is not callable", callee_val.type_name()).into())
+        }
+    }
+
+    #[inline(never)]
+    fn eval_borrowed_iterator_call(
+        &mut self,
+        call: &HirCall,
+        contract: &BorrowedIteratorCall,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        let HirExpression::Name(_, name) = call.callee.as_ref() else {
+            return Err("borrowed iterator call requires direct target".into());
+        };
+        if env.get(name).is_some() {
+            return Err("borrowed iterator target shadowed".into());
+        }
+        let (identity, mut function) = self
+            .resolve_user_function(name)
+            .ok_or("borrowed iterator target unavailable")?;
+        let Type::SliceIter(item) = &contract.iterator_type else {
+            return Err("invalid borrowed iterator type".into());
+        };
+        if !BorrowedIteratorCall::supports_item(item)
+            || call.inout_arguments.first().copied().unwrap_or(false) != contract.inout
+            || call.inout_arguments.len() > 1
+        {
+            return Err("invalid borrowed iterator call contract".into());
+        }
+        self.prepare_borrowed_iterator_target(&identity, &mut function, contract)?;
+        let [argument] = call.args.as_slice() else {
+            return Err("invalid borrowed iterator arity".into());
+        };
+        let expression = match argument {
+            HirCallArgument::Positional(value) => value,
+            HirCallArgument::Named(named)
+                if named.name == function.parameters[contract.parameter_index].name =>
+            {
+                &named.value
+            }
+            _ => return Err("invalid borrowed iterator parameter".into()),
+        };
+        let argument = if contract.inout {
+            let HirExpression::Name(_, binding) = expression else {
+                return Err("inout iterator requires local cursor".into());
+            };
+            let Some(Value::Cell(cell)) = env.get_raw(binding) else {
+                return Err("inout iterator requires mutable cursor".into());
+            };
+            if !matches!(&*cell.borrow(), Value::SliceIter(iter) if iter.slice.is_live()) {
+                return Err("invalid or expired iterator cursor".into());
+            }
+            Value::Cell(cell)
+        } else {
+            match self.eval_expression_internal(expression, env)? {
+                ControlFlow::Value(Value::SliceIter(iter)) if iter.slice.is_live() => {
+                    Value::SliceIter(iter)
+                }
+                ControlFlow::Value(_) => return Err("invalid or expired iterator cursor".into()),
+                flow => return Ok(flow),
+            }
+        };
+        self.call_resolved_function_internal(
+            &identity,
+            &function,
+            Some(vec![Value::Type(contract.iterator_type.clone())]),
+            vec![Value::Unit, argument],
+        )
+    }
+
+    #[inline(never)]
+    fn eval_member_call(
+        &mut self,
+        call: &HirCall,
+        member: &HirMember,
+        env: &mut RuntimeEnv,
+    ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
+        if let Some((identity, function)) = self.resolve_module_member_function(member, env) {
+            let mut positional_values = Vec::new();
+            let mut named_values = HashMap::new();
+            for argument in &call.args {
+                match argument {
+                    HirCallArgument::Positional(expression) => {
+                        match self.eval_expression_internal(expression, env)? {
+                            ControlFlow::Value(value) => positional_values.push(value),
+                            flow => return Ok(flow),
+                        }
+                    }
+                    HirCallArgument::Named(named) => {
+                        match self.eval_expression_internal(&named.value, env)? {
+                            ControlFlow::Value(value) => {
+                                named_values.insert(named.name.clone(), value);
                             }
-                            other => {
-                                return Err(format!(
-                                    "next() returned unexpected value: {:?}",
-                                    other
-                                )
-                                .into());
+                            flow => return Ok(flow),
+                        }
+                    }
+                }
+            }
+            return self.bind_and_call_user_function(
+                call,
+                &identity,
+                &function,
+                positional_values,
+                named_values,
+            );
+        }
+        if let HirExpression::Name(_, ref obj_name) = *member.object {
+            if obj_name == "fs" {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::Filesystem,
+                    format!("fs.{}", member.field),
+                )?;
+                let mut args = Vec::new();
+                let mut named_args = HashMap::new();
+                for arg in &call.args {
+                    match arg {
+                        HirCallArgument::Positional(arg_expr) => {
+                            match self.eval_expression_internal(arg_expr, env)? {
+                                ControlFlow::Value(v) => args.push(v),
+                                cf => return Ok(cf),
+                            }
+                        }
+                        HirCallArgument::Named(n) => {
+                            match self.eval_expression_internal(&n.value, env)? {
+                                ControlFlow::Value(v) => {
+                                    named_args.insert(n.name.clone(), v);
+                                }
+                                cf => return Ok(cf),
                             }
                         }
                     }
                 }
-
-                Ok(ControlFlow::Value(Value::Array(std::rc::Rc::new(
-                    std::cell::RefCell::new(collected),
+                return self.eval_fs_builtin(&member.field, &args, &named_args);
+            }
+            if obj_name == "env" {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::Environment,
+                    format!("env.{}", member.field),
+                )?;
+                let mut args = Vec::new();
+                let mut named_args = HashMap::new();
+                for arg in &call.args {
+                    match arg {
+                        HirCallArgument::Positional(arg_expr) => {
+                            match self.eval_expression_internal(arg_expr, env)? {
+                                ControlFlow::Value(v) => args.push(v),
+                                cf => return Ok(cf),
+                            }
+                        }
+                        HirCallArgument::Named(n) => {
+                            match self.eval_expression_internal(&n.value, env)? {
+                                ControlFlow::Value(v) => {
+                                    named_args.insert(n.name.clone(), v);
+                                }
+                                cf => return Ok(cf),
+                            }
+                        }
+                    }
+                }
+                return self.eval_env_builtin(&member.field, &args, &named_args);
+            }
+            if obj_name == "os" {
+                crate::comptime::reject_effect_during_comptime(
+                    self.mode,
+                    crate::comptime::ComptimeEffect::HostOs,
+                    format!("os.{}", member.field),
+                )?;
+                let mut args = Vec::new();
+                let mut named_args = HashMap::new();
+                for arg in &call.args {
+                    match arg {
+                        HirCallArgument::Positional(arg_expr) => {
+                            match self.eval_expression_internal(arg_expr, env)? {
+                                ControlFlow::Value(v) => args.push(v),
+                                cf => return Ok(cf),
+                            }
+                        }
+                        HirCallArgument::Named(n) => {
+                            match self.eval_expression_internal(&n.value, env)? {
+                                ControlFlow::Value(v) => {
+                                    named_args.insert(n.name.clone(), v);
+                                }
+                                cf => return Ok(cf),
+                            }
+                        }
+                    }
+                }
+                return self.eval_os_builtin(&member.field, &args, &named_args);
+            }
+            if obj_name == "Regex" {
+                let mut args = Vec::new();
+                for arg in &call.args {
+                    match arg {
+                        HirCallArgument::Positional(arg_expr) => {
+                            match self.eval_expression_internal(arg_expr, env)? {
+                                ControlFlow::Value(v) => args.push(v),
+                                cf => return Ok(cf),
+                            }
+                        }
+                        HirCallArgument::Named(_) => {
+                            return Err(
+                                "Regex constructors only support positional arguments".into()
+                            );
+                        }
+                    }
+                }
+                let re = Self::eval_regex_constructor(&member.field, &args)?;
+                return Ok(ControlFlow::Value(Value::Regex(re)));
+            }
+        }
+        let obj = if member.field == "bytes" && call.args.is_empty() {
+            let place = match self.eval_borrow_receiver(&member.object, env)? {
+                Ok(place) => place,
+                Err(flow) => return Ok(flow),
+            };
+            let length = place
+                .with_value(|value| match value {
+                    Value::String(text) => Some(text.len()),
+                    _ => None,
+                })
+                .ok_or("byte view owner is unavailable")?;
+            if let Some(length) = length {
+                return Ok(ControlFlow::Value(Value::Slice(SliceValue {
+                    parent: SliceParent::Bytes(place),
+                    start: 0,
+                    end: length,
+                })));
+            }
+            place
+                .with_value(Clone::clone)
+                .ok_or("method receiver is unavailable")?
+        } else {
+            match self.eval_expression_internal(&member.object, env)? {
+                ControlFlow::Value(v) => v,
+                cf => return Ok(cf),
+            }
+        };
+        match obj {
+            Value::String(s) => {
+                let mut args = Vec::new();
+                let mut named_args = HashMap::new();
+                for arg in &call.args {
+                    match arg {
+                        HirCallArgument::Positional(arg_expr) => {
+                            match self.eval_expression_internal(arg_expr, env)? {
+                                ControlFlow::Value(v) => args.push(v),
+                                cf => return Ok(cf),
+                            }
+                        }
+                        HirCallArgument::Named(n) => {
+                            match self.eval_expression_internal(&n.value, env)? {
+                                ControlFlow::Value(v) => {
+                                    named_args.insert(n.name.clone(), v);
+                                }
+                                cf => return Ok(cf),
+                            }
+                        }
+                    }
+                }
+                self.eval_string_method(&s, &member.field, &args, &named_args)
+                    .map(ControlFlow::Value)
+            }
+            Value::Array(arr) => {
+                if member.field == "len" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'len' expects 0 arguments".into());
+                    }
+                    return Ok(ControlFlow::Value(Value::Int64(arr.borrow().len() as i64)));
+                }
+                if member.field == "is_empty" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'is_empty' expects 0 arguments".into());
+                    }
+                    return Ok(ControlFlow::Value(Value::Bool(arr.borrow().is_empty())));
+                }
+                if member.field == "iter" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'iter' expects 0 arguments".into());
+                    }
+                    return Ok(ControlFlow::Value(Value::ArrayIter(
+                        crate::value::ArrayIterValue {
+                            array: arr.clone(),
+                            index: 0,
+                        },
+                    )));
+                }
+                if member.field == "first" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'first' expects 0 arguments".into());
+                    }
+                    let borrowed = arr.borrow();
+                    return if borrowed.is_empty() {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
+                    } else {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
+                            Box::new(borrowed[0].clone()),
+                        ))))
+                    };
+                }
+                if member.field == "last" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'last' expects 0 arguments".into());
+                    }
+                    let borrowed = arr.borrow();
+                    return if borrowed.is_empty() {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
+                    } else {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
+                            Box::new(borrowed[borrowed.len() - 1].clone()),
+                        ))))
+                    };
+                }
+                Err(format!("Unknown method '{}' on Array", member.field).into())
+            }
+            Value::Slice(slice) => {
+                if !slice.is_live() {
+                    return Err("expired slice descriptor".into());
+                }
+                if member.field == "len" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'len' expects 0 arguments".into());
+                    }
+                    return Ok(ControlFlow::Value(Value::Int64(slice.len() as i64)));
+                }
+                if member.field == "is_empty" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'is_empty' expects 0 arguments".into());
+                    }
+                    return Ok(ControlFlow::Value(Value::Bool(slice.is_empty())));
+                }
+                if member.field == "iter" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'iter' expects 0 arguments".into());
+                    }
+                    return Ok(ControlFlow::Value(Value::SliceIter(
+                        crate::value::SliceIterValue {
+                            slice: slice.clone(),
+                            index: 0,
+                        },
+                    )));
+                }
+                if member.field == "first" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'first' expects 0 arguments".into());
+                    }
+                    return if slice.is_empty() {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
+                    } else {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
+                            Box::new(slice.get(0).ok_or("expired slice descriptor")?),
+                        ))))
+                    };
+                }
+                if member.field == "last" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'last' expects 0 arguments".into());
+                    }
+                    return if slice.is_empty() {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::None)))
+                    } else {
+                        Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
+                            Box::new(
+                                slice
+                                    .get(slice.len() - 1)
+                                    .ok_or("expired slice descriptor")?,
+                            ),
+                        ))))
+                    };
+                }
+                Err(format!("Unknown method '{}' on Slice", member.field).into())
+            }
+            Value::ArrayIter(mut iter) => {
+                if member.field == "next" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'next' expects 0 arguments".into());
+                    }
+                    let val = iter.array.borrow().get(iter.index).cloned();
+                    if let Some(val) = val {
+                        iter.index += 1;
+                        if let HirExpression::Name(_, name) = member.object.as_ref() {
+                            if !env.update(name, Value::ArrayIter(iter)) {
+                                return Err("array iterator receiver is unavailable".into());
+                            }
+                        }
+                        return Ok(ControlFlow::Value(Value::Option(
+                            crate::value::OptionValue::Some(Box::new(val)),
+                        )));
+                    } else {
+                        return Ok(ControlFlow::Value(Value::Option(
+                            crate::value::OptionValue::None,
+                        )));
+                    }
+                }
+                Err(format!("Unknown method '{}' on ArrayIter", member.field).into())
+            }
+            Value::StringIter { text, offset } => {
+                if member.field != "next" || !call.args.is_empty() {
+                    return Err("String iterator supports next() with no arguments".into());
+                }
+                let HirExpression::Name(_, name) = member.object.as_ref() else {
+                    return Err("String iterator next() requires a local receiver".into());
+                };
+                let tail = text.get(offset..).ok_or("invalid UTF-8 cursor")?;
+                let Some(scalar) = tail.chars().next() else {
+                    return Ok(ControlFlow::Value(Value::Option(OptionValue::None)));
+                };
+                let offset = offset + scalar.len_utf8();
+                if !env.update(name, Value::StringIter { text, offset }) {
+                    return Err("String iterator receiver is unavailable".into());
+                }
+                Ok(ControlFlow::Value(Value::Option(OptionValue::Some(
+                    Box::new(Value::String(scalar.to_string())),
                 ))))
             }
-            // Minimal implementations for others to make it compile
-            HirExpression::Try(e) => {
-                let val = match self.eval_expression_internal(&e.expr, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                match val {
-                    Value::Result(res) => match res.as_ref() {
-                        crate::value::ValueResult::Ok(v) => Ok(ControlFlow::Value(v.clone())),
-                        crate::value::ValueResult::Err(v) => Ok(ControlFlow::Return(
-                            Value::Result(Box::new(crate::value::ValueResult::Err(v.clone()))),
-                        )),
-                    },
-                    _ => Err("'?' expects a Result value".into()),
+            Value::SliceIter(mut iter) => {
+                if !iter.slice.is_live() {
+                    return Err("expired slice iterator".into());
                 }
-            }
-            HirExpression::Unwrap(e) => {
-                let val = match self.eval_expression_internal(&e.expr, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-                match val {
-                    Value::Result(res) => match res.as_ref() {
-                        crate::value::ValueResult::Ok(v) => Ok(ControlFlow::Value(v.clone())),
-                        crate::value::ValueResult::Err(v) => {
-                            Ok(ControlFlow::Crash(format!("Unwrap failed: {}", v)))
+                if member.field == "next" {
+                    if !call.args.is_empty() {
+                        return Err("Method 'next' expects 0 arguments".into());
+                    }
+                    let HirExpression::Name(_, name) = member.object.as_ref() else {
+                        return Err("slice iterator next() requires a local receiver".into());
+                    };
+                    if iter.index < iter.slice.len() {
+                        let val = iter.slice.get(iter.index).ok_or("expired slice iterator")?;
+                        iter.index += 1;
+                        if !env.update(name, Value::SliceIter(iter)) {
+                            return Err("slice iterator receiver is unavailable".into());
                         }
-                    },
-                    _ => Err("'!' expects a Result value".into()),
-                }
-            }
-            HirExpression::Match(match_expr) => {
-                let value = match self.eval_expression_internal(&match_expr.value, env)? {
-                    ControlFlow::Value(v) => v,
-                    cf => return Ok(cf),
-                };
-
-                for arm in &match_expr.arms {
-                    let mut bindings = Vec::new();
-                    if Self::value_matches_pattern(&value, &arm.pattern, &mut bindings) {
-                        env.push_scope();
-                        for (name, val) in bindings {
-                            env.insert(name, val);
-                        }
-
-                        let mut guard_passed = true;
-                        if let Some(guard) = &arm.guard {
-                            let guard_result = match self.eval_expression_internal(guard, env)? {
-                                ControlFlow::Value(Value::Bool(b)) => b,
-                                ControlFlow::Value(_) => {
-                                    unreachable!("typechecker ensures guard is Bool")
-                                }
-                                cf => {
-                                    env.pop_scope();
-                                    return Ok(cf);
-                                }
-                            };
-                            guard_passed = guard_result;
-                        }
-
-                        if guard_passed {
-                            let res = self.eval_expression_internal(&arm.value, env);
-                            env.pop_scope();
-                            return res;
-                        } else {
-                            env.pop_scope(); // guard failed, continue to next arm
-                        }
+                        return Ok(ControlFlow::Value(Value::Option(
+                            crate::value::OptionValue::Some(Box::new(val)),
+                        )));
+                    } else {
+                        return Ok(ControlFlow::Value(Value::Option(
+                            crate::value::OptionValue::None,
+                        )));
                     }
                 }
-
-                Ok(ControlFlow::Crash(format!(
-                    "non-exhaustive match: no arm matched value {}",
-                    value.to_repr()
-                )))
+                Err(format!("Unknown method '{}' on SliceIter", member.field).into())
             }
-            HirExpression::Closure(c) => {
-                let mut captures = HashMap::new();
-                let mut self_cell = None;
-                for cap in &c.captures {
-                    match cap {
-                        HirCapture::Named(named) => {
-                            let val = match named.mode {
-                                HirCaptureMode::Inout => env.get_raw(&named.name),
-                                _ => env.get(&named.name),
+            Value::Command(cmd) => {
+                if member.field != "run" {
+                    return Err(format!("Unknown method '{}' on Command", member.field).into());
+                }
+                run_command(self.mode, &cmd).map(ControlFlow::Value)
+            }
+            Value::Regex(re) => {
+                let mut args = Vec::new();
+                for arg in &call.args {
+                    match arg {
+                        HirCallArgument::Positional(arg_expr) => {
+                            match self.eval_expression_internal(arg_expr, env)? {
+                                ControlFlow::Value(v) => args.push(v),
+                                cf => return Ok(cf),
                             }
-                            .ok_or_else(|| {
-                                format!(
-                                    "Capture variable '{}' not found in environment",
-                                    named.name
-                                )
-                            })?;
-                            captures.insert(named.name.clone(), val);
                         }
-                        HirCapture::RecursiveSelf(_) => {
-                            let cell =
-                                Value::Cell(std::rc::Rc::new(std::cell::RefCell::new(Value::Unit)));
-                            captures.insert("self".into(), cell.clone());
-                            self_cell = Some(cell);
+                        HirCallArgument::Named(_) => {
+                            return Err("Regex methods only support positional arguments".into());
                         }
                     }
                 }
-                let closure = std::rc::Rc::new(crate::value::ClosureValue {
-                    params: c.parameters.clone(),
-                    body: c.body.clone(),
-                    captures,
-                    is_recursive: self_cell.is_some(),
-                });
-                let val = Value::Closure(closure.clone());
-                if let Some(Value::Cell(inner)) = self_cell {
-                    *inner.borrow_mut() = val.clone();
-                }
-                Ok(ControlFlow::Value(val))
+                Self::eval_regex_method(&re, &member.field, &args).map(ControlFlow::Value)
             }
-            HirExpression::Comptime(e) => {
-                if self.mode == crate::interpreter::EvalMode::Comptime {
-                    self.eval_expression_internal(&e.expression, env)
-                } else {
-                    self.evaluate_comptime(
-                        &e.expression,
-                        env,
-                        crate::comptime::ComptimeEvalConfig::default(),
-                    )
-                    .map(ControlFlow::Value)
-                    .map_err(crate::interpreter::InterpreterEvalError::from)
+            Value::Struct(s) => {
+                if let Some(Value::Closure(c)) = s.fields.get(&member.field) {
+                    let mut args = Vec::new();
+                    for arg in &call.args {
+                        match arg {
+                            HirCallArgument::Positional(arg_expr) => {
+                                match self.eval_expression_internal(arg_expr, env)? {
+                                    ControlFlow::Value(v) => args.push(v),
+                                    cf => return Ok(cf),
+                                }
+                            }
+                            HirCallArgument::Named(_) => {
+                                return Err(
+                                    "Closure fields only support positional arguments".into()
+                                );
+                            }
+                        }
+                    }
+                    return self.call_closure_internal(c, args);
                 }
+
+                // Phase 6: Check for methods (e.g. TypeName.methodName)
+                let method_name = format!("{}.{}", s.name, member.field);
+                if let Some((identity, function)) = self.resolve_user_function(&method_name) {
+                    let mut args = Vec::new();
+                    args.push(Value::Struct(s.clone())); // Pass self
+                    for arg in &call.args {
+                        match arg {
+                            HirCallArgument::Positional(arg_expr) => {
+                                match self.eval_expression_internal(arg_expr, env)? {
+                                    ControlFlow::Value(v) => args.push(v),
+                                    cf => return Ok(cf),
+                                }
+                            }
+                            HirCallArgument::Named(n) => {
+                                return Err(format!(
+                                    "Named argument '{}' not supported for methods yet",
+                                    n.name
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    return self.call_resolved_function_internal(&identity, &function, None, args);
+                }
+
+                Err(format!(
+                    "Field '{}' is not a closure and no method '{}' found",
+                    member.field, method_name
+                )
+                .into())
             }
+            _ => Err(format!("Type {} has no method '{}'", obj.type_name(), member.field).into()),
         }
     }
 
@@ -2692,14 +2976,11 @@ impl Interpreter {
         match name {
             "len" => Ok(Value::Int64(s.chars().count() as i64)),
             "size" => Ok(Value::Int64(s.len() as i64)),
-            "bytes" => {
-                let bytes = std::rc::Rc::new(s.as_bytes().to_vec());
-                Ok(Value::Slice(crate::value::SliceValue {
-                    parent: crate::value::SliceParent::Bytes(bytes),
-                    start: 0,
-                    end: s.len(),
-                }))
-            }
+            "iter" if args.is_empty() && _named_args.is_empty() => Ok(Value::StringIter {
+                text: s.to_owned(),
+                offset: 0,
+            }),
+            "bytes" => Err("Method 'bytes' expects 0 arguments".into()),
             "trim" => Ok(Value::String(s.trim().to_string())),
             "trim_start" => Ok(Value::String(s.trim_start().to_string())),
             "trim_end" => Ok(Value::String(s.trim_end().to_string())),
@@ -3042,8 +3323,6 @@ impl Interpreter {
         identity: &str,
         function: &HirFunction,
     ) -> Result<ControlFlow, crate::interpreter::InterpreterEvalError> {
-        use crate::value::{SliceParent, SliceValue};
-        use std::cell::RefCell;
         use std::rc::Rc;
         use tempra_hir::types::Type;
         enum Argument {
@@ -3205,7 +3484,7 @@ impl Interpreter {
                     if !cells.insert(Rc::as_ptr(&cell)) {
                         return Err("simultaneous inout alias".into());
                     }
-                    let (parent, start, end) = {
+                    let (parent, array, start, end) = {
                         let mut storage = cell.borrow_mut();
                         match &mut *storage {
                             Value::Array(array) => {
@@ -3223,18 +3502,24 @@ impl Interpreter {
                                 }
                                 // Detach independent owning copies, but preserve the owner cell.
                                 let _ = Rc::make_mut(array);
-                                (array.clone(), start, end)
+                                (BorrowPlace::new(&cell), array.clone(), start, end)
                             }
                             Value::Slice(view) => {
                                 let SliceParent::Values(parent) = &view.parent else {
                                     return Err("exclusive byte-string view is unsupported".into());
                                 };
+                                let array =
+                                    parent.array().ok_or("expired exclusive slice owner")?;
                                 let len = view.len();
                                 let (start, end) = bounds.unwrap_or((0, len));
-                                if start > end || end > len || view.end > parent.borrow().len() {
+                                if !view.is_live()
+                                    || start > end
+                                    || end > len
+                                    || view.end > array.borrow().len()
+                                {
                                     return Err("exclusive subview bounds out of range".into());
                                 }
-                                (parent.clone(), view.start + start, view.start + end)
+                                (parent.clone(), array, view.start + start, view.start + end)
                             }
                             _ => {
                                 return Err(
@@ -3243,10 +3528,10 @@ impl Interpreter {
                             }
                         }
                     };
-                    if !buffers.insert(Rc::as_ptr(&parent)) {
+                    if !buffers.insert(Rc::as_ptr(&array)) {
                         return Err("simultaneous exclusive slice buffer alias".into());
                     }
-                    Value::Cell(Rc::new(RefCell::new(Value::Slice(SliceValue {
+                    Value::Cell(Rc::new(OwnerSlot::new(Value::Slice(SliceValue {
                         parent: SliceParent::Values(parent),
                         start,
                         end,

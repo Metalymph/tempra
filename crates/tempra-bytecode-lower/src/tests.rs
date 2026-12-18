@@ -18,7 +18,7 @@ fn test_lower_const_return_i64() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     let b0 = TirBlockId(0);
@@ -59,7 +59,7 @@ fn test_lower_add_i64() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     let b0 = TirBlockId(0);
@@ -96,7 +96,7 @@ fn test_lower_if_condbr() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     // Block 0: CondBr %0, B1, B2
@@ -156,7 +156,7 @@ fn test_unsupported_make_error() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     // Non-field Set remains unsupported; tuple/index reads lower through GetIndex.
@@ -204,7 +204,7 @@ fn test_lower_make_tuple() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     func.blocks.push(TirBlock {
@@ -244,7 +244,7 @@ fn test_peephole_preserves_user_slots() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     let s0 = TirSlotId(0);
@@ -293,7 +293,7 @@ fn test_peephole_fuses_superinstructions() {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     };
 
     // v2 = v0 + v1
@@ -345,7 +345,7 @@ fn returning_i64_function(id: usize, name: &str, value: i64) -> TirFunction {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     }
 }
 
@@ -366,7 +366,7 @@ fn calling_function(id: usize, name: &str, target: usize) -> TirFunction {
         debug_slots: Default::default(),
         is_extern: false,
         inout_params: Vec::new(),
-        return_borrow: None,
+        return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
     }
 }
 
@@ -466,7 +466,7 @@ fn lower_numeric_binary(
             debug_slots: Default::default(),
             is_extern: false,
             inout_params: Vec::new(),
-            return_borrow: None,
+            return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
         }],
     };
     let bytecode = lower_tir_module(&module).unwrap();
@@ -535,11 +535,7 @@ fn numeric_bytecode_opcodes_are_selected_from_verified_operand_types() {
             BytecodeInstr::DivF64,
         ),
     ] {
-        let arithmetic: [(
-            fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
-            BytecodeInstr,
-            BytecodeInstr,
-        ); 4] = [
+        let arithmetic: [BinaryInstructionCase; 4] = [
             (TirInstr::Add, add, BytecodeInstr::AddI64),
             (TirInstr::Sub, sub, BytecodeInstr::SubI64),
             (TirInstr::Mul, mul, BytecodeInstr::MulI64),
@@ -566,11 +562,7 @@ fn numeric_bytecode_opcodes_are_selected_from_verified_operand_types() {
         (TirType::UInt64, BytecodeInstr::LtU64, BytecodeInstr::GtU64),
         (TirType::Float64, BytecodeInstr::LtF64, BytecodeInstr::GtF64),
     ] {
-        let comparisons: [(
-            fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
-            BytecodeInstr,
-            BytecodeInstr,
-        ); 2] = [
+        let comparisons: [BinaryInstructionCase; 2] = [
             (TirInstr::Lt, lt, BytecodeInstr::LtI64),
             (TirInstr::Gt, gt, BytecodeInstr::GtI64),
         ];
@@ -629,7 +621,7 @@ fn invalid_numeric_tir_is_rejected_before_bytecode_emission() {
             debug_slots: Default::default(),
             is_extern: false,
             inout_params: Vec::new(),
-            return_borrow: None,
+            return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
         }],
     };
 
@@ -676,7 +668,7 @@ fn conflicting_struct_field_types_are_rejected_before_bytecode_emission() {
                 debug_slots: Default::default(),
                 is_extern: false,
                 inout_params: Vec::new(),
-                return_borrow: None,
+                return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
             },
             TirFunction {
                 id: TirFunctionId(1),
@@ -701,7 +693,7 @@ fn conflicting_struct_field_types_are_rejected_before_bytecode_emission() {
                 debug_slots: Default::default(),
                 is_extern: false,
                 inout_params: Vec::new(),
-                return_borrow: None,
+                return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
             },
             TirFunction {
                 id: TirFunctionId(2),
@@ -723,7 +715,7 @@ fn conflicting_struct_field_types_are_rejected_before_bytecode_emission() {
                 debug_slots: Default::default(),
                 is_extern: false,
                 inout_params: Vec::new(),
-                return_borrow: None,
+                return_provenance: tempra_tir::ir::TirReturnProvenance::Owned,
             },
         ],
     };
@@ -970,3 +962,9 @@ fn a4_1a2c_lower_enum_preserves_nominal_identity() {
         .constants
         .contains(&BytecodeConstant::String("Enum".into())));
 }
+
+type BinaryInstructionCase = (
+    fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
+    tempra_bytecode::BytecodeInstr,
+    tempra_bytecode::BytecodeInstr,
+);

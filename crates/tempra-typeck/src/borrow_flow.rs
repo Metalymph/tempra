@@ -5,7 +5,8 @@
 //! sources whose provenance is representable by a local binding identity: it
 //! is not a replacement for interprocedural BorrowSummary inference.
 //!
-//! No runtime repair, copy insertion or implicit lifetime extension occurs.
+//! No runtime repair or implicit copy insertion occurs. Explicit slices of
+//! certified owned temporaries materialize anonymous block-local storage.
 
 use crate::context::{FunctionSignature, TypeContext, TypeExpansionBudget};
 use crate::error::TypeError;
@@ -64,6 +65,7 @@ struct Analyzer<'a> {
     nodes: Vec<Node>,
     loops: Vec<LoopExit>,
     expression_loans: HashMap<Span, Option<Loan>>,
+    temporary_owners: HashMap<Span, BindingId>,
     block_loans: HashMap<Span, Option<Loan>>,
     errors: Vec<TypeError>,
     facts: Vec<BorrowFact>,
@@ -81,6 +83,7 @@ impl<'a> Analyzer<'a> {
             nodes: Vec::new(),
             loops: Vec::new(),
             expression_loans: HashMap::new(),
+            temporary_owners: HashMap::new(),
             block_loans: HashMap::new(),
             errors: Vec::new(),
             facts: Vec::new(),
@@ -227,7 +230,7 @@ impl<'a> Analyzer<'a> {
                     check(ctx, ok, active, checked, budget, depth + 1)
                         && check(ctx, err, active, checked, budget, depth + 1)
                 }
-                Type::Enum(name, args) if args.is_empty() => {
+                Type::Enum(name, args) => {
                     if budget.charge_type(ty).is_none() || !active.insert(ty.clone()) {
                         return false;
                     }
@@ -236,7 +239,7 @@ impl<'a> Analyzer<'a> {
                         return true;
                     }
                     let owned = ctx
-                        .concrete_enum_variants_with_budget(name, budget)
+                        .concrete_enum_variants_with_budget(name, args, budget)
                         .is_some_and(|variants| {
                             variants.values().flatten().all(|payload| {
                                 check(ctx, payload, active, checked, budget, depth + 1)
@@ -339,6 +342,24 @@ impl<'a> Analyzer<'a> {
         self.infer_loan(expr)
     }
 
+    fn is_string_byte_view(&self, call: &HirCall) -> bool {
+        matches!(&*call.callee, HirExpression::Member(member)
+            if member.field == "bytes" && call.args.is_empty()
+                && self.ctx.facts.expr_types.get(&member.object.span()) == Some(&Type::String))
+    }
+
+    fn is_slice_iterator_creation(&self, call: &HirCall) -> bool {
+        matches!(&*call.callee, HirExpression::Member(member)
+            if member.field == "iter" && call.args.is_empty()
+                && matches!(self.ctx.facts.expr_types.get(&member.object.span()), Some(Type::Slice(_))))
+    }
+
+    fn is_slice_iterator_next(&self, call: &HirCall) -> bool {
+        matches!(&*call.callee, HirExpression::Member(member)
+            if member.field == "next" && call.args.is_empty()
+                && matches!(self.ctx.facts.expr_types.get(&member.object.span()), Some(Type::SliceIter(_))))
+    }
+
     fn infer_loan(&mut self, expr: &HirExpression) -> Option<Loan> {
         match expr {
             HirExpression::Name(span, name) => self.lookup(name).and_then(|id| {
@@ -382,6 +403,9 @@ impl<'a> Analyzer<'a> {
                     return None;
                 }
                 let mut owners = self.source_owners(&slice.object);
+                if let Some(owner) = self.temporary_owners.get(&slice.span) {
+                    owners.insert(*owner);
+                }
                 if owners.is_empty() {
                     if let Some(loan) = self.loan_of(&slice.object) {
                         owners = loan.owners;
@@ -409,6 +433,47 @@ impl<'a> Analyzer<'a> {
                 })
             }
             HirExpression::Call(call) => {
+                if self.is_string_byte_view(call) {
+                    let HirExpression::Member(member) = &*call.callee else {
+                        unreachable!()
+                    };
+                    let mut owners = self.source_owners(&member.object);
+                    if let Some(owner) = self.temporary_owners.get(&call.span) {
+                        owners.insert(*owner);
+                    }
+                    if owners.is_empty() {
+                        self.error("borrow provenance unavailable: byte view requires an identifiable String owner".into(), call.span);
+                        return None;
+                    }
+                    return Some(Loan {
+                        owners,
+                        origin: call.span,
+                        closure: false,
+                        aggregate: false,
+                        exclusive_owners: BTreeSet::new(),
+                    });
+                }
+                if self.is_slice_iterator_creation(call) {
+                    let HirExpression::Member(member) = &*call.callee else {
+                        unreachable!()
+                    };
+                    let Some(mut loan) = self.loan_of(&member.object) else {
+                        self.error("borrow provenance unavailable: slice iterator requires a certified read loan".into(), call.span);
+                        return None;
+                    };
+                    if !loan.exclusive_owners.is_empty() {
+                        self.error(
+                            "slice iterator cannot copy an exclusive descriptor".into(),
+                            call.span,
+                        );
+                        return None;
+                    }
+                    // The iterator has a read descriptor plus an independent cursor.
+                    // It may be copied locally, but not passed as an erased aggregate.
+                    loan.aggregate = true;
+                    loan.origin = call.span;
+                    return Some(loan);
+                }
                 // Option/Result constructors remain calls in HIR. User enum
                 // constructors are rewritten to EnumConstructor by typeck.
                 if matches!(&*call.callee, HirExpression::Name(_, name)
@@ -772,6 +837,37 @@ impl<'a> Analyzer<'a> {
             HirExpression::Binary(e) if e.op == HirBinaryOp::Assign => {
                 previous = self.expr(&e.right, previous);
                 if let Some(loan) = self.loan_of(&e.right) {
+                    // A local SliceIter is represented by a read slot and a
+                    // private cursor. Rebinding may kill the old cursor only
+                    // when the fixed declaration-level loan remains valid.
+                    // Different owners still require a path-sensitive contract.
+                    if let HirExpression::Name(span, name) = e.left.as_ref() {
+                        if let Some(id) = self.lookup(name) {
+                            let left_ty = self.ctx.facts.expr_types.get(span);
+                            let right_ty = self.ctx.facts.expr_types.get(&e.right.span());
+                            let same_read_origin =
+                                self.bindings[id].loan.as_ref().is_some_and(|old| {
+                                    old.aggregate
+                                        && loan.aggregate
+                                        && !old.closure
+                                        && !loan.closure
+                                        && old.exclusive_owners.is_empty()
+                                        && loan.exclusive_owners.is_empty()
+                                        && old.owners.len() == 1
+                                        && old.owners == loan.owners
+                                });
+                            if matches!(left_ty, Some(Type::SliceIter(_)))
+                                && left_ty == right_ty
+                                && same_read_origin
+                            {
+                                let (next, held) = self.hold_loan(loan, previous);
+                                let mut node = Node::default();
+                                node.defines.insert(id);
+                                node.uses.insert(held);
+                                return self.node(next, node);
+                            }
+                        }
+                    }
                     // Builtin scalar range assignment copies elements, not the
                     // Slice descriptor. The RHS remains borrowed until its
                     // elements have been read, after evaluation of the bounds.
@@ -831,17 +927,90 @@ impl<'a> Analyzer<'a> {
                 self.expr(&e.right, previous)
             }
             HirExpression::Call(call) => {
+                if self.is_string_byte_view(call) {
+                    let HirExpression::Member(member) = &*call.callee else {
+                        unreachable!()
+                    };
+                    let mut root = member.object.as_ref();
+                    let mut indices = Vec::new();
+                    let mut prefix = root;
+                    loop {
+                        while let HirExpression::Member(field) = root {
+                            root = field.object.as_ref();
+                        }
+                        if let HirExpression::Index(index) = root {
+                            indices.push(index.index.as_ref());
+                            prefix = index.object.as_ref();
+                            root = prefix;
+                        } else {
+                            break;
+                        }
+                    }
+                    // The certified root is acquired before index evaluation, as
+                    // in TIR. Temporary storage has a lexical binding identity.
+                    previous = self.expr(
+                        if indices.is_empty() {
+                            member.object.as_ref()
+                        } else {
+                            prefix
+                        },
+                        previous,
+                    );
+                    if self.source_owners(&member.object).is_empty() {
+                        let id = self.bindings.len();
+                        self.bindings.push(Binding {
+                            name: "<byte view temporary>".into(),
+                            span: root.span(),
+                            returnable_borrow_source: false,
+                            loan: None,
+                        });
+                        self.temporary_owners.insert(call.span, id);
+                        let mut node = Node::default();
+                        node.defines.insert(id);
+                        previous = self.node(previous, node);
+                    }
+                    if let Some(loan) = self.loan_of(expr) {
+                        let (next, held) = self.hold_loan(loan, previous);
+                        previous = next;
+                        for index in indices.into_iter().rev() {
+                            previous = self.expr(index, previous);
+                        }
+                        previous = self.finish_operands(previous, vec![held]);
+                    }
+                    return previous;
+                }
+                if self.is_slice_iterator_next(call) {
+                    let HirExpression::Member(member) = &*call.callee else {
+                        unreachable!()
+                    };
+                    if !matches!(member.object.as_ref(), HirExpression::Name(_, _)) {
+                        self.error(
+                            "slice iterator next() requires a local receiver".into(),
+                            member.span,
+                        );
+                    }
+                    // next mutates only the private cursor, not the underlying
+                    // array/String. The original owner remains read-borrowed.
+                    previous = self.expr(&member.object, previous);
+                    if let Some(loan) = self.loan_of(&member.object) {
+                        let (next, held) = self.hold_loan(loan, previous);
+                        previous = self.finish_operands(next, vec![held]);
+                    } else {
+                        self.error("borrow provenance unavailable: slice iterator receiver has no certified owner".into(), member.span);
+                    }
+                    return previous;
+                }
                 // A direct Slice-returning function needs a certified
                 // provenance contract; local callable aliases are not direct.
                 if let Some((key, signature)) = self.direct_callee(call) {
-                    if matches!(&signature.return_type, Type::Slice(_)) {
-                        if !self.ctx.borrow_summaries.contains_key(&key) {
-                            let name = match &*call.callee {
-                                HirExpression::Name(_, name) => name.as_str(),
-                                _ => "<dynamic>",
-                            };
-                            self.error(format!("borrow return contract unavailable: function '{name}' returns a Slice without a proven single-owner BorrowSummary"), call.span);
-                        }
+                    if matches!(&signature.return_type, Type::Slice(_))
+                        && !self.ctx.borrow_summaries.contains_key(&key)
+                    {
+                        let name = match &*call.callee {
+                            HirExpression::Name(_, name) => name.as_str(),
+                            _ => "<dynamic>",
+                        };
+                        self.error(format!("borrow return contract unavailable: function '{name}' returns a Slice without a proven single-owner BorrowSummary"), call.span);
                     }
                 }
                 previous = self.expr(&call.callee, previous);
@@ -912,6 +1081,21 @@ impl<'a> Analyzer<'a> {
                     let param = direct
                         .as_ref()
                         .and_then(|(_, sig)| index.and_then(|i| sig.params.get(i)));
+                    if call.borrowed_iterator.as_ref().is_some_and(|contract| {
+                        index == Some(contract.parameter_index)
+                            && direct
+                                .as_ref()
+                                .is_some_and(|(key, _)| key == &contract.target)
+                    }) {
+                        if let Some(loan) = self.loan_of(value).filter(|loan| {
+                            loan.aggregate && !loan.closure && loan.exclusive_owners.is_empty()
+                        }) {
+                            previous = self.acquire_argument(value, loan, previous, &mut held);
+                        } else {
+                            self.error("borrow provenance unavailable: iterator call requires a certified read loan".into(), value.span());
+                        }
+                        continue;
+                    }
                     let exclusive = call
                         .inout_arguments
                         .get(arg_index)
@@ -955,12 +1139,132 @@ impl<'a> Analyzer<'a> {
                 self.finish_operands(previous, held)
             }
             HirExpression::Slice(s) => {
+                // Match the lowering's owned projection chain. Hold the loan
+                // across indices and bounds, never reevaluating the root.
+                let mut root = s.object.as_ref();
+                let mut indices = Vec::new();
+                let mut depth = 0;
+                let mut prefix_expr = root;
+                let mut valid = matches!(
+                    self.ctx.facts.expr_types.get(&root.span()),
+                    Some(Type::Array(_))
+                );
+                let prefix = loop {
+                    let mut fields = 0;
+                    while let HirExpression::Member(member) = root {
+                        fields += 1;
+                        depth += 1;
+                        root = member.object.as_ref();
+                    }
+                    if let HirExpression::Index(indexed) = root {
+                        depth += 1;
+                        valid &= matches!(
+                            self.ctx.facts.expr_types.get(&indexed.object.span()),
+                            Some(Type::Array(_))
+                        ) && matches!(
+                            self.ctx.facts.expr_types.get(&indexed.index.span()),
+                            Some(Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64)
+                        );
+                        indices.push(indexed.index.as_ref());
+                        prefix_expr = indexed.object.as_ref();
+                        root = prefix_expr;
+                    } else {
+                        break fields;
+                    }
+                };
+                let root_owned = self
+                    .ctx
+                    .facts
+                    .expr_types
+                    .get(&root.span())
+                    .is_some_and(|ty| {
+                        self.plain_type(ty)
+                            && match ty {
+                                Type::Array(_) => prefix == 0,
+                                Type::Struct(_, _) => prefix > 0,
+                                _ => false,
+                            }
+                    });
+                if valid && depth < 64 && root_owned {
+                    if !matches!(root, HirExpression::Name(_, _))
+                        && self.source_owners(root).is_empty()
+                    {
+                        // The unnamed owner is lexically local, just like a
+                        // named declaration. Borrow-return and block-escape
+                        // checks use its distinct identity, not a fake name.
+                        let id = self.bindings.len();
+                        self.bindings.push(Binding {
+                            name: "<projection temporary>".into(),
+                            span: root.span(),
+                            returnable_borrow_source: false,
+                            loan: None,
+                        });
+                        self.temporary_owners.insert(s.span, id);
+                        previous = self.expr(
+                            if indices.is_empty() {
+                                s.object.as_ref()
+                            } else {
+                                prefix_expr
+                            },
+                            previous,
+                        );
+                        let mut node = Node::default();
+                        node.defines.insert(id);
+                        previous = self.node(previous, node);
+                    } else {
+                        previous = self.expr(
+                            if indices.is_empty() {
+                                s.object.as_ref()
+                            } else {
+                                prefix_expr
+                            },
+                            previous,
+                        );
+                    }
+                    if let Some(loan) = self.loan_of(expr) {
+                        let (next, held) = self.hold_loan(loan, previous);
+                        previous = next;
+                        for index in indices.into_iter().rev() {
+                            previous = self.expr(index, previous);
+                        }
+                        previous = self.expr(&s.start, previous);
+                        previous = self.expr(&s.end, previous);
+                        previous = self.finish_operands(previous, vec![held]);
+                        return self.place_access(&s.object, previous, s.span, false);
+                    }
+                    // A certified root without provenance is a diagnostic,
+                    // not permission to evaluate its operands a second time.
+                    self.error(
+                        "borrow provenance unavailable: projected slice has no owner".into(),
+                        s.span,
+                    );
+                    return previous;
+                }
                 previous = self.expr(&s.object, previous);
                 let mut held = Vec::new();
                 let direct_array = matches!(s.object.as_ref(), HirExpression::Name(_, _))
                     && matches!(self.ctx.facts.expr_types.get(&s.object.span()),
                         Some(Type::Array(item)) if item.is_numeric() || matches!(item.as_ref(), Type::Bool));
-                let operand_loan = if direct_array {
+                let mut projected_root = s.object.as_ref();
+                let mut depth = 0;
+                while let HirExpression::Member(member) = projected_root {
+                    depth += 1;
+                    projected_root = member.object.as_ref();
+                }
+                let projected_array = depth > 0
+                    && depth < 64
+                    && matches!(projected_root, HirExpression::Name(_, _))
+                    && self
+                        .ctx
+                        .facts
+                        .expr_types
+                        .get(&projected_root.span())
+                        .is_some_and(|ty| matches!(ty, Type::Struct(_, _)) && self.plain_type(ty))
+                    && matches!(
+                        self.ctx.facts.expr_types.get(&s.object.span()),
+                        Some(Type::Array(_))
+                    );
+                let operand_loan = if direct_array || projected_array {
                     // The owner is borrowed before the bounds are evaluated.
                     self.loan_of(expr)
                 } else {

@@ -333,6 +333,19 @@ fn test_recursive_fibonacci() {
 }
 
 #[test]
+fn a4_1df_recursive_closure_stack_regression() {
+    let input = r#"
+        fn main() {
+            let fib = fn[self](n: Int) -> Int {
+                if n < 2 { n } else { self(n - 1) + self(n - 2) }
+            };
+            expect(fib(6) == 8, "recursive closure stack regression");
+        }
+    "#;
+    expect_ok(input);
+}
+
+#[test]
 fn test_self_shadowing_parameter_rejected() {
     let input = r#"
         fn main() {

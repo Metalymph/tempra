@@ -53,7 +53,23 @@ pub fn disassemble_function(
         out.push_str(&format!("{}", p));
     }
     out.push_str(&format!(") -> {}\n", func.ret));
-    if let Some(parameter) = func.return_borrow {
+    for (parameter, element) in &func.exclusive_slice_elements {
+        out.push_str(&format!(
+            "  exclusive slice element: parameter {parameter}: {element:?}\n"
+        ));
+    }
+    for (parameter, shape) in &func.whole_place_contracts {
+        out.push_str(&format!(
+            "  whole-place contract: parameter {parameter}: {shape:?}\n"
+        ));
+    }
+    if matches!(
+        func.return_provenance,
+        crate::function::BytecodeReturnProvenance::Static
+    ) {
+        out.push_str("  // return provenance: static\n");
+    }
+    if let Some(parameter) = func.return_provenance.borrowed_parameter() {
         out.push_str(&format!("  return borrow: parameter {parameter} (read)\n"));
     }
     out.push_str(&format!("  max_stack: {}\n", func.max_stack));
@@ -71,6 +87,12 @@ pub fn disassemble_function(
             BytecodeInstr::ConstU64(id) => out.push_str(&format!("ConstU64 #{}\n", id.0)),
             BytecodeInstr::ConstF64(id) => out.push_str(&format!("ConstF64 #{}\n", id.0)),
             BytecodeInstr::ConstString(id) => out.push_str(&format!("ConstString #{}\n", id.0)),
+            BytecodeInstr::ConstStaticBytes(id) => {
+                out.push_str(&format!("ConstStaticBytes #{}\n", id.0))
+            }
+            BytecodeInstr::ConstStaticArray(id) => {
+                out.push_str(&format!("ConstStaticArray #{}\n", id.0))
+            }
             BytecodeInstr::LoadLocal(id) => out.push_str(&format!("LoadLocal ${}\n", id.0)),
             BytecodeInstr::StoreLocal(id) => out.push_str(&format!("StoreLocal ${}\n", id.0)),
             BytecodeInstr::Pop => out.push_str("Pop\n"),
@@ -108,12 +130,28 @@ pub fn disassemble_function(
                 out.push_str(&format!("MakeClosureRef @{} captures={}\n", id.0, captures));
             }
             BytecodeInstr::BorrowSliceMut(id)
+            | BytecodeInstr::BorrowProjectedSliceMut(id)
             | BytecodeInstr::InoutSliceGet(id)
             | BytecodeInstr::InoutSliceSet(id)
             | BytecodeInstr::InoutSliceLen(id)
             | BytecodeInstr::ReadInoutSlice(id)
-            | BytecodeInstr::BorrowReadArray(id) => {
+            | BytecodeInstr::BorrowReadArray(id)
+            | BytecodeInstr::BorrowReadBytes(id) => {
                 out.push_str(&format!("{} ${}\n", instr.opcode_name(), id.0));
+            }
+            BytecodeInstr::BorrowReadFieldArray(id, owner, field)
+            | BytecodeInstr::BorrowReadFieldBytes(id, owner, field) => {
+                out.push_str(&format!(
+                    "{} ${} #{} #{}\n",
+                    instr.opcode_name(),
+                    id.0,
+                    owner.0,
+                    field.0
+                ));
+            }
+            BytecodeInstr::ProjectReadIndexArray(suffix)
+            | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
+                out.push_str(&format!("{} #{}\n", instr.opcode_name(), suffix.0));
             }
             BytecodeInstr::BorrowLocalMut(id) => {
                 out.push_str(&format!("BorrowLocalMut ${}\n", id.0));
@@ -151,6 +189,7 @@ pub fn disassemble_function(
             BytecodeInstr::MakeArray(count) => out.push_str(&format!("MakeArray {}\n", count)),
             BytecodeInstr::MakeTuple(count) => out.push_str(&format!("MakeTuple {}\n", count)),
             BytecodeInstr::GetIndex => out.push_str("GetIndex\n"),
+            BytecodeInstr::StringScalarAt => out.push_str("StringScalarAt\n"),
             BytecodeInstr::Slice => out.push_str("Slice\n"),
             BytecodeInstr::Len => out.push_str("Len\n"),
             BytecodeInstr::Size => out.push_str("Size\n"),

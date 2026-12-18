@@ -204,6 +204,8 @@ fn call_known_function_ok() {
     );
 
     let call = HirExpression::Call(HirCall {
+        borrowed_iterator: None,
+        borrowed_iterator_forward_target: None,
         span: empty_span(),
         callee: Box::new(HirExpression::Name(empty_span(), "other".to_string())),
         type_args: None,
@@ -486,6 +488,8 @@ fn lower_capture_free_closure_as_first_class_value() {
     });
 
     let call = HirExpression::Call(HirCall {
+        borrowed_iterator: None,
+        borrowed_iterator_forward_target: None,
         span,
         callee: Box::new(HirExpression::Name(span, "f".into())),
         type_args: None,
@@ -648,6 +652,8 @@ fn lower_immutable_ref_capture_preserves_hidden_parameter_order() {
                 value: closure,
             }),
             HirStatement::Return(Some(HirExpression::Call(HirCall {
+                borrowed_iterator: None,
+                borrowed_iterator_forward_target: None,
                 span,
                 callee: Box::new(HirExpression::Name(span, "f".into())),
                 type_args: None,
@@ -864,6 +870,37 @@ fn a4_1a2b_tir_rejects_cross_instance_store_even_with_equal_field_shape() {
     let value = builder.build_const(TirConst::Int64(1)).unwrap();
     let instance = builder
         .build_make_struct(first_name.clone(), vec![("value".into(), value)])
+        .unwrap();
+    let slot = builder.build_slot(second, None).unwrap();
+    builder.build_store(slot, instance).unwrap();
+    builder.build_ret(None).unwrap();
+    module.add_function(builder.build());
+    let errors = verify_module(&module.module).unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|e| matches!(e, tempra_tir::verifier::VerifierError::TypeMismatch { .. })));
+}
+
+#[test]
+fn a4_1a2c3_tir_rejects_cross_enum_instance_store_with_equal_payload_shape() {
+    let first = map_type(&Type::Enum("Choice".into(), vec![Type::Int])).unwrap();
+    let second = map_type(&Type::Enum("Choice".into(), vec![Type::Int64])).unwrap();
+    let mut module = ModuleBuilder::new();
+    for ty in [&first, &second] {
+        let TirType::Enum(name) = ty else {
+            unreachable!()
+        };
+        module.module.owned_enum_layouts.insert(
+            name.clone(),
+            [("Stored".into(), vec![TirType::Int64])].into(),
+        );
+    }
+    let mut builder = module.new_function("main", TirType::Unit);
+    let entry = builder.new_block();
+    builder.set_current_block(entry);
+    let value = builder.build_const(TirConst::Int64(1)).unwrap();
+    let instance = builder
+        .build_make(first, Some("Stored".into()), vec![value])
         .unwrap();
     let slot = builder.build_slot(second, None).unwrap();
     builder.build_store(slot, instance).unwrap();

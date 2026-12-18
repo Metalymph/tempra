@@ -325,3 +325,42 @@ fn test_generic_enum_exhaustiveness() {
         errors
     );
 }
+
+#[test]
+fn a4_1a2c3_generic_enum_checked_hir_preserves_constructor_arguments() {
+    use tempra_hir::{HirExpression, HirItem, HirStatement, Type};
+    let source = r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() {
+            let narrow: Choice(Int) = Stored(1)
+            let wide: Choice(Int64) = Vacant
+        }
+    "#;
+    let ast = tempra_parser::parse_source(source).unwrap();
+    let mut hir = lower_file(source, &ast);
+    tempra_typeck::check_file_with_context(&mut hir).unwrap();
+    let function = hir
+        .items
+        .iter()
+        .find_map(|item| match item {
+            HirItem::Function(f) if f.name == "main" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    for (statement, expected) in function
+        .body
+        .as_ref()
+        .unwrap()
+        .statements
+        .iter()
+        .zip([Type::Int, Type::Int64])
+    {
+        let HirStatement::Let(binding) = statement else {
+            panic!("expected let")
+        };
+        let HirExpression::EnumConstructor(ctor) = &binding.value else {
+            panic!("expected constructor")
+        };
+        assert_eq!(ctor.type_args, vec![expected]);
+    }
+}

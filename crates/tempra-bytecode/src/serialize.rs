@@ -1,7 +1,8 @@
 use crate::bytecode::BytecodeModule;
-use crate::constant::{BytecodeConstant, ConstId};
+use crate::constant::{BytecodeConstant, BytecodeStaticArray, ConstId};
 use crate::function::{
-    BytecodeFunction, BytecodeSignature, BytecodeType, FunctionId, LocalId, SignatureId,
+    BytecodeFunction, BytecodeReturnProvenance, BytecodeSignature, BytecodeType, FunctionId,
+    LocalId, SignatureId,
 };
 use crate::opcode::{BytecodeInstr, InstrOffset};
 use crate::owned_layout::{OwnedReadShape, MAX_OWNED_LAYOUT_DEPTH};
@@ -64,7 +65,9 @@ impl From<crate::verify::BytecodeVerifyError> for BytecodeSerializeError {
 
 const MAGIC: &[u8; 4] = b"TMBC";
 // v10: LoadLocal materializes values; raw handle copies are no longer legal.
-const FORMAT_VERSION: u32 = 15;
+// v16: exact exclusive-slice element contracts.
+// v17: exact erased whole-place inout contracts.
+const FORMAT_VERSION: u32 = 26;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeCacheHeader {
@@ -146,6 +149,48 @@ pub fn encode_artifact(
                 buf.write_all(&[5])?;
                 write_string(&mut buf, s)?;
             }
+            BytecodeConstant::StaticBytes(s) => {
+                buf.write_all(&[7])?;
+                write_string(&mut buf, s)?;
+            }
+            BytecodeConstant::StaticArray(array) => {
+                buf.write_all(&[8])?;
+                let count = u32::try_from(array.len()).map_err(|_| {
+                    BytecodeSerializeError::Message("static array too large".into())
+                })?;
+                let kind = match array {
+                    BytecodeStaticArray::Bool(_) => 0,
+                    BytecodeStaticArray::Int64(_) => 1,
+                    BytecodeStaticArray::UInt64(_) => 2,
+                    BytecodeStaticArray::UInt8(_) => 3,
+                    BytecodeStaticArray::Float64(_) => 4,
+                };
+                buf.write_all(&[kind])?;
+                write_u32(&mut buf, count)?;
+                match array {
+                    BytecodeStaticArray::Bool(v) => {
+                        for value in v {
+                            buf.write_all(&[u8::from(*value)])?;
+                        }
+                    }
+                    BytecodeStaticArray::Int64(v) => {
+                        for value in v {
+                            write_i64(&mut buf, *value)?;
+                        }
+                    }
+                    BytecodeStaticArray::UInt64(v) => {
+                        for value in v {
+                            write_u64(&mut buf, *value)?;
+                        }
+                    }
+                    BytecodeStaticArray::UInt8(v) => buf.write_all(v)?,
+                    BytecodeStaticArray::Float64(v) => {
+                        for value in v {
+                            write_u64(&mut buf, value.to_bits())?;
+                        }
+                    }
+                }
+            }
             BytecodeConstant::FieldList(fs) => {
                 buf.write_all(&[6])?;
                 write_u32(&mut buf, fs.len() as u32)?;
@@ -185,10 +230,23 @@ pub fn encode_artifact(
             buf.write_all(&[u8::from(*access)])?;
         }
 
+        write_u32(&mut buf, f.exclusive_slice_elements.len() as u32)?;
+        for (parameter, element) in &f.exclusive_slice_elements {
+            write_u32(&mut buf, *parameter)?;
+            write_owned_shape(&mut buf, element, 0)?;
+        }
+
+        write_u32(&mut buf, f.whole_place_contracts.len() as u32)?;
+        for (parameter, shape) in &f.whole_place_contracts {
+            write_u32(&mut buf, *parameter)?;
+            write_owned_shape(&mut buf, shape, 0)?;
+        }
+
         write_type(&mut buf, &f.ret)?;
-        match f.return_borrow {
-            None => buf.write_all(&[0])?,
-            Some(parameter) => {
+        match f.return_provenance {
+            BytecodeReturnProvenance::Owned => buf.write_all(&[0])?,
+            BytecodeReturnProvenance::Static => buf.write_all(&[2])?,
+            BytecodeReturnProvenance::Borrowed(parameter) => {
                 buf.write_all(&[1])?;
                 write_u32(&mut buf, parameter)?;
             }
@@ -329,6 +387,14 @@ fn write_instr(w: &mut impl Write, instr: &BytecodeInstr) -> io::Result<()> {
             w.write_all(&[4])?;
             write_u32(w, id.0)
         }
+        BytecodeInstr::ConstStaticArray(id) => {
+            w.write_all(&[73])?;
+            write_u32(w, id.0)
+        }
+        BytecodeInstr::ConstStaticBytes(id) => {
+            w.write_all(&[72])?;
+            write_u32(w, id.0)
+        }
         BytecodeInstr::ConstString(id) => {
             w.write_all(&[5])?;
             write_u32(w, id.0)
@@ -389,13 +455,27 @@ fn write_instr(w: &mut impl Write, instr: &BytecodeInstr) -> io::Result<()> {
             write_u32(w, id.0)
         }
         BytecodeInstr::BorrowSliceMut(id)
+        | BytecodeInstr::BorrowProjectedSliceMut(id)
         | BytecodeInstr::InoutSliceGet(id)
         | BytecodeInstr::InoutSliceSet(id)
         | BytecodeInstr::InoutSliceLen(id)
         | BytecodeInstr::ReadInoutSlice(id)
-        | BytecodeInstr::BorrowReadArray(id) => {
+        | BytecodeInstr::BorrowReadArray(id)
+        | BytecodeInstr::BorrowReadBytes(id) => {
             w.write_all(&[instr.opcode_id() as u8])?;
             write_u32(w, id.0)
+        }
+        BytecodeInstr::BorrowReadFieldArray(local, owner, field)
+        | BytecodeInstr::BorrowReadFieldBytes(local, owner, field) => {
+            w.write_all(&[instr.opcode_id() as u8])?;
+            write_u32(w, local.0)?;
+            write_u32(w, owner.0)?;
+            write_u32(w, field.0)
+        }
+        BytecodeInstr::ProjectReadIndexArray(suffix)
+        | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
+            w.write_all(&[instr.opcode_id() as u8])?;
+            write_u32(w, suffix.0)
         }
         BytecodeInstr::MakeClosureInout(target, captures) => {
             w.write_all(&[58])?;
@@ -438,6 +518,7 @@ fn write_instr(w: &mut impl Write, instr: &BytecodeInstr) -> io::Result<()> {
             w.write_all(&count.to_le_bytes())
         }
         BytecodeInstr::GetIndex => w.write_all(&[42]),
+        BytecodeInstr::StringScalarAt => w.write_all(&[69]),
         BytecodeInstr::Slice => w.write_all(&[43]),
         BytecodeInstr::Len => w.write_all(&[44]),
         BytecodeInstr::Size => w.write_all(&[45]),
@@ -524,6 +605,61 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
             3 => BytecodeConstant::UInt64(read_u64(&mut cursor)?),
             4 => BytecodeConstant::Float64(f64::from_bits(read_u64(&mut cursor)?)),
             5 => BytecodeConstant::String(read_string(&mut cursor)?),
+            7 => BytecodeConstant::StaticBytes(read_string(&mut cursor)?),
+            8 => {
+                let mut kind = [0];
+                cursor.read_exact(&mut kind)?;
+                let count = read_u32(&mut cursor)? as usize;
+                let width = match kind[0] {
+                    0 | 3 => 1,
+                    1 | 2 | 4 => 8,
+                    _ => return Err(BytecodeSerializeError::InvalidTag),
+                };
+                let remaining = cursor
+                    .get_ref()
+                    .len()
+                    .saturating_sub(cursor.position() as usize);
+                if count > remaining / width {
+                    return Err(BytecodeSerializeError::UnexpectedEof);
+                }
+                let array = match kind[0] {
+                    0 => {
+                        let mut v = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let mut byte = [0];
+                            cursor.read_exact(&mut byte)?;
+                            match byte[0] {
+                                0 => v.push(false),
+                                1 => v.push(true),
+                                _ => return Err(BytecodeSerializeError::InvalidTag),
+                            }
+                        }
+                        BytecodeStaticArray::Bool(v)
+                    }
+                    1 => BytecodeStaticArray::Int64(
+                        (0..count)
+                            .map(|_| read_i64(&mut cursor))
+                            .collect::<io::Result<Vec<_>>>()?,
+                    ),
+                    2 => BytecodeStaticArray::UInt64(
+                        (0..count)
+                            .map(|_| read_u64(&mut cursor))
+                            .collect::<io::Result<Vec<_>>>()?,
+                    ),
+                    3 => {
+                        let mut v = vec![0; count];
+                        cursor.read_exact(&mut v)?;
+                        BytecodeStaticArray::UInt8(v)
+                    }
+                    4 => BytecodeStaticArray::Float64(
+                        (0..count)
+                            .map(|_| read_u64(&mut cursor).map(f64::from_bits))
+                            .collect::<io::Result<Vec<_>>>()?,
+                    ),
+                    _ => return Err(BytecodeSerializeError::InvalidTag),
+                };
+                BytecodeConstant::StaticArray(array)
+            }
             6 => {
                 let count = read_u32(&mut cursor)?;
                 let mut fs = Vec::with_capacity(count as usize);
@@ -570,15 +706,53 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
             }
         }
 
+        let element_count = read_u32(&mut cursor)?;
+        if element_count > param_len {
+            return Err(BytecodeSerializeError::Message(
+                "exclusive slice element metadata exceeds function arity".into(),
+            ));
+        }
+        let mut exclusive_slice_elements = std::collections::BTreeMap::new();
+        for _ in 0..element_count {
+            let parameter = read_u32(&mut cursor)?;
+            let element = read_owned_shape(&mut cursor, 0)?;
+            if exclusive_slice_elements
+                .insert(parameter, element)
+                .is_some()
+            {
+                return Err(BytecodeSerializeError::Message(
+                    "duplicate exclusive slice element metadata".into(),
+                ));
+            }
+        }
+        let contract_count = read_u32(&mut cursor)?;
+        if contract_count > param_len {
+            return Err(BytecodeSerializeError::Message(
+                "whole-place contract metadata exceeds function arity".into(),
+            ));
+        }
+        let mut whole_place_contracts = std::collections::BTreeMap::new();
+        for _ in 0..contract_count {
+            let parameter = read_u32(&mut cursor)?;
+            let shape = read_owned_shape(&mut cursor, 0)?;
+            if whole_place_contracts.insert(parameter, shape).is_some() {
+                return Err(BytecodeSerializeError::Message(
+                    "duplicate whole-place contract metadata".into(),
+                ));
+            }
+        }
         let ret = read_type(&mut cursor)?;
 
         let mut f = BytecodeFunction::new(name, params, ret);
+        f.whole_place_contracts = whole_place_contracts;
+        f.exclusive_slice_elements = exclusive_slice_elements;
         f.inout_params = inout_params;
         let mut return_tag = [0u8; 1];
         cursor.read_exact(&mut return_tag)?;
-        f.return_borrow = match return_tag[0] {
-            0 => None,
-            1 => Some(read_u32(&mut cursor)?),
+        f.return_provenance = match return_tag[0] {
+            0 => BytecodeReturnProvenance::Owned,
+            1 => BytecodeReturnProvenance::Borrowed(read_u32(&mut cursor)?),
+            2 => BytecodeReturnProvenance::Static,
             _ => return Err(BytecodeSerializeError::InvalidTag),
         };
 
@@ -822,6 +996,22 @@ fn read_instr(r: &mut impl Read) -> Result<BytecodeInstr, BytecodeSerializeError
         62 => Ok(BytecodeInstr::InoutSliceLen(LocalId(read_u32(r)?))),
         63 => Ok(BytecodeInstr::ReadInoutSlice(LocalId(read_u32(r)?))),
         64 => Ok(BytecodeInstr::BorrowReadArray(LocalId(read_u32(r)?))),
+        68 => Ok(BytecodeInstr::BorrowReadBytes(LocalId(read_u32(r)?))),
+        65 => Ok(BytecodeInstr::BorrowReadFieldArray(
+            LocalId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+        )),
+        66 => Ok(BytecodeInstr::ProjectReadIndexArray(ConstId(read_u32(r)?))),
+        70 => Ok(BytecodeInstr::BorrowReadFieldBytes(
+            LocalId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+        )),
+        71 => Ok(BytecodeInstr::ProjectReadIndexBytes(ConstId(read_u32(r)?))),
+        67 => Ok(BytecodeInstr::BorrowProjectedSliceMut(LocalId(read_u32(
+            r,
+        )?))),
         58 => {
             let target_id = FunctionId(read_u32(r)?);
             let mut count = [0u8; 2];
@@ -876,6 +1066,9 @@ fn read_instr(r: &mut impl Read) -> Result<BytecodeInstr, BytecodeSerializeError
             Ok(BytecodeInstr::MakeTuple(count))
         }
         42 => Ok(BytecodeInstr::GetIndex),
+        69 => Ok(BytecodeInstr::StringScalarAt),
+        72 => Ok(BytecodeInstr::ConstStaticBytes(ConstId(read_u32(r)?))),
+        73 => Ok(BytecodeInstr::ConstStaticArray(ConstId(read_u32(r)?))),
         43 => Ok(BytecodeInstr::Slice),
         44 => Ok(BytecodeInstr::Len),
         45 => Ok(BytecodeInstr::Size),

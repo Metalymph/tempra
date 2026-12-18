@@ -64,6 +64,7 @@ fn hir_entry_value_type(value: &Value) -> &'static str {
         Value::Type(_) => "Type",
         Value::ArrayIter(_) => "ArrayIter",
         Value::SliceIter(_) => "SliceIter",
+        Value::StringIter { .. } => "StringIter",
     }
 }
 
@@ -1448,6 +1449,11 @@ mod tests {
 mod enforcement_cache_tests {
     use super::*;
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/current_semantics.rs"
+    ));
+
     #[test]
     fn pure_uses_semantics_seven_and_source_identity_without_cache_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -1464,10 +1470,7 @@ mod enforcement_cache_tests {
             VmValue::Int64(5)
         );
         let header = crate::cache::read_cache_artifact(&path).unwrap().header;
-        assert_eq!(
-            header.compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
-        );
+        assert_eq!(header.compiler_fingerprint, CURRENT_SEMANTICS_FINGERPRINT);
         assert_eq!(header.source_hash, pure_hash);
         let bytes = fs::read(&path).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -2021,7 +2024,7 @@ fn main() -> Int64 { return select[Both](Both {}) }
         let current_artifact = crate::cache::read_cache_artifact(&path).unwrap();
         assert_eq!(
             current_artifact.header.compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
+            CURRENT_SEMANTICS_FINGERPRINT
         );
         let current_bytes = fs::read(&path).unwrap();
         assert_ne!(current_bytes, stale_bytes);
@@ -2093,7 +2096,7 @@ fn main() -> Int64 { return select[Both](Both {}) }
         let current_artifact = crate::cache::read_cache_artifact(&current_path).unwrap();
         assert_eq!(
             current_artifact.header.compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
+            CURRENT_SEMANTICS_FINGERPRINT
         );
 
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2172,7 +2175,7 @@ fn main() -> Int64 { return select[Both](Both {}) }
                 .unwrap()
                 .header
                 .compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
+            CURRENT_SEMANTICS_FINGERPRINT
         );
 
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2226,7 +2229,7 @@ fn main() -> Int64 { return select[Both](Both {}) }
         let current = crate::cache::read_cache_artifact(&path).unwrap();
         assert_eq!(
             current.header.compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
+            CURRENT_SEMANTICS_FINGERPRINT
         );
         assert_eq!(current.header.source_hash, source_hash);
     }
@@ -2239,7 +2242,7 @@ fn main() -> Int64 { return select[Both](Both {}) }
         let artifact = crate::cache::read_cache_artifact(&path).unwrap();
         assert_eq!(
             artifact.header.compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
+            CURRENT_SEMANTICS_FINGERPRINT
         );
         let before = fs::read(&path).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -2374,8 +2377,11 @@ fn main() -> Int64 { return select[Both](Both {}) }
             .iter_mut()
             .find(|f| f.name == "prefix")
             .unwrap();
-        assert_eq!(prefix.return_borrow, Some(0));
-        prefix.return_borrow = None;
+        assert_eq!(
+            prefix.return_provenance,
+            tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(0)
+        );
+        prefix.return_provenance = tempra_bytecode::function::BytecodeReturnProvenance::Owned;
         crate::cache::write_cache_artifact(&path, &artifact).unwrap();
         assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
         let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
@@ -2523,6 +2529,291 @@ fn main() -> Int64 { return select[Both](Both {}) }
     }
 
     #[test]
+    fn a4_1a2c3_semantics_twenty_six_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-generic-enum-layout.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1b1_semantics_twenty_seven_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-exclusive-element-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-27", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1b2_semantics_twenty_eight_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-exclusive-aggregate-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-28", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1b3_semantics_twenty_nine_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-whole-place-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-29", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1c1_semantics_thirty_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-30", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1c2a_semantics_thirty_one_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-31", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1c2b1_semantics_thirty_two_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-32", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1c_semantics_thirty_four_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-34", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_thirty_six_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-36", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_thirty_seven_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-37", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_thirty_eight_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-38", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_thirty_nine_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-39", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_forty_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-projected-read-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-40", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_forty_one_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 41 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-static-storage-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-41", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(41)
+        );
+    }
+
+    #[test]
+    fn a4_1df_semantics_forty_two_cache_is_rejected() {
+        const SOURCE: &str = "fn main() -> Int64 { return 42 }";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-static-array-contract.tbc");
+        compile_to_bytecode_with_analysis(SOURCE, &path).unwrap();
+        let mut artifact = crate::cache::read_cache_artifact(&path).unwrap();
+        artifact.header.compiler_fingerprint =
+            format!("tempra-{}-semantics-42", env!("CARGO_PKG_VERSION"));
+        crate::cache::write_cache_artifact(&path, &artifact).unwrap();
+        let hash = crate::cache::compute_source_hash(SOURCE);
+        assert!(crate::cache::read_compatible_module(&path, &hash).is_none());
+        let rebuilt = load_or_compile_cached_module(SOURCE, &path).unwrap();
+        assert_eq!(
+            tempra_vm::run_function(&rebuilt, "main", vec![]).unwrap(),
+            VmValue::Int64(42)
+        );
+    }
+
+    #[test]
     fn cache_state_does_not_change_current_semantics_artifact_bytes() {
         const SOURCE: &str =
             "fn helper() -> Int64 { return 40 } fn main() -> Int64 { return helper() + 1 }";
@@ -2538,7 +2829,7 @@ fn main() -> Int64 { return select[Both](Both {}) }
         let canonical_artifact = crate::cache::read_cache_artifact(&cold_path).unwrap();
         assert_eq!(
             canonical_artifact.header.compiler_fingerprint,
-            format!("tempra-{}-semantics-26", env!("CARGO_PKG_VERSION"))
+            CURRENT_SEMANTICS_FINGERPRINT
         );
 
         let modified = fs::metadata(&cold_path).unwrap().modified().unwrap();

@@ -25,6 +25,9 @@ pub enum TirInterpError {
     #[error("type mismatch: {0}")]
     TypeMismatch(String),
 
+    #[error("invalid byte view: {0}")]
+    InvalidByteView(String),
+
     #[error("division by zero")]
     DivisionByZero,
 

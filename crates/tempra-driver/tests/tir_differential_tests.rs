@@ -637,3 +637,40 @@ fn float64_nan_ordering_and_signed_zero_match_hir_and_tir() {
         );
     }
 }
+
+#[test]
+fn a4_1df_tir_byte_view_forwarding_and_last_use() {
+    let source = r#"
+        fn narrow(data: Slice(UInt8)) -> Slice(UInt8) { data[1..3] }
+        fn forward(data: Slice(UInt8)) -> Slice(UInt8) { narrow(data) }
+        fn main() -> UInt8 {
+            var text = "hé"
+            let view = forward(text.bytes())
+            let byte = view[1]
+            text = "X"
+            return byte
+        }
+    "#;
+    assert_eq!(run_source_hir(source, &[]).unwrap(), Value::UInt8(0xa9));
+    assert_eq!(
+        tempra_driver::pipeline::interpret_tir_source(source, "main", vec![]).unwrap(),
+        TirRuntimeValue::UInt8(0xa9)
+    );
+    assert_eq!(
+        tempra_driver::run_source_vm(source, &[]).unwrap(),
+        tempra_vm::value::VmValue::UInt8(0xa9)
+    );
+}
+
+#[test]
+fn a4_1df_tir_byte_view_cursor_and_empty_range() {
+    let source = r#"
+        fn main() -> Int64 {
+            let view = "hé".bytes()
+            var count = view[1..1].len()
+            for byte in view { count = count + 1 }
+            return count
+        }
+    "#;
+    assert_eq!(assert_supported_parity(source), SupportedValue::Int64(3));
+}

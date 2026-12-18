@@ -59,7 +59,7 @@ impl ModuleBuilder {
                 return_type,
                 is_extern: false,
                 inout_params: Vec::new(),
-                return_borrow: None,
+                return_provenance: crate::ir::TirReturnProvenance::Owned,
                 blocks: Vec::new(),
                 next_value_id: 0,
                 next_block_id: 0,
@@ -85,7 +85,7 @@ impl FunctionBuilder {
                 return_type,
                 is_extern: false,
                 inout_params: Vec::new(),
-                return_borrow: None,
+                return_provenance: crate::ir::TirReturnProvenance::Owned,
                 blocks: Vec::new(),
                 next_value_id: 0,
                 next_block_id: 0,
@@ -147,6 +147,21 @@ impl FunctionBuilder {
         self.push_instr(TirInstr::InoutSliceSet(parameter, index, value))
     }
 
+    /// Exclusively borrow a projected array interval for a direct call.
+    pub fn build_borrow_projected_slice_inout(
+        &mut self,
+        slot: TirSlotId,
+        parent: TirValueId,
+        start: TirValueId,
+        end: TirValueId,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowProjectedSliceInout(
+            id, slot, parent, start, end,
+        ))?;
+        Ok(id)
+    }
+
     pub fn build_inout_slice_len(&mut self, parameter: usize) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
         self.push_instr(TirInstr::InoutSliceLen(id, parameter))?;
@@ -171,6 +186,91 @@ impl FunctionBuilder {
     ) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
         self.push_instr(TirInstr::BorrowReadArray(id, slot))?;
+        Ok(id)
+    }
+
+    /// Acquire a read-only byte view of a frame-owned String.
+    pub fn build_borrow_read_bytes(
+        &mut self,
+        slot: TirSlotId,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowReadBytes(id, slot))?;
+        Ok(id)
+    }
+
+    /// Acquire a projected array read loan while retaining the root slot.
+    pub fn build_borrow_read_field_array(
+        &mut self,
+        slot: TirSlotId,
+        owner: String,
+        field: String,
+        element: TirType,
+    ) -> Result<TirValueId, TirBuildError> {
+        self.build_borrow_read_field_path(slot, owner, vec![field], element)
+    }
+
+    /// Acquire a projected array loan along a static nominal field path.
+    pub fn build_borrow_read_field_path(
+        &mut self,
+        slot: TirSlotId,
+        owner: String,
+        path: Vec<String>,
+        element: TirType,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowReadFieldArray(
+            id, slot, owner, path, element,
+        ))?;
+        Ok(id)
+    }
+
+    /// Project a local read loan without materializing the selected element.
+    pub fn build_project_read_index_array(
+        &mut self,
+        parent: TirValueId,
+        index: TirValueId,
+        suffix: Vec<String>,
+        element: TirType,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::ProjectReadIndexArray(
+            id, parent, index, suffix, element,
+        ))?;
+        Ok(id)
+    }
+
+    pub fn build_borrow_read_field_bytes(
+        &mut self,
+        slot: TirSlotId,
+        owner: String,
+        path: Vec<String>,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::BorrowReadFieldBytes(
+            id,
+            slot,
+            owner,
+            path,
+            TirType::UInt8,
+        ))?;
+        Ok(id)
+    }
+
+    pub fn build_project_read_index_bytes(
+        &mut self,
+        parent: TirValueId,
+        index: TirValueId,
+        suffix: Vec<String>,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::ProjectReadIndexBytes(
+            id,
+            parent,
+            index,
+            suffix,
+            TirType::UInt8,
+        ))?;
         Ok(id)
     }
 
@@ -578,6 +678,16 @@ impl FunctionBuilder {
     ) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
         self.push_instr(TirInstr::GetIndex(id, object, index))?;
+        Ok(id)
+    }
+
+    pub fn build_string_scalar_at(
+        &mut self,
+        object: TirValueId,
+        byte_offset: TirValueId,
+    ) -> Result<TirValueId, TirBuildError> {
+        let id = self.next_value();
+        self.push_instr(TirInstr::StringScalarAt(id, object, byte_offset))?;
         Ok(id)
     }
 

@@ -1760,3 +1760,524 @@ fn a4_1a2c2_borrowed_enum_copy_preserves_provenance() {
         "borrow conflict",
     );
 }
+
+#[test]
+fn a4_1a2c3_generic_owned_enum_copy_ends_source_loan() {
+    accepted(
+        r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            var data: Array(Choice(Int)) = [Stored(42)]
+            let empty: Choice(Int) = Vacant
+            let view = data[0..1]
+            let copied = view[0]
+            data = [empty]
+            match copied { Stored(value) => value, Vacant => 0 }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1a2c3_generic_owned_enum_live_view_protects_owner() {
+    rejected(
+        r#"
+        enum Choice(type T) { Vacant, Stored(T) }
+        fn main() -> Int {
+            var data: Array(Choice(Int)) = [Stored(42)]
+            let empty: Choice(Int) = Vacant
+            let view = data[0..1]
+            data = [empty]
+            match view[0] { Stored(value) => value, Vacant => 0 }
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1a2c3_generic_borrowed_enum_preserves_provenance() {
+    rejected(
+        r#"
+        enum Window(type T) { Absent, View(T) }
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let window: Window(Slice(Int)) = View(data[0..2])
+            let records = [window]
+            let copied = records[0]
+            data = [4, 5, 6]
+            match copied { View(view) => view[0], Absent => 0 }
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1b1_string_downgrade_still_protects_live_owner() {
+    rejected(
+        r#"
+        fn view(inout data: Slice(String)) -> Slice(String) { data[0..1] }
+        fn replace(inout data: Slice(String)) { data[0] = "new" }
+        fn main() -> String {
+            var data = ["old", "other"]
+            let read = view(inout data[0..2])
+            replace(inout data[0..1])
+            return read[0]
+        }
+        "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1b2_aggregate_downgrade_still_protects_live_owner() {
+    rejected(
+        r#"
+        struct Point { x: Int }
+        fn view(inout data: Slice(Point)) -> Slice(Point) { data[0..1] }
+        fn replace(inout data: Slice(Point)) { data[0] = Point { x: 7 } }
+        fn main() -> Int {
+            var data = [Point { x: 42 }]
+            let read = view(inout data[0..1])
+            replace(inout data[0..1])
+            return read[0].x
+        }
+        "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1c1_projected_loan_protects_entire_root() {
+    rejected(
+        r#"
+        struct Record { items: Array(Int), label: String }
+        fn main() -> Int {
+            var data = Record { items: [42], label: "before" }
+            let view = data.items[0..1]
+            data = Record { items: [7], label: "after" }
+            return view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1c1_projected_loan_is_live_during_bounds() {
+    rejected(
+        r#"
+        struct Record { items: Array(Int) }
+        fn replace(inout data: Record) -> Int {
+            data = Record { items: [7] }
+            return 1
+        }
+        fn main() -> Int {
+            var data = Record { items: [42] }
+            let view = data.items[0..replace(inout data)]
+            return view[0]
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1c2a_nested_loan_protects_root_during_bounds_and_until_last_use() {
+    for body in [
+        "let view = data.inner.items[0..1]\n data = Root { inner: Inner { items: [7] } }\n return view[0]",
+        "let view = data.inner.items[0..replace(inout data)]\n return view[0]",
+    ] {
+        let source = format!(r#"
+            struct Inner {{ items: Array(Int) }}
+            struct Root {{ inner: Inner }}
+            fn replace(inout data: Root) -> Int {{
+                data = Root {{ inner: Inner {{ items: [7] }} }}
+                return 1
+            }}
+            fn main() -> Int {{
+                var data = Root {{ inner: Inner {{ items: [42] }} }}
+                {body}
+            }}
+        "#);
+        rejected(&source, "borrow conflict");
+    }
+}
+
+#[test]
+fn a4_1c2b1_indexed_root_is_protected_during_index_bounds_and_last_use() {
+    for body in [
+        "let view = data.groups[replace(inout data)].items[0..1]\n return view[0]",
+        "let view = data.groups[0].items[0..replace(inout data)]\n return view[0]",
+        "let view = data.groups[0].items[0..1]\n data = Root { groups: [Group { items: [7] }] }\n return view[0]",
+    ] {
+        let source = format!(r#"
+            struct Group {{ items: Array(Int) }}
+            struct Root {{ groups: Array(Group) }}
+            fn replace(inout data: Root) -> Int {{
+                data = Root {{ groups: [Group {{ items: [7] }}] }}
+                return 0
+            }}
+            fn main() -> Int {{
+                var data = Root {{ groups: [Group {{ items: [42] }}] }}
+                {body}
+            }}
+        "#);
+        rejected(&source, "borrow conflict");
+    }
+}
+
+#[test]
+fn a4_1c_second_index_and_projected_exclusive_alias_conflicts() {
+    for body in [
+        "let view = data.groups[0].items[replace(inout data)][0..1]\n return view[0]",
+        "let view = data.groups[0].items[0][0..1]\n update(inout data.groups[0].items[0][0..1])\n return view[0]",
+        "update(inout data.groups[0].items[replace(inout data)][0..1])\n return 0",
+    ] {
+        let source = format!(r#"
+            struct Group {{ items: Array(Array(Int)) }}
+            struct Root {{ groups: Array(Group) }}
+            fn replace(inout data: Root) -> Int {{
+                data = Root {{ groups: [Group {{ items: [[7]] }}] }}
+                return 0
+            }}
+            fn update(inout view: Slice(Int)) {{ view[0] = 7 }}
+            fn main() -> Int {{
+                var data = Root {{ groups: [Group {{ items: [[42]] }}] }}
+                {body}
+            }}
+        "#);
+        rejected(&source, "borrow conflict");
+    }
+}
+
+#[test]
+fn a4_1c_temporary_root_is_lexical_and_cannot_escape_or_be_exclusive() {
+    let prelude = r#"
+        struct Root { items: Array(Int) }
+        fn make() -> Root { return Root { items: [42] } }
+        fn update(inout view: Slice(Int)) { view[0] = 7 }
+    "#;
+    accepted(&format!(
+        "{prelude} fn main() -> Int {{ let view = make().items[0..1] \n return view[0] }}"
+    ));
+    let error = check(&format!(
+        "{prelude} fn bad() -> Slice(Int) {{ return make().items[0..1] }}"
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains("borrow escape") || error.contains("borrow return"),
+        "{error}"
+    );
+    rejected(
+        &format!("{prelude} fn bad() {{ update(inout make().items[0..1]) }}"),
+        "certified mutable projected owner",
+    );
+    rejected(
+        &format!("{prelude} fn bad() {{ let root = make() \n update(inout root.items[0..1]) }}"),
+        "certified mutable projected owner",
+    );
+}
+
+#[test]
+fn a4_1df_byte_view_blocks_owner_reassignment_until_last_use() {
+    rejected(
+        r#"
+        fn main() -> UInt8 {
+            var text = "A"
+            let view = text.bytes()
+            text = "B"
+            return view[0]
+        }
+        "#,
+        "borrow conflict",
+    );
+    accepted(
+        r#"
+        fn main() -> UInt8 {
+            var text = "A"
+            let view = text.bytes()
+            let first = view[0]
+            text = "B"
+            return first
+        }
+        "#,
+    );
+}
+
+#[test]
+fn a4_1df_byte_view_cannot_escape_a_lexical_owner() {
+    rejected(
+        r#"
+        fn main() -> UInt8 {
+            let view = {
+                let text = "A"
+                text.bytes()
+            }
+            return view[0]
+        }
+        "#,
+        "borrow escape",
+    );
+    accepted(
+        r#"
+        fn main() -> UInt8 {
+            let view = "A".bytes()
+            return view[0]
+        }
+        "#,
+    );
+}
+
+#[test]
+fn a4_1df_projected_byte_view_liveness() {
+    let prelude = r#"struct Record { text: String }"#;
+    rejected(
+        &format!(
+            r#"{prelude}
+        fn main() -> UInt8 {{
+            var root = [Record {{ text: "A" }}]
+            let view = root[0].text.bytes()
+            root = [Record {{ text: "B" }}]
+            return view[0]
+        }}"#
+        ),
+        "borrow conflict",
+    );
+    accepted(&format!(
+        r#"{prelude}
+        fn main() -> UInt8 {{
+            var root = [Record {{ text: "A" }}]
+            let view = root[0].text.bytes()
+            let first = view[0]
+            root = [Record {{ text: "B" }}]
+            return first
+        }}"#
+    ));
+}
+
+#[test]
+fn a4_1df_borrowed_iterator_copy_retains_owner_liveness() {
+    rejected(
+        r#"
+        fn main() -> Int? {
+            var data = [1, 2]
+            let view = data[0..2]
+            var it = view.iter()
+            var copy = it
+            data = [3, 4]
+            return copy.next()
+        }
+    "#,
+        "borrow conflict",
+    );
+    accepted(
+        r#"
+        fn main() -> Int? {
+            var data = [1, 2]
+            let view = data[0..2]
+            var it = view.iter()
+            let first = it.next()
+            data = [3, 4]
+            return first
+        }
+    "#,
+    );
+}
+
+#[test]
+fn a4_1df_iterator_rebinding_requires_same_certified_owner() {
+    accepted(
+        r#"
+        fn main() -> Int? {
+            let data = [1, 2, 3]
+            let view = data[0..3]
+            var it = view.iter()
+            var copy = it
+            it = copy
+            it = view.iter()
+            it = it
+            return it.next()
+        }
+    "#,
+    );
+    rejected(
+        r#"
+        fn main() -> Int? {
+            let data = [1, 2]
+            let other = [3, 4]
+            var it = data[0..2].iter()
+            it = other[0..2].iter()
+            return it.next()
+        }
+    "#,
+        "borrow provenance",
+    );
+    rejected(
+        r#"
+        fn main() -> Int? {
+            var data = [1, 2]
+            let view = data[0..2]
+            var it = view.iter()
+            var copy = it
+            it = copy
+            data = [3, 4]
+            return it.next()
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1df_abi_observer_retains_owner_until_call() {
+    rejected(
+        r#"
+        fn observe(type T: Iterator, it: T) -> T.Item? {
+            var copy = it
+            copy.next()
+        }
+        fn main() -> Int? {
+            var data = [1, 2]
+            var it = data[0..2].iter()
+            data = [3, 4]
+            return observe(it)
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1df_abi_inout_cursor_requires_mutability() {
+    rejected(
+        r#"
+        fn advance(type T: Iterator, inout it: T) -> T.Item? {
+            it.next()
+        }
+        fn main() -> Int? {
+            let data = [1, 2]
+            let it = data[0..2].iter()
+            return advance(inout it)
+        }
+    "#,
+        "requires a live mutable var",
+    );
+}
+
+#[test]
+fn a4_1df_abi_unproved_generic_observer_rejects_borrowed_argument() {
+    rejected(
+        r#"
+        fn discard(type T: Iterator, it: T) {}
+        fn main() {
+            let data = [1, 2]
+            let it = data[0..2].iter()
+            discard(it)
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a4_1df_abi_unproved_exclusive_body_cannot_receive_iterator() {
+    rejected(
+        r#"
+        fn observe(type T: Iterator, inout it: T) -> T.Item? {
+            var copy = it
+            copy.next()
+        }
+        fn main() -> Int? {
+            let data = [1, 2]
+            var it = data[0..2].iter()
+            return observe(inout it)
+        }
+    "#,
+        "verified transfer contract",
+    );
+}
+
+#[test]
+fn a4_1df_static_proof_no_implicit_literal_promotion() {
+    rejected(
+        r#"
+        fn invalid() -> Slice(UInt8) {
+            return "ABC".bytes()
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a4_1df_static_proof_no_implicit_let_or_comptime_promotion() {
+    rejected(
+        r#"
+        fn invalid() -> Slice(UInt8) {
+            let text = "ABC"
+            return text.bytes()
+        }
+    "#,
+        "borrow escape",
+    );
+    rejected(
+        r#"
+        fn invalid() -> Slice(UInt8) {
+            let text = comptime "ABC"
+            return text.bytes()
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a4_1df_abi_transitive_forwarding_retains_owner() {
+    rejected(
+        r#"
+        fn outer(type T: Iterator, it: T) -> T.Item? { observe(it) }
+        fn observe(type T: Iterator, it: T) -> T.Item? {
+            var copy = it
+            copy.next()
+        }
+        fn main() -> Int? {
+            var data = [1, 2]
+            let it = data[0..2].iter()
+            data = [3, 4]
+            return outer(it)
+        }
+    "#,
+        "borrow conflict",
+    );
+}
+
+#[test]
+fn a4_1df_abi_recursive_forwarding_is_not_certified() {
+    rejected(
+        r#"
+        fn outer(type T: Iterator, it: T) -> T.Item? { inner(it) }
+        fn inner(type T: Iterator, it: T) -> T.Item? { outer(it) }
+        fn main() -> Int? {
+            let data = [1, 2]
+            let it = data[0..2].iter()
+            return outer(it)
+        }
+    "#,
+        "borrow escape",
+    );
+}
+
+#[test]
+fn a4_1df_static_array_has_no_implicit_source_promotion() {
+    rejected(
+        r#"
+        fn invalid() -> Slice(Int) {
+            let data = [1, 2]
+            return data[0..2]
+        }
+    "#,
+        "borrow escape",
+    );
+}

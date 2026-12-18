@@ -38,7 +38,13 @@ pub fn format_tir_function(func: &TirFunction) -> String {
         format_type(&func.return_type)
     ));
 
-    if let Some(parameter) = func.return_borrow {
+    if matches!(
+        func.return_provenance,
+        crate::ir::TirReturnProvenance::Static
+    ) {
+        out.push_str("  // return provenance: static\n");
+    }
+    if let Some(parameter) = func.return_provenance.borrowed_parameter() {
         out.push_str(&format!(
             "  // return borrow: parameter {parameter} (read)\n"
         ));
@@ -138,6 +144,10 @@ pub fn format_instr(instr: &TirInstr) -> String {
             "%{} = borrow_slice_inout {:?}, %{}, %{}",
             res.0, source, start.0, end.0
         ),
+        TirInstr::BorrowProjectedSliceInout(res, slot, parent, start, end) => format!(
+            "%{} = borrow_projected_slice_inout ${}, %{}, %{}, %{}",
+            res.0, slot.0, parent.0, start.0, end.0
+        ),
         TirInstr::InoutSliceGet(res, parameter, index) => format!(
             "%{} = inout_slice_get arg{}, %{}",
             res.0, parameter, index.0
@@ -156,6 +166,34 @@ pub fn format_instr(instr: &TirInstr) -> String {
         TirInstr::BorrowReadArray(res, slot) => {
             format!("%{} = borrow_read_array ${}", res.0, slot.0)
         }
+        TirInstr::BorrowReadBytes(res, slot) => {
+            format!("%{} = borrow_read_bytes ${}", res.0, slot.0)
+        }
+        TirInstr::BorrowReadFieldArray(res, slot, owner, field, element) => {
+            format!(
+                "%{} = borrow_read_field_array ${} {}.{} : {:?}",
+                res.0,
+                slot.0,
+                owner,
+                field.join("."),
+                element
+            )
+        }
+        TirInstr::ProjectReadIndexArray(res, parent, index, suffix, element) => format!(
+            "%{} = project_read_index_array %{}[%{}] {:?} : {:?}",
+            res.0, parent.0, index.0, suffix, element
+        ),
+        TirInstr::BorrowReadFieldBytes(res, slot, owner, field, _) => format!(
+            "%{} = borrow_read_field_bytes ${} {}.{}",
+            res.0,
+            slot.0,
+            owner,
+            field.join(".")
+        ),
+        TirInstr::ProjectReadIndexBytes(res, parent, index, suffix, _) => format!(
+            "%{} = project_read_index_bytes %{}[%{}] {:?}",
+            res.0, parent.0, index.0, suffix
+        ),
         TirInstr::Store(slot, val) => format!("store ${}, %{}", slot.0, val.0),
         TirInstr::Call(res, func, args) => {
             format!("%{} = call @{} ({})", res.0, func.0, format_args(args))
@@ -202,6 +240,9 @@ pub fn format_instr(instr: &TirInstr) -> String {
         TirInstr::And(res, a, b) => format!("%{} = and %{}, %{}", res.0, a.0, b.0),
         TirInstr::Or(res, a, b) => format!("%{} = or %{}, %{}", res.0, a.0, b.0),
         TirInstr::Not(res, a) => format!("%{} = not %{}", res.0, a.0),
+        TirInstr::StringScalarAt(res, obj, idx) => {
+            format!("%{} = string_scalar_at %{}, %{}", res.0, obj.0, idx.0)
+        }
         TirInstr::GetIndex(res, obj, idx) => {
             format!("%{} = get_index %{}, %{}", res.0, obj.0, idx.0)
         }
@@ -239,6 +280,8 @@ pub fn format_const(val: &TirConst) -> String {
         TirConst::UInt64(u) => format!("{}u64", u),
         TirConst::Float64(f) => format!("{}f64", f),
         TirConst::String(s) => format!("{:?}", s),
+        TirConst::StaticBytes(s) => format!("static_bytes({:?})", s),
+        TirConst::StaticArray(a) => format!("static_array({:?})", a),
     }
 }
 

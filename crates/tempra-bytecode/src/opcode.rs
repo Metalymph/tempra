@@ -15,6 +15,8 @@ pub enum BytecodeInstr {
     ConstU64(ConstId),
     ConstF64(ConstId),
     ConstString(ConstId),
+    ConstStaticBytes(ConstId),
+    ConstStaticArray(ConstId),
 
     // Locals
     LoadLocal(LocalId),
@@ -85,6 +87,16 @@ pub enum BytecodeInstr {
     /// Produce a full read-only loan of an array place, owned or incoming
     /// whole-place inout (no stack operands).
     BorrowReadArray(LocalId),
+    /// Borrow the UTF-8 bytes of a frame-owned String local.
+    BorrowReadBytes(LocalId),
+    /// Full projected array loan: root slot, nominal layout name, static field path.
+    BorrowReadFieldArray(LocalId, ConstId, ConstId),
+    BorrowReadFieldBytes(LocalId, ConstId, ConstId),
+    /// Select an owned nested array through an index and optional nominal suffix.
+    ProjectReadIndexArray(ConstId),
+    ProjectReadIndexBytes(ConstId),
+    /// Read descriptor and bounds on stack; promote to an exclusive direct-call operand.
+    BorrowProjectedSliceMut(LocalId),
 
     // Enum-like
     MakeEnum(ConstId, ConstId, u16), // enum_name, variant_name, payload_count
@@ -95,9 +107,11 @@ pub enum BytecodeInstr {
     MakeArray(u16), // count
     MakeTuple(u16), // count
     GetIndex,
+    StringScalarAt,
     Slice,
     Len,
     Size,
+    /// Retired owning byte-view opcode. Verifiers reject it; id 46 is reserved.
     Bytes,
     ArrayPush,
 
@@ -111,7 +125,7 @@ pub enum BytecodeInstr {
     AddI64LC(LocalId, ConstId), // LoadLocal a; ConstI64 b; AddI64
 }
 
-pub const BYTECODE_OPCODE_COUNT: usize = 65;
+pub const BYTECODE_OPCODE_COUNT: usize = 74;
 
 impl BytecodeInstr {
     pub fn opcode_id(&self) -> usize {
@@ -121,6 +135,8 @@ impl BytecodeInstr {
             BytecodeInstr::ConstI64(_) => 2,
             BytecodeInstr::ConstU64(_) => 3,
             BytecodeInstr::ConstF64(_) => 4,
+            BytecodeInstr::ConstStaticBytes(_) => 72,
+            BytecodeInstr::ConstStaticArray(_) => 73,
             BytecodeInstr::ConstString(_) => 5,
             BytecodeInstr::LoadLocal(_) => 6,
             BytecodeInstr::StoreLocal(_) => 7,
@@ -181,6 +197,13 @@ impl BytecodeInstr {
             BytecodeInstr::InoutSliceLen(_) => 62,
             BytecodeInstr::ReadInoutSlice(_) => 63,
             BytecodeInstr::BorrowReadArray(_) => 64,
+            BytecodeInstr::BorrowReadFieldArray(_, _, _) => 65,
+            BytecodeInstr::BorrowReadFieldBytes(_, _, _) => 70,
+            BytecodeInstr::ProjectReadIndexBytes(_) => 71,
+            BytecodeInstr::ProjectReadIndexArray(_) => 66,
+            BytecodeInstr::BorrowProjectedSliceMut(_) => 67,
+            BytecodeInstr::BorrowReadBytes(_) => 68,
+            BytecodeInstr::StringScalarAt => 69,
         }
     }
 
@@ -192,6 +215,8 @@ impl BytecodeInstr {
             BytecodeInstr::ConstU64(_) => "ConstU64",
             BytecodeInstr::ConstF64(_) => "ConstF64",
             BytecodeInstr::ConstString(_) => "ConstString",
+            BytecodeInstr::ConstStaticBytes(_) => "ConstStaticBytes",
+            BytecodeInstr::ConstStaticArray(_) => "ConstStaticArray",
             BytecodeInstr::LoadLocal(_) => "LoadLocal",
             BytecodeInstr::StoreLocal(_) => "StoreLocal",
             BytecodeInstr::Pop => "Pop",
@@ -229,6 +254,7 @@ impl BytecodeInstr {
             BytecodeInstr::MakeArray(_) => "MakeArray",
             BytecodeInstr::MakeTuple(_) => "MakeTuple",
             BytecodeInstr::GetIndex => "GetIndex",
+            BytecodeInstr::StringScalarAt => "StringScalarAt",
             BytecodeInstr::Slice => "Slice",
             BytecodeInstr::Len => "Len",
             BytecodeInstr::Size => "Size",
@@ -251,6 +277,12 @@ impl BytecodeInstr {
             BytecodeInstr::InoutSliceLen(_) => "InoutSliceLen",
             BytecodeInstr::ReadInoutSlice(_) => "ReadInoutSlice",
             BytecodeInstr::BorrowReadArray(_) => "BorrowReadArray",
+            BytecodeInstr::BorrowReadBytes(_) => "BorrowReadBytes",
+            BytecodeInstr::BorrowReadFieldArray(_, _, _) => "BorrowReadFieldArray",
+            BytecodeInstr::BorrowReadFieldBytes(_, _, _) => "BorrowReadFieldBytes",
+            BytecodeInstr::ProjectReadIndexBytes(_) => "ProjectReadIndexBytes",
+            BytecodeInstr::ProjectReadIndexArray(_) => "ProjectReadIndexArray",
+            BytecodeInstr::BorrowProjectedSliceMut(_) => "BorrowProjectedSliceMut",
         }
     }
 }
@@ -272,7 +304,9 @@ pub fn stack_effect(
         | BytecodeInstr::ConstI64(_)
         | BytecodeInstr::ConstU64(_)
         | BytecodeInstr::ConstF64(_)
-        | BytecodeInstr::ConstString(_) => StackEffect { pops: 0, pushes: 1 },
+        | BytecodeInstr::ConstString(_)
+        | BytecodeInstr::ConstStaticBytes(_)
+        | BytecodeInstr::ConstStaticArray(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::LoadLocal(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::StoreLocal(_) => StackEffect { pops: 1, pushes: 0 },
         BytecodeInstr::Pop => StackEffect { pops: 1, pushes: 0 },
@@ -328,7 +362,14 @@ pub fn stack_effect(
         BytecodeInstr::InoutSliceSet(_) => StackEffect { pops: 2, pushes: 0 },
         BytecodeInstr::InoutSliceLen(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::ReadInoutSlice(_) => StackEffect { pops: 2, pushes: 1 },
-        BytecodeInstr::BorrowReadArray(id) => {
+        BytecodeInstr::ProjectReadIndexArray(_) | BytecodeInstr::ProjectReadIndexBytes(_) => {
+            StackEffect { pops: 2, pushes: 1 }
+        }
+        BytecodeInstr::BorrowProjectedSliceMut(_) => StackEffect { pops: 3, pushes: 1 },
+        BytecodeInstr::BorrowReadArray(id)
+        | BytecodeInstr::BorrowReadBytes(id)
+        | BytecodeInstr::BorrowReadFieldArray(id, _, _)
+        | BytecodeInstr::BorrowReadFieldBytes(id, _, _) => {
             if id.0 as usize >= func.locals.len() {
                 return Err(BytecodeError::Message(format!(
                     "read array owner local ${} is out of bounds",
@@ -417,7 +458,9 @@ pub fn stack_effect(
             pops: *count,
             pushes: 1,
         },
-        BytecodeInstr::GetIndex => StackEffect { pops: 2, pushes: 1 },
+        BytecodeInstr::GetIndex | BytecodeInstr::StringScalarAt => {
+            StackEffect { pops: 2, pushes: 1 }
+        }
         BytecodeInstr::Slice => StackEffect { pops: 3, pushes: 1 },
         BytecodeInstr::Len => StackEffect { pops: 1, pushes: 1 },
         BytecodeInstr::Size => StackEffect { pops: 1, pushes: 1 },

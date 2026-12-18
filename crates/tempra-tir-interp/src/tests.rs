@@ -429,3 +429,45 @@ fn interpret_float64_negation_by_minus_one_preserves_signed_zero_and_infinity() 
         TirRuntimeValue::Bool(true)
     );
 }
+
+#[test]
+fn a4_1df_tir_byte_view_checked_subrange_and_empty_length() {
+    let module = build_simple_module("test", TirType::UInt8, |fb| {
+        let slot = fb.build_slot(TirType::String, Some("text")).unwrap();
+        let text = fb.build_const(TirConst::String("hé".into())).unwrap();
+        fb.build_store(slot, text).unwrap();
+        let view = fb.build_borrow_read_bytes(slot).unwrap();
+        let start = fb.build_const(TirConst::Int64(1)).unwrap();
+        let end = fb.build_const(TirConst::Int64(3)).unwrap();
+        let sub = fb.build_slice(view, start, end).unwrap();
+        let empty = fb.build_slice(view, start, start).unwrap();
+        let index = fb.build_len(empty).unwrap();
+        let byte = fb.build_get_index(sub, index).unwrap();
+        fb.build_ret(Some(byte)).unwrap();
+    });
+    assert_eq!(
+        interpret_function(&module, "test", vec![]).unwrap(),
+        TirRuntimeValue::UInt8(0xc3)
+    );
+}
+
+#[test]
+fn a4_1df_tir_byte_view_invalid_bounds_are_controlled() {
+    for (start, end) in [(-1, 1), (2, 1), (0, 4)] {
+        let module = build_simple_module("test", TirType::Int64, |fb| {
+            let slot = fb.build_slot(TirType::String, Some("text")).unwrap();
+            let text = fb.build_const(TirConst::String("hé".into())).unwrap();
+            fb.build_store(slot, text).unwrap();
+            let view = fb.build_borrow_read_bytes(slot).unwrap();
+            let start = fb.build_const(TirConst::Int64(start)).unwrap();
+            let end = fb.build_const(TirConst::Int64(end)).unwrap();
+            let sub = fb.build_slice(view, start, end).unwrap();
+            let length = fb.build_len(sub).unwrap();
+            fb.build_ret(Some(length)).unwrap();
+        });
+        assert!(matches!(
+            interpret_function(&module, "test", vec![]),
+            Err(TirInterpError::InvalidByteView(_))
+        ));
+    }
+}

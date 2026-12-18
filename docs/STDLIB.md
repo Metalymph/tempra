@@ -91,7 +91,7 @@ capability, ownership, concurrency, and backend roadmap. Entries marked eager ex
 | `Array(T)`, `Slice(T)` | `.is_empty() -> Bool` | Yes | Yes | Yes | Yes | True when length is zero. |
 | `Array(T)`, `Slice(T)` | `.first() -> Option(T)` | Yes | Yes | Yes | Yes | `None` for empty collections. |
 | `Array(T)`, `Slice(T)` | `.last() -> Option(T)` | Yes | Yes | Yes | Yes | `None` for empty collections. |
-| `Array(T)`, `Slice(T)`, `String` | `.iter()` | Yes | Iterator protocol | Yes | Typechecked | `String.iter()` is byte-oriented and returns `SliceIter(UInt8)`. |
+| `Array(T)`, `Slice(T)`, `String` | `.iter()` | Yes | Iterator protocol | Yes | Typechecked | Candidate: `String.iter()` yields Unicode scalar `String` values via an owned cursor; `String.bytes()` yields a byte view. General slice iterator conformance remains open. |
 | `ArrayIter(T)`, `SliceIter(T)` | `.next() -> Option(T)` | Yes | Stepwise | Yes | Typechecked | Explicit iterator stepping; eager VM helpers use internal cursors. |
 | `Array(T)`, `Slice(T)` | `.count() -> Int` | Yes | Yes | Yes | Yes | Lowered as an indexed loop in the VM. |
 | `Array(T)`, `Slice(T)` | `.map(fn(T) -> U) -> Array(U)` | Yes | Yes | Yes | Yes | Direct top-level callback only. |

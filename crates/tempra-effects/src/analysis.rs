@@ -66,6 +66,8 @@ pub enum DirectCapabilitySource {
     DynamicIndexGet,
     /// Exclusive slice element write: bounds check and possible COW allocation.
     ExclusiveSliceWrite,
+    /// Owned value extraction from an incoming whole-place exclusive parameter.
+    WholePlaceRead,
     /// A potentially failing slice operation.
     Slice,
     /// Materialization of a string's byte view in the current runtime.
@@ -528,8 +530,7 @@ impl ClosureTargetIndex {
         }
         let result = match self.definitions.get(&value) {
             Some(ClosureDefinition::Make(target)) => {
-                let mut targets = Vec::new();
-                targets.push(*target);
+                let targets = vec![*target];
                 Some(targets)
             }
             Some(ClosureDefinition::Load(slot)) => {
@@ -787,6 +788,29 @@ fn analyze_impl(
         let mut value_types: HashMap<TirValueId, TirType> =
             function.params.iter().cloned().collect();
         let mut slot_types: HashMap<TirSlotId, TirType> = HashMap::new();
+        let allocating_whole_place_slots: HashSet<TirSlotId> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter_map(|instruction| match instruction {
+                TirInstr::BindInout(slot, index)
+                    if function.params.get(*index).is_some_and(|(_, ty)| {
+                        matches!(
+                            ty,
+                            TirType::String
+                                | TirType::Tuple(_)
+                                | TirType::Option(_)
+                                | TirType::Result(_, _)
+                                | TirType::Struct(_)
+                                | TirType::Enum(_)
+                        )
+                    }) =>
+                {
+                    Some(*slot)
+                }
+                _ => None,
+            })
+            .collect();
         let value_index = FunctionValueIndex::new(function);
         let closure_targets =
             ClosureTargetIndex::new(function, parameter_closure_targets.get(&function.id));
@@ -801,9 +825,13 @@ fn analyze_impl(
                     instruction_index,
                 };
 
-                if let Some((capabilities, source)) =
-                    classify_instruction(instruction, &value_types, verified_value_types)
-                {
+                if let Some((capabilities, source)) = classify_instruction(
+                    instruction,
+                    function,
+                    &value_types,
+                    verified_value_types,
+                    &allocating_whole_place_slots,
+                ) {
                     record_origin(
                         &mut states[state_index],
                         &mut direct_origins,
@@ -1139,10 +1167,18 @@ fn local_fact_order(fact: &LocalEffectFact) -> (usize, usize, usize, u8, u8) {
 
 fn classify_instruction(
     instruction: &TirInstr,
+    function: &TirFunction,
     value_types: &HashMap<TirValueId, TirType>,
     verified_value_types: Option<&HashMap<TirValueId, TirType>>,
+    allocating_whole_place_slots: &HashSet<TirSlotId>,
 ) -> Option<(CapabilitySet, DirectCapabilitySource)> {
-    if matches!(instruction, TirInstr::BorrowSliceInout(_, _, _, _)) {
+    if matches!(
+        instruction,
+        TirInstr::BorrowSliceInout(_, _, _, _)
+            | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexBytes(_, _, _, _, _)
+    ) {
         return Some((
             CapabilitySet::singleton(Capability::Panic)
                 .union(CapabilitySet::singleton(Capability::Alloc)),
@@ -1154,6 +1190,13 @@ fn classify_instruction(
             CapabilitySet::singleton(Capability::Panic)
                 .union(CapabilitySet::singleton(Capability::Alloc)),
             DirectCapabilitySource::ExclusiveSliceWrite,
+        ));
+    }
+    if matches!(instruction, TirInstr::Load(_, slot) if allocating_whole_place_slots.contains(slot))
+    {
+        return Some((
+            CapabilitySet::singleton(Capability::Alloc),
+            DirectCapabilitySource::WholePlaceRead,
         ));
     }
     let (capability, source) = match instruction {
@@ -1220,6 +1263,13 @@ fn classify_instruction(
             )
         }
         TirInstr::Div(_, _, _) => (Capability::Panic, DirectCapabilitySource::Division),
+        TirInstr::StringScalarAt(_, _, _) => {
+            return Some((
+                CapabilitySet::singleton(Capability::Panic)
+                    .union(CapabilitySet::singleton(Capability::Alloc)),
+                DirectCapabilitySource::DynamicIndexGet,
+            ));
+        }
         TirInstr::GetIndex(_, object, _) => {
             // GetIndex materializes a value. A String/tuple/enum/struct clone may
             // allocate; an array clone only retains its Rc. Missing type facts
@@ -1245,14 +1295,32 @@ fn classify_instruction(
             }
             return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
         }
-        TirInstr::InoutSliceGet(_, _, _) => {
-            (Capability::Panic, DirectCapabilitySource::DynamicIndexGet)
+        TirInstr::InoutSliceGet(_, parameter, _) => {
+            // Non-scalar extraction may clone owned storage. Only known
+            // scalar elements retain the allocation-free read contract.
+            let non_allocating = function.params.get(*parameter).is_some_and(|(_, ty)| {
+                matches!(ty, TirType::Slice(inner) if matches!(inner.as_ref(),
+                    TirType::Bool | TirType::Int64 | TirType::UInt64 | TirType::UInt8 | TirType::Float64))
+            });
+            let mut capabilities = CapabilitySet::singleton(Capability::Panic);
+            if !non_allocating {
+                capabilities.insert(Capability::Alloc);
+            }
+            return Some((capabilities, DirectCapabilitySource::DynamicIndexGet));
         }
-        TirInstr::BorrowSliceInout(_, _, _, _) | TirInstr::ReadInoutSlice(_, _, _, _) => {
+        TirInstr::BorrowSliceInout(_, _, _, _)
+        | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
+        | TirInstr::ReadInoutSlice(_, _, _, _)
+        | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+        | TirInstr::ProjectReadIndexBytes(_, _, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::InoutSliceSet(_, _, _) | TirInstr::InoutSliceLen(_, _) => return None,
-        TirInstr::Slice(_, _, _, _) => (Capability::Panic, DirectCapabilitySource::Slice),
+        TirInstr::Slice(_, _, _, _)
+        | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(_, _, _, _, _) => {
+            (Capability::Panic, DirectCapabilitySource::Slice)
+        }
         TirInstr::Bytes(_, _) => (Capability::Alloc, DirectCapabilitySource::Bytes),
         TirInstr::ArrayPush(_, _, _) => (Capability::Alloc, DirectCapabilitySource::ArrayPush),
         TirInstr::Tag(_, _)
@@ -1261,6 +1329,7 @@ fn classify_instruction(
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
         | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::BorrowReadBytes(_, _)
         | TirInstr::Store(_, _)
         | TirInstr::Call(_, _, _)
         | TirInstr::Add(_, _, _)
@@ -1296,6 +1365,8 @@ fn record_instruction_type(
                 TirConst::UInt64(_) => TirType::UInt64,
                 TirConst::Float64(_) => TirType::Float64,
                 TirConst::String(_) => TirType::String,
+                TirConst::StaticBytes(_) => TirType::Slice(Box::new(TirType::UInt8)),
+                TirConst::StaticArray(a) => TirType::Slice(Box::new(a.item_type())),
             },
         )),
         TirInstr::Make(result, ty, _, _) => Some((*result, ty.clone())),
@@ -1349,6 +1420,7 @@ fn record_instruction_type(
             Some(TirType::String) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
             _ => None,
         },
+        TirInstr::StringScalarAt(result, _, _) => Some((*result, TirType::String)),
         TirInstr::GetIndex(result, object, _) => match value_types.get(object) {
             Some(TirType::Array(inner) | TirType::Slice(inner)) => {
                 Some((*result, (**inner).clone()))
@@ -1363,6 +1435,15 @@ fn record_instruction_type(
             Some(TirType::Array(inner)) => Some((*result, TirType::Slice(inner.clone()))),
             _ => None,
         },
+        TirInstr::BorrowReadBytes(result, _) => {
+            Some((*result, TirType::Slice(Box::new(TirType::UInt8))))
+        }
+        TirInstr::BorrowReadFieldBytes(result, _, _, _, element)
+        | TirInstr::BorrowReadFieldArray(result, _, _, _, element)
+        | TirInstr::ProjectReadIndexArray(result, _, _, _, element)
+        | TirInstr::ProjectReadIndexBytes(result, _, _, _, element) => {
+            Some((*result, TirType::Slice(Box::new(element.clone()))))
+        }
         TirInstr::ReadInoutSlice(result, parameter, _, _) => function
             .params
             .get(*parameter)
@@ -1380,6 +1461,7 @@ fn record_instruction_type(
         | TirInstr::BindInout(_, _)
         | TirInstr::Store(_, _)
         | TirInstr::BorrowSliceInout(_, _, _, _)
+        | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
         | TirInstr::InoutSliceSet(_, _, _) => None,
     };
 

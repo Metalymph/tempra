@@ -140,6 +140,15 @@ impl VmProfile {
             62 => "InoutSliceLen",
             63 => "ReadInoutSlice",
             64 => "BorrowReadArray",
+            65 => "BorrowReadFieldArray",
+            66 => "ProjectReadIndexArray",
+            67 => "BorrowProjectedSliceMut",
+            68 => "BorrowReadBytes",
+            69 => "StringScalarAt",
+            70 => "BorrowReadFieldBytes",
+            71 => "ProjectReadIndexBytes",
+            72 => "ConstStaticBytes",
+            73 => "ConstStaticArray",
             _ => "Unknown",
         }
     }

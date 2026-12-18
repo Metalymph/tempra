@@ -8,11 +8,7 @@ fn test_cli_check_json_valid() {
     fs::write(&file_path, "fn main() { let x = 123; }").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_tempra"))
-        .args([
-            "check",
-            "--json",
-            &file_path.to_string_lossy(),
-        ])
+        .args(["check", "--json", &file_path.to_string_lossy()])
         .output()
         .expect("failed to execute tempra");
 
@@ -32,11 +28,7 @@ fn test_cli_diagnostics_json_invalid() {
     fs::write(&file_path, "fn main() { let x: String = 123; }").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_tempra"))
-        .args([
-            "diagnostics",
-            "--json",
-            &file_path.to_string_lossy(),
-        ])
+        .args(["diagnostics", "--json", &file_path.to_string_lossy()])
         .output()
         .expect("failed to execute tempra");
 
@@ -59,11 +51,7 @@ fn test_cli_symbols_json() {
     fs::write(&file_path, "struct Point { x: Int64 } fn add(a: Int64) {}").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_tempra"))
-        .args([
-            "symbols",
-            "--json",
-            &file_path.to_string_lossy(),
-        ])
+        .args(["symbols", "--json", &file_path.to_string_lossy()])
         .output()
         .expect("failed to execute tempra");
 

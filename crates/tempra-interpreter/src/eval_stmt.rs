@@ -82,7 +82,9 @@ impl Interpreter {
                 }));
             }
             Value::Slice(slice) => {
-                if !slice.is_live() { return Err("expired slice descriptor".into()); }
+                if !slice.is_live() {
+                    return Err("expired slice descriptor".into());
+                }
                 iterator = Some(Value::SliceIter(crate::value::SliceIterValue {
                     slice: slice.clone(),
                     index: 0,
@@ -90,8 +92,7 @@ impl Interpreter {
             }
             Value::Struct(s) => {
                 let method_name = format!("{}.iter", s.name);
-                if let Some((identity, function)) = self.resolve_user_function(&method_name)
-                {
+                if let Some((identity, function)) = self.resolve_user_function(&method_name) {
                     let iter_val = match self.call_resolved_function_internal(
                         &identity,
                         &function,
@@ -111,11 +112,9 @@ impl Interpreter {
                 }
             }
             other => {
-                return Err(format!(
-                    "value of type '{}' is not iterable",
-                    other.type_name()
-                )
-                .into());
+                return Err(
+                    format!("value of type '{}' is not iterable", other.type_name()).into(),
+                );
             }
         }
 
@@ -128,14 +127,13 @@ impl Interpreter {
                 env.insert(for_stmt.binding.clone(), item);
 
                 if let Some(filter_expr) = &for_stmt.filter {
-                    let filter_res =
-                        match self.eval_expression_internal(filter_expr, env)? {
-                            ControlFlow::Value(v) => v,
-                            cf => {
-                                env.pop_scope();
-                                return Ok(cf);
-                            }
-                        };
+                    let filter_res = match self.eval_expression_internal(filter_expr, env)? {
+                        ControlFlow::Value(v) => v,
+                        cf => {
+                            env.pop_scope();
+                            return Ok(cf);
+                        }
+                    };
                     if let Value::Bool(b) = filter_res {
                         if !b {
                             env.pop_scope();
@@ -203,7 +201,9 @@ impl Interpreter {
                         }
                     }
                     Value::SliceIter(iter) => {
-                        if !iter.slice.is_live() { return Err("expired slice iterator".into()); }
+                        if !iter.slice.is_live() {
+                            return Err("expired slice iterator".into());
+                        }
                         if iter.index < iter.slice.len() {
                             let val = iter.slice.get(iter.index).ok_or("expired slice iterator")?;
                             iter.index += 1;
@@ -214,21 +214,19 @@ impl Interpreter {
                     }
                     Value::Struct(s) => {
                         let method_name = format!("{}.next", s.name);
-                        if let Some((identity, function)) =
-                            self.resolve_user_function(&method_name)
+                        if let Some((identity, function)) = self.resolve_user_function(&method_name)
                         {
                             let self_param_name = function
                                 .parameters
                                 .first()
                                 .map(|p| p.name.clone())
                                 .unwrap_or_else(|| "self".to_string());
-                            let (cf, post_env) = self
-                                .call_resolved_function_with_env_internal(
-                                    &identity,
-                                    &function,
-                                    None,
-                                    vec![Value::Struct(s.clone())],
-                                )?;
+                            let (cf, post_env) = self.call_resolved_function_with_env_internal(
+                                &identity,
+                                &function,
+                                None,
+                                vec![Value::Struct(s.clone())],
+                            )?;
                             if let Some(updated_self) = post_env.get(&self_param_name) {
                                 iter_val = updated_self.clone();
                             }
@@ -237,11 +235,9 @@ impl Interpreter {
                                 other => return Ok(other),
                             }
                         } else {
-                            return Err(format!(
-                                "iterator type '{}' has no 'next' method",
-                                s.name
-                            )
-                            .into());
+                            return Err(
+                                format!("iterator type '{}' has no 'next' method", s.name).into()
+                            );
                         }
                     }
                     other => {

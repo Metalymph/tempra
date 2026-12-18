@@ -217,7 +217,9 @@ impl TirStaticArray {
         }
     }
 
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -312,10 +314,10 @@ pub enum TirInstr {
     /// Owned one-scalar String at a checked UTF-8 byte boundary. Internal cursor operation.
     StringScalarAt(TirValueId, TirValueId, TirValueId),
     Slice(TirValueId, TirValueId, TirValueId, TirValueId), // dest, object, start, end
-    Len(TirValueId, TirValueId),                  // dest, object
-    Size(TirValueId, TirValueId),                 // dest, object
+    Len(TirValueId, TirValueId),                           // dest, object
+    Size(TirValueId, TirValueId),                          // dest, object
     /// Retired owning byte-view instruction. TIR verifier rejects it.
-    Bytes(TirValueId, TirValueId),                // dest, object
+    Bytes(TirValueId, TirValueId), // dest, object
     ArrayPush(TirValueId, TirValueId, TirValueId), // dest, array, value — produces new array with value appended
 }
 
@@ -345,7 +347,10 @@ pub enum TirReturnProvenance {
 
 impl TirReturnProvenance {
     pub fn borrowed_parameter(self) -> Option<usize> {
-        match self { Self::Borrowed(index) => Some(index), _ => None }
+        match self {
+            Self::Borrowed(index) => Some(index),
+            _ => None,
+        }
     }
 }
 

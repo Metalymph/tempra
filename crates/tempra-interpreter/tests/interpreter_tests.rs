@@ -1615,7 +1615,9 @@ fn a4_1df_raw_hir_rejects_expired_direct_return() {
         // a view whose lexical owner was destroyed on return.
         let hir = lower_file(source, &parse_source(source).unwrap());
         let result = run(&hir);
-        assert!(matches!(result, Err(tempra_interpreter::RuntimeError::Message(message)) if message.contains("borrowed return owner expired")));
+        assert!(
+            matches!(result, Err(tempra_interpreter::RuntimeError::Message(message)) if message.contains("borrowed return owner expired"))
+        );
     }
 }
 
@@ -1626,7 +1628,9 @@ fn a4_1df_raw_hir_rejects_nested_expired_returns() {
         "fn main() -> Slice(UInt8)? { return Some(\"A\".bytes()) }",
     ] {
         let hir = lower_file(source, &parse_source(source).unwrap());
-        assert!(matches!(run(&hir), Err(tempra_interpreter::RuntimeError::Message(message)) if message.contains("borrowed return owner expired")));
+        assert!(
+            matches!(run(&hir), Err(tempra_interpreter::RuntimeError::Message(message)) if message.contains("borrowed return owner expired"))
+        );
     }
 }
 

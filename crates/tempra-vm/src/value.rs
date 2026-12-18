@@ -49,7 +49,11 @@ pub enum VmValue {
     /// buffer nor an allocation retaining the frame.
     ReadLoan(VmBorrow),
     /// Immutable module constant, not a frame loan. External boundaries reject this internal descriptor.
-    StaticView { constant: tempra_bytecode::ConstId, start: usize, end: usize },
+    StaticView {
+        constant: tempra_bytecode::ConstId,
+        start: usize,
+        end: usize,
+    },
     Enum(String, String, Vec<VmValue>), // enum_name, variant_name, payloads
     Tuple(Vec<VmValue>),
     Array(Rc<Vec<VmValue>>),
@@ -101,7 +105,11 @@ impl fmt::Display for VmValue {
                 "<read loan frame={} local=${} range={:?}>",
                 handle.owner_frame, handle.local_id.0, handle.range
             ),
-            VmValue::StaticView { constant, start, end } => write!(f, "<static view #{} {}..{}>", constant.0, start, end),
+            VmValue::StaticView {
+                constant,
+                start,
+                end,
+            } => write!(f, "<static view #{} {}..{}>", constant.0, start, end),
             VmValue::Enum(_e, v, payloads) => {
                 if payloads.is_empty() {
                     write!(f, "{}", v)

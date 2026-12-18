@@ -1470,10 +1470,7 @@ mod enforcement_cache_tests {
             VmValue::Int64(5)
         );
         let header = crate::cache::read_cache_artifact(&path).unwrap().header;
-        assert_eq!(
-            header.compiler_fingerprint,
-            CURRENT_SEMANTICS_FINGERPRINT
-        );
+        assert_eq!(header.compiler_fingerprint, CURRENT_SEMANTICS_FINGERPRINT);
         assert_eq!(header.source_hash, pure_hash);
         let bytes = fs::read(&path).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -2380,7 +2377,10 @@ fn main() -> Int64 { return select[Both](Both {}) }
             .iter_mut()
             .find(|f| f.name == "prefix")
             .unwrap();
-        assert_eq!(prefix.return_provenance, tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(0));
+        assert_eq!(
+            prefix.return_provenance,
+            tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(0)
+        );
         prefix.return_provenance = tempra_bytecode::function::BytecodeReturnProvenance::Owned;
         crate::cache::write_cache_artifact(&path, &artifact).unwrap();
         assert!(crate::cache::read_compatible_module(&path, &hash).is_none());

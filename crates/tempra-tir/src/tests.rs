@@ -1642,7 +1642,10 @@ fn a3_2a_tir_different_origin_at_join_is_rejected() {
 fn a3_2a_tir_missing_or_forged_origin_is_rejected() {
     let mut module = a3_2a_tir_join_fixture(false);
     for contract in [None, Some(1), Some(2), Some(usize::MAX)] {
-        module.functions[0].return_provenance = contract.map_or(crate::ir::TirReturnProvenance::Owned, crate::ir::TirReturnProvenance::Borrowed);
+        module.functions[0].return_provenance = contract.map_or(
+            crate::ir::TirReturnProvenance::Owned,
+            crate::ir::TirReturnProvenance::Borrowed,
+        );
         let errors = verify_module(&module).unwrap_err();
         assert!(format!("{errors:?}").contains("read slice return must derive"));
     }
@@ -2420,12 +2423,22 @@ fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> T
         main.build_load(slot).unwrap()
     } else {
         let root_read = main.build_borrow_read_array(root).unwrap();
-        let mut read = main.build_project_read_index_array(root_read, zero, vec![], array).unwrap();
-        if matches!(origin, ReviewReadOrigin::Downgraded | ReviewReadOrigin::Forwarded) {
-            let loan = main.build_borrow_projected_slice_inout(root, read, zero, one).unwrap();
+        let mut read = main
+            .build_project_read_index_array(root_read, zero, vec![], array)
+            .unwrap();
+        if matches!(
+            origin,
+            ReviewReadOrigin::Downgraded | ReviewReadOrigin::Forwarded
+        ) {
+            let loan = main
+                .build_borrow_projected_slice_inout(root, read, zero, one)
+                .unwrap();
             read = main.build_call(observe_id, vec![loan]).unwrap();
         }
-        if matches!(origin, ReviewReadOrigin::Forwarded | ReviewReadOrigin::FreshForwarded) {
+        if matches!(
+            origin,
+            ReviewReadOrigin::Forwarded | ReviewReadOrigin::FreshForwarded
+        ) {
             read = main.build_call(forward_id, vec![read]).unwrap();
             read = main.build_slice(read, zero, one).unwrap();
             main.build_store(slot, read).unwrap();
@@ -2435,14 +2448,20 @@ fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> T
     };
     match action {
         ReviewProjection::Read => {
-            let projected = main.build_project_read_index_array(view, zero, vec![], TirType::Int64).unwrap();
+            let projected = main
+                .build_project_read_index_array(view, zero, vec![], TirType::Int64)
+                .unwrap();
             main.build_len(projected).unwrap();
         }
         ReviewProjection::Exclusive => {
-            let loan = main.build_borrow_projected_slice_inout(root, view, zero, one).unwrap();
+            let loan = main
+                .build_borrow_projected_slice_inout(root, view, zero, one)
+                .unwrap();
             main.build_call(write_id, vec![loan]).unwrap();
         }
-        ReviewProjection::Observe => { main.build_len(view).unwrap(); }
+        ReviewProjection::Observe => {
+            main.build_len(view).unwrap();
+        }
     }
     main.build_ret(None).unwrap();
     module.add_function(main.build());
@@ -2451,19 +2470,33 @@ fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> T
 
 #[test]
 fn a4_1c_review_rejects_reprojection() {
-    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+    for origin in [
+        ReviewReadOrigin::Downgraded,
+        ReviewReadOrigin::Forwarded,
+        ReviewReadOrigin::Joined,
+    ] {
         let errors = verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Read))
             .expect_err("review regression: accepted downgraded reprojection");
-        assert!(format!("{errors:?}").contains("downgraded exclusive slice"), "{origin:?}: {errors:?}");
+        assert!(
+            format!("{errors:?}").contains("downgraded exclusive slice"),
+            "{origin:?}: {errors:?}"
+        );
     }
 }
 
 #[test]
 fn a4_1c_review_rejects_repromotion() {
-    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+    for origin in [
+        ReviewReadOrigin::Downgraded,
+        ReviewReadOrigin::Forwarded,
+        ReviewReadOrigin::Joined,
+    ] {
         let errors = verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Exclusive))
             .expect_err("review regression: accepted downgraded repromotion");
-        assert!(format!("{errors:?}").contains("downgraded exclusive slice"), "{origin:?}: {errors:?}");
+        assert!(
+            format!("{errors:?}").contains("downgraded exclusive slice"),
+            "{origin:?}: {errors:?}"
+        );
     }
 }
 
@@ -2474,7 +2507,11 @@ fn a4_1c_review_preserves_supported_reads_and_fresh_promotion() {
             verify_module(&a4_1c_review_fixture(origin, action)).unwrap();
         }
     }
-    for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
+    for origin in [
+        ReviewReadOrigin::Downgraded,
+        ReviewReadOrigin::Forwarded,
+        ReviewReadOrigin::Joined,
+    ] {
         verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Observe)).unwrap();
     }
 }
@@ -2484,7 +2521,9 @@ fn a4_1df_tir_byte_view_fixture(overwrite: bool, slot_type: TirType) -> TirModul
     let mut function = builder.new_function("main", TirType::Int64);
     let entry = function.new_block();
     function.set_current_block(entry);
-    let slot = function.build_slot(slot_type.clone(), Some("text")).unwrap();
+    let slot = function
+        .build_slot(slot_type.clone(), Some("text"))
+        .unwrap();
     let initial = match slot_type {
         TirType::String => TirConst::String("hé".into()),
         _ => TirConst::Int64(1),
@@ -2505,9 +2544,13 @@ fn a4_1df_tir_byte_view_fixture(overwrite: bool, slot_type: TirType) -> TirModul
 fn a4_1df_tir_byte_view_requires_a_live_string_slot() {
     assert!(verify_module(&a4_1df_tir_byte_view_fixture(false, TirType::String)).is_ok());
     let wrong = verify_module(&a4_1df_tir_byte_view_fixture(false, TirType::Int64)).unwrap_err();
-    assert!(wrong.iter().any(|e| format!("{e:?}").contains("frame-owned String")));
+    assert!(wrong
+        .iter()
+        .any(|e| format!("{e:?}").contains("frame-owned String")));
     let conflict = verify_module(&a4_1df_tir_byte_view_fixture(true, TirType::String)).unwrap_err();
-    assert!(conflict.iter().any(|e| format!("{e:?}").contains("conflicting write")));
+    assert!(conflict
+        .iter()
+        .any(|e| format!("{e:?}").contains("conflicting write")));
 }
 
 #[test]
@@ -2521,14 +2564,20 @@ fn a4_1df_tir_rejects_legacy_owning_bytes_and_raw_array_slice() {
             let text = f.build_const(TirConst::String("é".into())).unwrap();
             f.build_bytes(text).unwrap();
         } else {
-            let array = f.build_make(TirType::Array(Box::new(TirType::Int64)), None, vec![]).unwrap();
+            let array = f
+                .build_make(TirType::Array(Box::new(TirType::Int64)), None, vec![])
+                .unwrap();
             let zero = f.build_const(TirConst::Int64(0)).unwrap();
             f.build_slice(array, zero, zero).unwrap();
         }
         f.build_ret(None).unwrap();
         module.add_function(f.build());
         let errors = verify_module(&module.module).unwrap_err();
-        assert!(format!("{errors:?}").contains(if bytes { "legacy owning Bytes" } else { "existing certified read view" }));
+        assert!(format!("{errors:?}").contains(if bytes {
+            "legacy owning Bytes"
+        } else {
+            "existing certified read view"
+        }));
     }
 }
 
@@ -2536,10 +2585,14 @@ fn a4_1df_tir_rejects_legacy_owning_bytes_and_raw_array_slice() {
 fn a4_1df_tir_projected_byte_view_cannot_be_promoted_after_join_and_forward() {
     for promote in [false, true] {
         let mut module = ModuleBuilder::new();
-        module.module.owned_struct_layouts.insert("Record".into(), [
-            ("raw".into(), TirType::Array(Box::new(TirType::UInt8))),
-            ("text".into(), TirType::String),
-        ].into());
+        module.module.owned_struct_layouts.insert(
+            "Record".into(),
+            [
+                ("raw".into(), TirType::Array(Box::new(TirType::UInt8))),
+                ("text".into(), TirType::String),
+            ]
+            .into(),
+        );
         let slice = TirType::Slice(Box::new(TirType::UInt8));
         let mut forward = module.new_function("forward", slice.clone());
         let input = forward.add_param(slice.clone());
@@ -2572,11 +2625,15 @@ fn a4_1df_tir_projected_byte_view_cannot_be_promoted_after_join_and_forward() {
         let join = main.new_block();
         main.build_condbr(flag, yes, no).unwrap();
         main.set_current_block(yes);
-        let raw = main.build_borrow_read_field_array(root, "Record".into(), "raw".into(), TirType::UInt8).unwrap();
+        let raw = main
+            .build_borrow_read_field_array(root, "Record".into(), "raw".into(), TirType::UInt8)
+            .unwrap();
         main.build_store(slot, raw).unwrap();
         main.build_br(join).unwrap();
         main.set_current_block(no);
-        let bytes = main.build_borrow_read_field_bytes(root, "Record".into(), vec!["text".into()]).unwrap();
+        let bytes = main
+            .build_borrow_read_field_bytes(root, "Record".into(), vec!["text".into()])
+            .unwrap();
         main.build_store(slot, bytes).unwrap();
         main.build_br(join).unwrap();
         main.set_current_block(join);
@@ -2584,7 +2641,9 @@ fn a4_1df_tir_projected_byte_view_cannot_be_promoted_after_join_and_forward() {
         let view = main.build_call(forward_id, vec![view]).unwrap();
         let view = main.build_slice(view, zero, one).unwrap();
         if promote {
-            let loan = main.build_borrow_projected_slice_inout(root, view, zero, one).unwrap();
+            let loan = main
+                .build_borrow_projected_slice_inout(root, view, zero, one)
+                .unwrap();
             main.build_call(write_id, vec![loan]).unwrap();
         } else {
             main.build_len(view).unwrap();
@@ -2593,7 +2652,10 @@ fn a4_1df_tir_projected_byte_view_cannot_be_promoted_after_join_and_forward() {
         module.add_function(main.build());
         if promote {
             let error = verify_module(&module.module).unwrap_err();
-            assert!(format!("{error:?}").contains("immutable byte view"), "{error:?}");
+            assert!(
+                format!("{error:?}").contains("immutable byte view"),
+                "{error:?}"
+            );
         } else {
             verify_module(&module.module).unwrap();
         }

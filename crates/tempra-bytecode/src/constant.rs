@@ -44,7 +44,9 @@ impl BytecodeStaticArray {
         }
     }
 
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl fmt::Display for BytecodeConstant {

@@ -2016,9 +2016,14 @@ fn a4_1df_unicode_scalar_for_and_for_expression() {
             return (last, count, scalars[1].size())
         }
     "#;
-    assert_eq!(run_source(source, "main", vec![]), VmValue::Tuple(vec![
-        VmValue::String("🔥".into()), VmValue::Int64(3), VmValue::Int64(2),
-    ]));
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::Tuple(vec![
+            VmValue::String("🔥".into()),
+            VmValue::Int64(3),
+            VmValue::Int64(2),
+        ])
+    );
 }
 
 #[test]
@@ -2042,8 +2047,13 @@ fn a4_1df_projected_utf8_terminal_paths() {
             return (field[0], nested[0], temporary[2], indexed[1])
         }
     "#;
-    assert_eq!(run_source(source, "main", vec![]), VmValue::Tuple(vec![
-        VmValue::UInt8(65), VmValue::UInt8(0xc3),
-        VmValue::UInt8(0xa9), VmValue::UInt8(0xa9),
-    ]));
+    assert_eq!(
+        run_source(source, "main", vec![]),
+        VmValue::Tuple(vec![
+            VmValue::UInt8(65),
+            VmValue::UInt8(0xc3),
+            VmValue::UInt8(0xa9),
+            VmValue::UInt8(0xa9),
+        ])
+    );
 }

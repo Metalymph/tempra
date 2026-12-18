@@ -353,7 +353,11 @@ fn exact_resource_value(constant: &TirConst) -> Option<ResourceValue> {
         TirConst::UInt64(port) => u16::try_from(*port).ok().map(ResourceValue::Port),
         // A byte view is not a text resource, even when its backing bytes
         // happen to be UTF-8. Never infer a native text/port binding from it.
-        TirConst::StaticBytes(_) | TirConst::StaticArray(_) | TirConst::Unit | TirConst::Bool(_) | TirConst::Float64(_) => None,
+        TirConst::StaticBytes(_)
+        | TirConst::StaticArray(_)
+        | TirConst::Unit
+        | TirConst::Bool(_)
+        | TirConst::Float64(_) => None,
     }
 }
 
@@ -364,14 +368,23 @@ mod resource_constant_tests {
     #[test]
     fn a4_1df_static_bytes_are_not_exact_text_resources() {
         for text in ["", "/tmp/resource", "hé", "443"] {
-            assert_eq!(exact_resource_value(&TirConst::StaticBytes(text.into())), None);
+            assert_eq!(
+                exact_resource_value(&TirConst::StaticBytes(text.into())),
+                None
+            );
             assert_eq!(
                 exact_resource_value(&TirConst::String(text.into())),
                 Some(ResourceValue::Text(text.into())),
             );
         }
-        assert_eq!(exact_resource_value(&TirConst::Int64(443)), Some(ResourceValue::Port(443)));
-        assert_eq!(exact_resource_value(&TirConst::UInt64(443)), Some(ResourceValue::Port(443)));
+        assert_eq!(
+            exact_resource_value(&TirConst::Int64(443)),
+            Some(ResourceValue::Port(443))
+        );
+        assert_eq!(
+            exact_resource_value(&TirConst::UInt64(443)),
+            Some(ResourceValue::Port(443))
+        );
         assert_eq!(exact_resource_value(&TirConst::Int64(-1)), None);
         assert_eq!(exact_resource_value(&TirConst::UInt64(65536)), None);
     }

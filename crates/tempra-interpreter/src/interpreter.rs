@@ -253,7 +253,9 @@ impl Interpreter {
             return Err(invalid());
         }
         let agrees = |f: &HirFunction| {
-            f.parameters.get(1).is_some_and(|p| p.is_inout == contract.inout)
+            f.parameters
+                .get(1)
+                .is_some_and(|p| p.is_inout == contract.inout)
         };
         if !agrees(function) {
             return Err(invalid());
@@ -273,15 +275,23 @@ impl Interpreter {
             if current.borrowed_iterator_observer() == Some(1) {
                 break;
             }
-            let edge = current.borrowed_iterator_forward_call().ok_or_else(invalid)?;
+            let edge = current
+                .borrowed_iterator_forward_call()
+                .ok_or_else(invalid)?;
             let HirExpression::Name(_, name) = edge.callee.as_ref() else {
                 return Err(invalid());
             };
-            let target = edge.borrowed_iterator_forward_target.as_deref().ok_or_else(invalid)?;
+            let target = edge
+                .borrowed_iterator_forward_target
+                .as_deref()
+                .ok_or_else(invalid)?;
             // No fallback lookup: an unqualified forwarding edge must resolve
             // to a declaration in the same module as the wrapper.
             if let Some(context) = &self.module_lookup {
-                let owner = context.function_owners.get(current_identity).ok_or_else(invalid)?;
+                let owner = context
+                    .function_owners
+                    .get(current_identity)
+                    .ok_or_else(invalid)?;
                 if target != qualify_module_item(owner, name)
                     || context.function_owners.get(target) != Some(owner)
                 {
@@ -424,9 +434,10 @@ impl Interpreter {
             .map_err(crate::RuntimeError::Message)?;
         match flow {
             ControlFlow::Value(v) | ControlFlow::Return(v) => {
-                v.check_views(true).map_err(|message| crate::RuntimeError::Message(message.into()))?;
+                v.check_views(true)
+                    .map_err(|message| crate::RuntimeError::Message(message.into()))?;
                 Ok(v)
-            },
+            }
             ControlFlow::Exit(code) => Err(crate::RuntimeError::Exit(code)),
             ControlFlow::Crash(msg) => Err(crate::RuntimeError::Crash(msg)),
             ControlFlow::Break | ControlFlow::Continue => Err(crate::RuntimeError::Message(
@@ -497,7 +508,8 @@ impl Interpreter {
         type_args: Option<Vec<Value>>,
         args: Vec<Value>,
     ) -> Result<ControlFlow, InterpreterEvalError> {
-        let (flow, env) = self.call_function_with_env_identity_internal(identity, func, type_args, args)?;
+        let (flow, env) =
+            self.call_function_with_env_identity_internal(identity, func, type_args, args)?;
         drop(env);
         Self::check_returned_view(flow)
     }
@@ -509,7 +521,8 @@ impl Interpreter {
         args: Vec<Value>,
     ) -> Result<(ControlFlow, RuntimeEnv), String> {
         Self::check_host_args(type_args.as_deref().unwrap_or(&[]), &args)?;
-        let (flow, env) = self.call_function_with_env_identity_internal(&func.name, func, type_args, args)
+        let (flow, env) = self
+            .call_function_with_env_identity_internal(&func.name, func, type_args, args)
             .map_err(|error| error.to_string())?;
         Self::check_host_flow(&flow)?;
         Ok((flow, env))
@@ -602,8 +615,11 @@ impl Interpreter {
         args: Vec<Value>,
     ) -> Result<ControlFlow, String> {
         Self::check_host_args(&[], &args)?;
-        Value::Closure(closure.clone()).check_views(true).map_err(str::to_owned)?;
-        let flow = self.call_closure_internal(closure, args)
+        Value::Closure(closure.clone())
+            .check_views(true)
+            .map_err(str::to_owned)?;
+        let flow = self
+            .call_closure_internal(closure, args)
             .map_err(|error| error.to_string())?;
         Self::check_host_flow(&flow)?;
         Ok(flow)
@@ -682,7 +698,9 @@ impl Interpreter {
 
     fn check_returned_view(flow: ControlFlow) -> Result<ControlFlow, InterpreterEvalError> {
         if let ControlFlow::Value(value) | ControlFlow::Return(value) = &flow {
-            value.check_views(false).map_err(InterpreterEvalError::from)?;
+            value
+                .check_views(false)
+                .map_err(InterpreterEvalError::from)?;
         }
         Ok(flow)
     }

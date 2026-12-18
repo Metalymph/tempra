@@ -2516,8 +2516,13 @@ fn check_call(ctx: &mut TypeContext, expr: &mut HirExpression, expected: Option<
                         if receiver.is_inout {
                             if let HirExpression::Member(member) = &*c.callee {
                                 check_receiver_mutable(ctx, &member.object, member.span);
-                                if receiver_ty == Type::StringIter && !matches!(member.object.as_ref(), HirExpression::Name(_, _)) {
-                                    ctx.error("String iterator next() requires a local receiver", member.span);
+                                if receiver_ty == Type::StringIter
+                                    && !matches!(member.object.as_ref(), HirExpression::Name(_, _))
+                                {
+                                    ctx.error(
+                                        "String iterator next() requires a local receiver",
+                                        member.span,
+                                    );
                                 }
                                 if matches!(&receiver_ty, Type::Slice(_)) {
                                     check_exclusive_slice_write(ctx, &member.object, member.span);
@@ -3100,7 +3105,9 @@ fn check_function_call(
                     && result == Type::Option(item.clone())
                     && arg_types.get(index) == Some(&concrete)
                     && c.args.len() == 1
-                    && ctx.lookup_direct_method_signature(&concrete, "next").is_none()
+                    && ctx
+                        .lookup_direct_method_signature(&concrete, "next")
+                        .is_none()
                     && matches!(c.callee.as_ref(), HirExpression::Name(_, _))
                 {
                     c.borrowed_iterator = Some(tempra_hir::BorrowedIteratorCall {
@@ -3137,17 +3144,22 @@ fn check_function_call(
         ctx.active_iterator_forward_target = None;
     } else {
         ctx.specialization_log.insert(spec_key.clone());
-        if matches!(spec_key.type_args.as_slice(), [Type::SliceIter(item)] if tempra_hir::BorrowedIteratorCall::supports_item(item) && !item.contains_generic_param()) && spec_key.comptime_args.is_empty() {
+        if matches!(spec_key.type_args.as_slice(), [Type::SliceIter(item)] if tempra_hir::BorrowedIteratorCall::supports_item(item) && !item.contains_generic_param())
+            && spec_key.comptime_args.is_empty()
+        {
             let mut target = spec_key.function_name.clone();
             // Bounded by the inferred acyclic graph; no recursive request expansion.
             for _ in 0..ctx.borrowed_iterator_forwarders.len() {
-                let Some(next) = ctx.borrowed_iterator_forwarders.get(&target).cloned() else { break; };
+                let Some(next) = ctx.borrowed_iterator_forwarders.get(&target).cloned() else {
+                    break;
+                };
                 target = next;
-                ctx.specialization_log.insert(crate::context::SpecializationKey {
-                    function_name: target.clone(),
-                    type_args: spec_key.type_args.clone(),
-                    comptime_args: Vec::new(),
-                });
+                ctx.specialization_log
+                    .insert(crate::context::SpecializationKey {
+                        function_name: target.clone(),
+                        type_args: spec_key.type_args.clone(),
+                        comptime_args: Vec::new(),
+                    });
             }
         }
     }
@@ -4742,7 +4754,12 @@ pub(crate) fn satisfies_interface(ctx: &mut TypeContext, ty: &Type, interface_na
     if interface_name == "Collection" && matches!(ty, Type::Array(_) | Type::Slice(_)) {
         return true;
     }
-    if interface_name == "Iterator" && matches!(ty, Type::ArrayIter(_) | Type::SliceIter(_) | Type::StringIter) {
+    if interface_name == "Iterator"
+        && matches!(
+            ty,
+            Type::ArrayIter(_) | Type::SliceIter(_) | Type::StringIter
+        )
+    {
         return true;
     }
     if interface_name == "Iterable" && matches!(ty, Type::Array(_) | Type::Slice(_) | Type::String)
@@ -4898,7 +4915,12 @@ pub fn satisfies_interface_no_errors(ctx: &TypeContext, ty: &Type, interface_nam
     if interface_name == "Collection" && matches!(ty, Type::Array(_) | Type::Slice(_)) {
         return true;
     }
-    if interface_name == "Iterator" && matches!(ty, Type::ArrayIter(_) | Type::SliceIter(_) | Type::StringIter) {
+    if interface_name == "Iterator"
+        && matches!(
+            ty,
+            Type::ArrayIter(_) | Type::SliceIter(_) | Type::StringIter
+        )
+    {
         return true;
     }
     if interface_name == "Iterable" && matches!(ty, Type::Array(_) | Type::Slice(_) | Type::String)

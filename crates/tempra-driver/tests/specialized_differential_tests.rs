@@ -1071,10 +1071,11 @@ pub fn main() -> Int64 {
         let compilation = compile_file_to_bytecode_with_analysis(&path).unwrap();
         let entry = entry_name(&compilation).to_owned();
 
-        let mut options = VmOptions::default();
-        options.profiling = true;
-        options.hot_call_threshold = 0;
-        options.hot_backedge_threshold = 0;
+        let options = VmOptions {
+            profiling: true,
+            hot_call_threshold: 0,
+            hot_backedge_threshold: 0,
+        };
         let (value, profile) = tempra_vm::Interpreter::run_function_profiled_with_resolver(
             compilation.bytecode(),
             &entry,
@@ -1112,10 +1113,11 @@ fn valid_specialized_program_has_equivalent_vm_and_profiled_vm_results() {
     )
     .unwrap();
 
-    let mut profiled_options = VmOptions::default();
-    profiled_options.profiling = true;
-    profiled_options.hot_call_threshold = 10;
-    profiled_options.hot_backedge_threshold = 10;
+    let profiled_options = VmOptions {
+        profiling: true,
+        hot_call_threshold: 10,
+        hot_backedge_threshold: 10,
+    };
     let (profiled_value, profile) = tempra_vm::Interpreter::run_function_profiled_with_resolver(
         compilation.bytecode(),
         &entry,

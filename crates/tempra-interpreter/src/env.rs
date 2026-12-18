@@ -21,7 +21,9 @@ pub struct RuntimeEnv {
 impl RuntimeEnv {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self { scopes: vec![Scope::default()] }
+        Self {
+            scopes: vec![Scope::default()],
+        }
     }
 
     pub fn push_scope(&mut self) {
@@ -66,7 +68,10 @@ impl RuntimeEnv {
     }
 
     fn slot(&self, name: &str) -> Option<&Slot> {
-        self.scopes.iter().rev().find_map(|scope| scope.bindings.get(name))
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.bindings.get(name))
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -114,7 +119,9 @@ mod lifetime_tests {
         let weak_buffer = Rc::downgrade(&buffer);
         env.insert("data".into(), Value::Array(buffer));
         let view = SliceValue {
-            parent: SliceParent::Values(env.borrow_place("data").unwrap()), start: 0, end: 1,
+            parent: SliceParent::Values(env.borrow_place("data").unwrap()),
+            start: 0,
+            end: 1,
         };
         let copy = view.clone();
         assert_eq!(view.get(0), Some(Value::Int64(17)));
@@ -132,13 +139,29 @@ mod lifetime_tests {
         let text = "hé".to_owned();
         let address = text.as_ptr();
         let fields = HashMap::from([("text".into(), Value::String(text))]);
-        let root = env.temporary_place(Value::Array(Rc::new(RefCell::new(vec![Value::Struct(StructInstance {
-            name: "Record".into(), fields,
-        })]))));
+        let root = env.temporary_place(Value::Array(Rc::new(RefCell::new(vec![Value::Struct(
+            StructInstance {
+                name: "Record".into(),
+                fields,
+            },
+        )]))));
         let terminal = root.index(0).field("text".into());
-        assert_eq!(terminal.with_value(|value| match value { Value::String(text) => text.as_ptr(), _ => unreachable!() }), Some(address));
-        let view = SliceValue { parent: SliceParent::Bytes(terminal), start: 1, end: 3 };
-        assert_eq!(view.to_vec(), Some(vec![Value::UInt8(0xc3), Value::UInt8(0xa9)]));
+        assert_eq!(
+            terminal.with_value(|value| match value {
+                Value::String(text) => text.as_ptr(),
+                _ => unreachable!(),
+            }),
+            Some(address)
+        );
+        let view = SliceValue {
+            parent: SliceParent::Bytes(terminal),
+            start: 1,
+            end: 3,
+        };
+        assert_eq!(
+            view.to_vec(),
+            Some(vec![Value::UInt8(0xc3), Value::UInt8(0xa9)])
+        );
         env.pop_scope();
         assert!(!view.is_live());
         assert_eq!(view.to_vec(), None);
@@ -149,9 +172,17 @@ mod lifetime_tests {
         let mut env = RuntimeEnv::new();
         env.push_scope();
         env.insert("text".into(), Value::String("A".into()));
-        let before = SliceValue { parent: SliceParent::Bytes(env.borrow_place("text").unwrap()), start: 0, end: 1 };
+        let before = SliceValue {
+            parent: SliceParent::Bytes(env.borrow_place("text").unwrap()),
+            start: 0,
+            end: 1,
+        };
         env.insert("text".into(), Value::String("B".into()));
-        let after = SliceValue { parent: SliceParent::Bytes(env.borrow_place("text").unwrap()), start: 0, end: 1 };
+        let after = SliceValue {
+            parent: SliceParent::Bytes(env.borrow_place("text").unwrap()),
+            start: 0,
+            end: 1,
+        };
         assert_eq!(before.get(0), Some(Value::UInt8(65)));
         assert_eq!(after.get(0), Some(Value::UInt8(66)));
         env.pop_scope();
@@ -163,10 +194,18 @@ mod lifetime_tests {
         let mut env = RuntimeEnv::new();
         env.insert("text".into(), Value::String("A".into()));
         let parent = SliceParent::Bytes(env.borrow_place("text").unwrap());
-        let empty = SliceValue { parent: parent.clone(), start: 1, end: 1 };
+        let empty = SliceValue {
+            parent: parent.clone(),
+            start: 1,
+            end: 1,
+        };
         assert_eq!(empty.to_vec(), Some(vec![]));
         for (start, end) in [(2, 2), (1, 0), (0, usize::MAX)] {
-            let view = SliceValue { parent: parent.clone(), start, end };
+            let view = SliceValue {
+                parent: parent.clone(),
+                start,
+                end,
+            };
             assert!(!view.is_live());
             assert_eq!(view.get(0), None);
             assert_eq!(view.to_vec(), None);
@@ -180,10 +219,18 @@ mod lifetime_tests {
     fn a4_1df_hir_mutable_slot_replacement_invalidates_old_generation() {
         let mut env = RuntimeEnv::new();
         env.insert_var("text".into(), Value::String("A".into()));
-        let old = SliceValue { parent: SliceParent::Bytes(env.borrow_place("text").unwrap()), start: 0, end: 1 };
+        let old = SliceValue {
+            parent: SliceParent::Bytes(env.borrow_place("text").unwrap()),
+            start: 0,
+            end: 1,
+        };
         let alias = env.clone(); // the original mutable cell remains alive
         assert!(env.update("text", Value::String("B".into())));
-        let fresh = SliceValue { parent: SliceParent::Bytes(alias.borrow_place("text").unwrap()), start: 0, end: 1 };
+        let fresh = SliceValue {
+            parent: SliceParent::Bytes(alias.borrow_place("text").unwrap()),
+            start: 0,
+            end: 1,
+        };
         assert!(!old.is_live());
         assert_eq!(old.get(0), None);
         assert_eq!(fresh.get(0), Some(Value::UInt8(66)));
@@ -194,17 +241,34 @@ mod lifetime_tests {
     #[test]
     fn a4_1df_hir_projected_cow_detaches_every_array_edge() {
         let mut env = RuntimeEnv::new();
-        let inner = Value::Array(Rc::new(RefCell::new(vec![Value::Int64(1), Value::Int64(2)])));
+        let inner = Value::Array(Rc::new(RefCell::new(vec![
+            Value::Int64(1),
+            Value::Int64(2),
+        ])));
         let root = Value::Array(Rc::new(RefCell::new(vec![inner])));
         env.insert_var("root".into(), root.clone());
         env.insert("snapshot".into(), root);
         let place = env.borrow_place("root").unwrap().index(0);
-        let view = SliceValue { parent: SliceParent::Values(place.clone()), start: 0, end: 2 };
-        assert!(place.mutate_array(false, |values| { values[0] = Value::Int64(7); Some(()) }).is_some());
+        let view = SliceValue {
+            parent: SliceParent::Values(place.clone()),
+            start: 0,
+            end: 2,
+        };
+        assert!(place
+            .mutate_array(false, |values| {
+                values[0] = Value::Int64(7);
+                Some(())
+            })
+            .is_some());
         assert_eq!(view.get(0), Some(Value::Int64(7)));
         let snapshot = env.borrow_place("snapshot").unwrap().index(0);
         assert_eq!(snapshot.array().unwrap().borrow()[0], Value::Int64(1));
-        assert!(place.mutate_array(true, |values| { values[1] = Value::Int64(9); Some(()) }).is_some());
+        assert!(place
+            .mutate_array(true, |values| {
+                values[1] = Value::Int64(9);
+                Some(())
+            })
+            .is_some());
         assert!(!view.is_live());
         let fresh = env.borrow_place("root").unwrap().index(0);
         assert_eq!(fresh.array().unwrap().borrow()[1], Value::Int64(9));

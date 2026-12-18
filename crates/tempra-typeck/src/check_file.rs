@@ -1,6 +1,6 @@
 //! Entry point for type-checking a Tempra HIR file.
 
-use crate::check_item::{check_item, register_items, register_borrowed_iterator_forwarders};
+use crate::check_item::{check_item, register_borrowed_iterator_forwarders, register_items};
 use crate::context::TypeContext;
 use crate::error::TypeError;
 use std::collections::HashMap;

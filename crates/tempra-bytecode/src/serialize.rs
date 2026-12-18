@@ -1,7 +1,8 @@
 use crate::bytecode::BytecodeModule;
 use crate::constant::{BytecodeConstant, BytecodeStaticArray, ConstId};
 use crate::function::{
-    BytecodeFunction, BytecodeReturnProvenance, BytecodeSignature, BytecodeType, FunctionId, LocalId, SignatureId,
+    BytecodeFunction, BytecodeReturnProvenance, BytecodeSignature, BytecodeType, FunctionId,
+    LocalId, SignatureId,
 };
 use crate::opcode::{BytecodeInstr, InstrOffset};
 use crate::owned_layout::{OwnedReadShape, MAX_OWNED_LAYOUT_DEPTH};
@@ -154,7 +155,9 @@ pub fn encode_artifact(
             }
             BytecodeConstant::StaticArray(array) => {
                 buf.write_all(&[8])?;
-                let count = u32::try_from(array.len()).map_err(|_| BytecodeSerializeError::Message("static array too large".into()))?;
+                let count = u32::try_from(array.len()).map_err(|_| {
+                    BytecodeSerializeError::Message("static array too large".into())
+                })?;
                 let kind = match array {
                     BytecodeStaticArray::Bool(_) => 0,
                     BytecodeStaticArray::Int64(_) => 1,
@@ -165,11 +168,27 @@ pub fn encode_artifact(
                 buf.write_all(&[kind])?;
                 write_u32(&mut buf, count)?;
                 match array {
-                    BytecodeStaticArray::Bool(v) => for value in v { buf.write_all(&[u8::from(*value)])?; },
-                    BytecodeStaticArray::Int64(v) => for value in v { write_i64(&mut buf, *value)?; },
-                    BytecodeStaticArray::UInt64(v) => for value in v { write_u64(&mut buf, *value)?; },
+                    BytecodeStaticArray::Bool(v) => {
+                        for value in v {
+                            buf.write_all(&[u8::from(*value)])?;
+                        }
+                    }
+                    BytecodeStaticArray::Int64(v) => {
+                        for value in v {
+                            write_i64(&mut buf, *value)?;
+                        }
+                    }
+                    BytecodeStaticArray::UInt64(v) => {
+                        for value in v {
+                            write_u64(&mut buf, *value)?;
+                        }
+                    }
                     BytecodeStaticArray::UInt8(v) => buf.write_all(v)?,
-                    BytecodeStaticArray::Float64(v) => for value in v { write_u64(&mut buf, value.to_bits())?; },
+                    BytecodeStaticArray::Float64(v) => {
+                        for value in v {
+                            write_u64(&mut buf, value.to_bits())?;
+                        }
+                    }
                 }
             }
             BytecodeConstant::FieldList(fs) => {
@@ -446,13 +465,15 @@ fn write_instr(w: &mut impl Write, instr: &BytecodeInstr) -> io::Result<()> {
             w.write_all(&[instr.opcode_id() as u8])?;
             write_u32(w, id.0)
         }
-        BytecodeInstr::BorrowReadFieldArray(local, owner, field) | BytecodeInstr::BorrowReadFieldBytes(local, owner, field) => {
+        BytecodeInstr::BorrowReadFieldArray(local, owner, field)
+        | BytecodeInstr::BorrowReadFieldBytes(local, owner, field) => {
             w.write_all(&[instr.opcode_id() as u8])?;
             write_u32(w, local.0)?;
             write_u32(w, owner.0)?;
             write_u32(w, field.0)
         }
-        BytecodeInstr::ProjectReadIndexArray(suffix) | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
+        BytecodeInstr::ProjectReadIndexArray(suffix)
+        | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
             w.write_all(&[instr.opcode_id() as u8])?;
             write_u32(w, suffix.0)
         }
@@ -586,28 +607,59 @@ pub fn decode_artifact(bytes: &[u8]) -> Result<BytecodeCacheArtifact, BytecodeSe
             5 => BytecodeConstant::String(read_string(&mut cursor)?),
             7 => BytecodeConstant::StaticBytes(read_string(&mut cursor)?),
             8 => {
-                let mut kind = [0]; cursor.read_exact(&mut kind)?;
+                let mut kind = [0];
+                cursor.read_exact(&mut kind)?;
                 let count = read_u32(&mut cursor)? as usize;
-                let width = match kind[0] { 0 | 3 => 1, 1 | 2 | 4 => 8, _ => return Err(BytecodeSerializeError::InvalidTag) };
-                let remaining = cursor.get_ref().len().saturating_sub(cursor.position() as usize);
-                if count > remaining / width { return Err(BytecodeSerializeError::UnexpectedEof); }
+                let width = match kind[0] {
+                    0 | 3 => 1,
+                    1 | 2 | 4 => 8,
+                    _ => return Err(BytecodeSerializeError::InvalidTag),
+                };
+                let remaining = cursor
+                    .get_ref()
+                    .len()
+                    .saturating_sub(cursor.position() as usize);
+                if count > remaining / width {
+                    return Err(BytecodeSerializeError::UnexpectedEof);
+                }
                 let array = match kind[0] {
                     0 => {
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
-                            let mut byte = [0]; cursor.read_exact(&mut byte)?;
-                            match byte[0] { 0 => v.push(false), 1 => v.push(true), _ => return Err(BytecodeSerializeError::InvalidTag) }
+                            let mut byte = [0];
+                            cursor.read_exact(&mut byte)?;
+                            match byte[0] {
+                                0 => v.push(false),
+                                1 => v.push(true),
+                                _ => return Err(BytecodeSerializeError::InvalidTag),
+                            }
                         }
                         BytecodeStaticArray::Bool(v)
                     }
-                    1 => BytecodeStaticArray::Int64((0..count).map(|_| read_i64(&mut cursor)).collect::<io::Result<Vec<_>>>()?),
-                    2 => BytecodeStaticArray::UInt64((0..count).map(|_| read_u64(&mut cursor)).collect::<io::Result<Vec<_>>>()?),
-                    3 => { let mut v = vec![0; count]; cursor.read_exact(&mut v)?; BytecodeStaticArray::UInt8(v) }
-                    4 => BytecodeStaticArray::Float64((0..count).map(|_| read_u64(&mut cursor).map(f64::from_bits)).collect::<io::Result<Vec<_>>>()?),
+                    1 => BytecodeStaticArray::Int64(
+                        (0..count)
+                            .map(|_| read_i64(&mut cursor))
+                            .collect::<io::Result<Vec<_>>>()?,
+                    ),
+                    2 => BytecodeStaticArray::UInt64(
+                        (0..count)
+                            .map(|_| read_u64(&mut cursor))
+                            .collect::<io::Result<Vec<_>>>()?,
+                    ),
+                    3 => {
+                        let mut v = vec![0; count];
+                        cursor.read_exact(&mut v)?;
+                        BytecodeStaticArray::UInt8(v)
+                    }
+                    4 => BytecodeStaticArray::Float64(
+                        (0..count)
+                            .map(|_| read_u64(&mut cursor).map(f64::from_bits))
+                            .collect::<io::Result<Vec<_>>>()?,
+                    ),
                     _ => return Err(BytecodeSerializeError::InvalidTag),
                 };
                 BytecodeConstant::StaticArray(array)
-            },
+            }
             6 => {
                 let count = read_u32(&mut cursor)?;
                 let mut fs = Vec::with_capacity(count as usize);
@@ -951,7 +1003,11 @@ fn read_instr(r: &mut impl Read) -> Result<BytecodeInstr, BytecodeSerializeError
             ConstId(read_u32(r)?),
         )),
         66 => Ok(BytecodeInstr::ProjectReadIndexArray(ConstId(read_u32(r)?))),
-        70 => Ok(BytecodeInstr::BorrowReadFieldBytes(LocalId(read_u32(r)?), ConstId(read_u32(r)?), ConstId(read_u32(r)?))),
+        70 => Ok(BytecodeInstr::BorrowReadFieldBytes(
+            LocalId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+            ConstId(read_u32(r)?),
+        )),
         71 => Ok(BytecodeInstr::ProjectReadIndexBytes(ConstId(read_u32(r)?))),
         67 => Ok(BytecodeInstr::BorrowProjectedSliceMut(LocalId(read_u32(
             r,

@@ -34,12 +34,10 @@ fn normalize_hir(val: Value) -> NormalizedValue {
                 .collect();
             NormalizedValue::Array(inner)
         }
-        Value::Slice(s) => {
-            match s.to_vec() {
-                Some(values) => NormalizedValue::Array(values.into_iter().map(normalize_hir).collect()),
-                None => NormalizedValue::Unsupported("expired_hir_slice".into()),
-            }
-        }
+        Value::Slice(s) => match s.to_vec() {
+            Some(values) => NormalizedValue::Array(values.into_iter().map(normalize_hir).collect()),
+            None => NormalizedValue::Unsupported("expired_hir_slice".into()),
+        },
         Value::Tuple(elements) => {
             let inner = elements.into_iter().map(normalize_hir).collect();
             NormalizedValue::Tuple(inner)
@@ -1467,7 +1465,8 @@ fn vm_parity_a4_1a2_owned_struct_view() {
 
 #[test]
 fn a4_1df_scalar_iterator_value_copies_and_exhaustion() {
-    assert_differential(r#"
+    assert_differential(
+        r#"
         fn main() -> (String?, String?, String?, String?, String?) {
             var it = "Aé🔥".iter()
             var copy = it
@@ -1477,23 +1476,27 @@ fn a4_1df_scalar_iterator_value_copies_and_exhaustion() {
             let done = it.next()
             return (a, b, c, done, copy.next())
         }
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn a4_1df_scalar_iteration_empty_and_combining() {
-    assert_differential(r#"
+    assert_differential(
+        r#"
         fn main() -> (Array(String), Array(String)) {
             let xs = for ch in "é🔥" { ch }
             let empty = for ch in "" { ch }
             return (xs, empty)
         }
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn a4_1df_local_borrowed_slice_iterator_copies_and_exhaustion() {
-    assert_differential(r#"
+    assert_differential(
+        r#"
         fn main() -> (Int?, Int?, Int?, Int?, Int?) {
             let data = [1, 2, 3]
             let view = data[0..3]
@@ -1505,12 +1508,14 @@ fn a4_1df_local_borrowed_slice_iterator_copies_and_exhaustion() {
             let done = it.next()
             return (a, b, c, done, copy.next())
         }
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn a4_1df_local_byte_iterator_copies_and_exhaustion() {
-    assert_differential(r#"
+    assert_differential(
+        r#"
         fn main() -> (UInt8?, UInt8?, UInt8?, UInt8?) {
             let text = "é"
             let bytes = text.bytes()
@@ -1521,7 +1526,8 @@ fn a4_1df_local_byte_iterator_copies_and_exhaustion() {
             let done = it.next()
             return (a, b, done, copy.next())
         }
-    "#);
+    "#,
+    );
 }
 
 #[test]
@@ -1580,7 +1586,10 @@ fn a4_1df_abi_by_value_cursor_is_independent() {
     "#;
     assert_differential(source);
     let some = |n| VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(n)]);
-    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Tuple(vec![some(10), some(10), some(20), some(20)]));
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::Tuple(vec![some(10), some(10), some(20), some(20)])
+    );
 }
 
 #[test]
@@ -1602,7 +1611,10 @@ fn a4_1df_abi_inout_cursor_preserves_independent_copy() {
     assert_differential(source);
     let some = |n| VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(n)]);
     let none = VmValue::Enum("Option".into(), "None".into(), vec![]);
-    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Tuple(vec![some(10), some(20), none, some(10)]));
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::Tuple(vec![some(10), some(20), none, some(10)])
+    );
 }
 
 #[test]
@@ -1641,7 +1653,10 @@ fn a4_1df_abi_owner_replacement_after_last_call() {
         }
     "#;
     assert_differential(source);
-    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(7)]));
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(7)])
+    );
 }
 
 #[test]
@@ -1663,7 +1678,10 @@ fn a4_1df_abi_transitive_value_forwarding() {
     "#;
     assert_differential(source);
     let some = |n| VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(n)]);
-    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Tuple(vec![some(10), some(10), some(20)]));
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::Tuple(vec![some(10), some(10), some(20)])
+    );
 }
 
 #[test]
@@ -1685,9 +1703,11 @@ fn a4_1df_abi_transitive_exclusive_cursor_forwarding() {
     assert_differential(source);
     let some = |n| VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(n)]);
     let none = VmValue::Enum("Option".into(), "None".into(), vec![]);
-    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Tuple(vec![some(10), some(20), none, some(10)]));
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::Tuple(vec![some(10), some(20), none, some(10)])
+    );
 }
-
 
 #[test]
 fn a4_1df_abi_transitive_forwarding_keeps_concrete_specializations() {
@@ -1707,10 +1727,15 @@ fn a4_1df_abi_transitive_forwarding_keeps_concrete_specializations() {
     "#;
     assert_differential(source);
     let some = |value| VmValue::Enum("Option".into(), "Some".into(), vec![value]);
-    assert_eq!(run_source_vm(source, &[]).unwrap(), VmValue::Tuple(vec![
-        some(VmValue::UInt8(0xc3)), some(VmValue::String("alpha".into())),
-        some(VmValue::UInt8(0xa9)), some(VmValue::String("beta".into())),
-    ]));
+    assert_eq!(
+        run_source_vm(source, &[]).unwrap(),
+        VmValue::Tuple(vec![
+            some(VmValue::UInt8(0xc3)),
+            some(VmValue::String("alpha".into())),
+            some(VmValue::UInt8(0xa9)),
+            some(VmValue::String("beta".into())),
+        ])
+    );
 }
 
 fn borrowed_forward_edge_mut<'a>(
@@ -1718,10 +1743,14 @@ fn borrowed_forward_edge_mut<'a>(
     name: &str,
 ) -> &'a mut tempra_hir::HirCall {
     use tempra_hir::{HirExpression, HirItem, HirStatement};
-    let function = hir.items.iter_mut().find_map(|item| match item {
-        HirItem::Function(function) if function.name == name => Some(function),
-        _ => None,
-    }).expect("wrapper exists");
+    let function = hir
+        .items
+        .iter_mut()
+        .find_map(|item| match item {
+            HirItem::Function(function) if function.name == name => Some(function),
+            _ => None,
+        })
+        .expect("wrapper exists");
     let [statement] = function.body.as_mut().unwrap().statements.as_mut_slice() else {
         panic!("expected a single forwarding statement");
     };
@@ -1755,18 +1784,32 @@ fn a4_1df_abi_hir_requires_complete_checked_forwarding_chain() {
     tempra_typeck::check_file(&mut hir).unwrap();
     let expected = Value::Option(OptionValue::Some(Box::new(Value::Int64(17))));
     assert_eq!(tempra_interpreter::run(&hir).unwrap(), expected);
-    assert_eq!(borrowed_forward_edge_mut(&mut hir, "outer").borrowed_iterator_forward_target.as_deref(), Some("middle"));
-    assert_eq!(borrowed_forward_edge_mut(&mut hir, "middle").borrowed_iterator_forward_target.as_deref(), Some("observe"));
+    assert_eq!(
+        borrowed_forward_edge_mut(&mut hir, "outer")
+            .borrowed_iterator_forward_target
+            .as_deref(),
+        Some("middle")
+    );
+    assert_eq!(
+        borrowed_forward_edge_mut(&mut hir, "middle")
+            .borrowed_iterator_forward_target
+            .as_deref(),
+        Some("observe")
+    );
     for corruption in 0..5 {
         let mut malformed = tempra_hir::HirFile {
             items: hir.items.clone(),
             top_level_statements: hir.top_level_statements.clone(),
         };
         if corruption == 4 {
-            let middle = malformed.items.iter_mut().find_map(|item| match item {
-                HirItem::Function(function) if function.name == "middle" => Some(function),
-                _ => None,
-            }).unwrap();
+            let middle = malformed
+                .items
+                .iter_mut()
+                .find_map(|item| match item {
+                    HirItem::Function(function) if function.name == "middle" => Some(function),
+                    _ => None,
+                })
+                .unwrap();
             middle.parameters[1].is_inout = true;
         } else {
             let edge = borrowed_forward_edge_mut(&mut malformed, "middle");
@@ -1777,15 +1820,17 @@ fn a4_1df_abi_hir_requires_complete_checked_forwarding_chain() {
                     // A matching textual name and forged target still cannot
                     // authorize a missing declaration or a cycle.
                     let target = if corruption == 2 { "missing" } else { "outer" };
-                    edge.callee = Box::new(HirExpression::Name(edge.span, target.into()));
+                    *edge.callee = HirExpression::Name(edge.span, target.into());
                     edge.borrowed_iterator_forward_target = Some(target.into());
                 }
                 _ => unreachable!(),
             }
         }
-        assert!(matches!(tempra_interpreter::run(&malformed),
+        assert!(
+            matches!(tempra_interpreter::run(&malformed),
             Err(RuntimeError::Message(message)) if message == "invalid borrowed iterator call contract"),
-            "corruption {corruption} must fail closed");
+            "corruption {corruption} must fail closed"
+        );
     }
     // Running corrupted clones cannot affect the original checked declaration.
     assert_eq!(tempra_interpreter::run(&hir).unwrap(), expected);
@@ -1794,33 +1839,69 @@ fn a4_1df_abi_hir_requires_complete_checked_forwarding_chain() {
 #[test]
 fn a4_1df_abi_hir_forwarding_is_module_qualified() {
     use std::collections::HashMap;
-    use tempra_interpreter::{interpreter::{Interpreter, InterpreterModule}, RuntimeError};
+    use tempra_interpreter::{
+        interpreter::{Interpreter, InterpreterModule},
+        RuntimeError,
+    };
     use tempra_typeck::{check_modules, ModuleToCheck};
-    let mut entry = tempra_hir::lower_file(BORROWED_FORWARD_FIXTURE,
-        &tempra_parser::parse_source(BORROWED_FORWARD_FIXTURE).unwrap());
+    let mut entry = tempra_hir::lower_file(
+        BORROWED_FORWARD_FIXTURE,
+        &tempra_parser::parse_source(BORROWED_FORWARD_FIXTURE).unwrap(),
+    );
     let other_source = r#"
         fn observe(type T: Iterator, item: T) -> T.Item? {
             var copy = item
             copy.next()
         }
     "#;
-    let mut other = tempra_hir::lower_file(other_source, &tempra_parser::parse_source(other_source).unwrap());
+    let mut other = tempra_hir::lower_file(
+        other_source,
+        &tempra_parser::parse_source(other_source).unwrap(),
+    );
     let imports = HashMap::new();
-    check_modules(&mut [
-        ModuleToCheck { name: "entry".into(), imports: imports.clone(), file: &mut entry },
-        ModuleToCheck { name: "other".into(), imports: imports.clone(), file: &mut other },
-    ], false).unwrap();
+    check_modules(
+        &mut [
+            ModuleToCheck {
+                name: "entry".into(),
+                imports: imports.clone(),
+                file: &mut entry,
+            },
+            ModuleToCheck {
+                name: "other".into(),
+                imports: imports.clone(),
+                file: &mut other,
+            },
+        ],
+        false,
+    )
+    .unwrap();
     let run = |entry: &tempra_hir::HirFile| {
         let mut interpreter = Interpreter::new_for_modules([
-            InterpreterModule { name: "entry", imports: &imports, file: entry },
-            InterpreterModule { name: "other", imports: &imports, file: &other },
+            InterpreterModule {
+                name: "entry",
+                imports: &imports,
+                file: entry,
+            },
+            InterpreterModule {
+                name: "other",
+                imports: &imports,
+                file: &other,
+            },
         ]);
         assert!(interpreter.select_module("entry"));
         interpreter.run_main()
     };
-    assert_eq!(run(&entry).unwrap(), Value::Option(OptionValue::Some(Box::new(Value::Int64(17)))));
+    assert_eq!(
+        run(&entry).unwrap(),
+        Value::Option(OptionValue::Some(Box::new(Value::Int64(17))))
+    );
     let edge = borrowed_forward_edge_mut(&mut entry, "middle");
-    assert_eq!(edge.borrowed_iterator_forward_target.as_deref(), Some("entry.observe"));
+    assert_eq!(
+        edge.borrowed_iterator_forward_target.as_deref(),
+        Some("entry.observe")
+    );
     edge.borrowed_iterator_forward_target = Some("other.observe".into());
-    assert!(matches!(run(&entry), Err(RuntimeError::Message(message)) if message == "invalid borrowed iterator call contract"));
+    assert!(
+        matches!(run(&entry), Err(RuntimeError::Message(message)) if message == "invalid borrowed iterator call contract")
+    );
 }

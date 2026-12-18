@@ -2033,26 +2033,34 @@ fn a4_1df_byte_view_cannot_escape_a_lexical_owner() {
 #[test]
 fn a4_1df_projected_byte_view_liveness() {
     let prelude = r#"struct Record { text: String }"#;
-    rejected(&format!(r#"{prelude}
+    rejected(
+        &format!(
+            r#"{prelude}
         fn main() -> UInt8 {{
             var root = [Record {{ text: "A" }}]
             let view = root[0].text.bytes()
             root = [Record {{ text: "B" }}]
             return view[0]
-        }}"#), "borrow conflict");
-    accepted(&format!(r#"{prelude}
+        }}"#
+        ),
+        "borrow conflict",
+    );
+    accepted(&format!(
+        r#"{prelude}
         fn main() -> UInt8 {{
             var root = [Record {{ text: "A" }}]
             let view = root[0].text.bytes()
             let first = view[0]
             root = [Record {{ text: "B" }}]
             return first
-        }}"#));
+        }}"#
+    ));
 }
 
 #[test]
 fn a4_1df_borrowed_iterator_copy_retains_owner_liveness() {
-    rejected(r#"
+    rejected(
+        r#"
         fn main() -> Int? {
             var data = [1, 2]
             let view = data[0..2]
@@ -2061,8 +2069,11 @@ fn a4_1df_borrowed_iterator_copy_retains_owner_liveness() {
             data = [3, 4]
             return copy.next()
         }
-    "#, "borrow conflict");
-    accepted(r#"
+    "#,
+        "borrow conflict",
+    );
+    accepted(
+        r#"
         fn main() -> Int? {
             var data = [1, 2]
             let view = data[0..2]
@@ -2071,12 +2082,14 @@ fn a4_1df_borrowed_iterator_copy_retains_owner_liveness() {
             data = [3, 4]
             return first
         }
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn a4_1df_iterator_rebinding_requires_same_certified_owner() {
-    accepted(r#"
+    accepted(
+        r#"
         fn main() -> Int? {
             let data = [1, 2, 3]
             let view = data[0..3]
@@ -2087,8 +2100,10 @@ fn a4_1df_iterator_rebinding_requires_same_certified_owner() {
             it = it
             return it.next()
         }
-    "#);
-    rejected(r#"
+    "#,
+    );
+    rejected(
+        r#"
         fn main() -> Int? {
             let data = [1, 2]
             let other = [3, 4]
@@ -2096,8 +2111,11 @@ fn a4_1df_iterator_rebinding_requires_same_certified_owner() {
             it = other[0..2].iter()
             return it.next()
         }
-    "#, "borrow provenance");
-    rejected(r#"
+    "#,
+        "borrow provenance",
+    );
+    rejected(
+        r#"
         fn main() -> Int? {
             var data = [1, 2]
             let view = data[0..2]
@@ -2107,12 +2125,15 @@ fn a4_1df_iterator_rebinding_requires_same_certified_owner() {
             data = [3, 4]
             return it.next()
         }
-    "#, "borrow conflict");
+    "#,
+        "borrow conflict",
+    );
 }
 
 #[test]
 fn a4_1df_abi_observer_retains_owner_until_call() {
-    rejected(r#"
+    rejected(
+        r#"
         fn observe(type T: Iterator, it: T) -> T.Item? {
             var copy = it
             copy.next()
@@ -2123,12 +2144,15 @@ fn a4_1df_abi_observer_retains_owner_until_call() {
             data = [3, 4]
             return observe(it)
         }
-    "#, "borrow conflict");
+    "#,
+        "borrow conflict",
+    );
 }
 
 #[test]
 fn a4_1df_abi_inout_cursor_requires_mutability() {
-    rejected(r#"
+    rejected(
+        r#"
         fn advance(type T: Iterator, inout it: T) -> T.Item? {
             it.next()
         }
@@ -2137,24 +2161,30 @@ fn a4_1df_abi_inout_cursor_requires_mutability() {
             let it = data[0..2].iter()
             return advance(inout it)
         }
-    "#, "requires a live mutable var");
+    "#,
+        "requires a live mutable var",
+    );
 }
 
 #[test]
 fn a4_1df_abi_unproved_generic_observer_rejects_borrowed_argument() {
-    rejected(r#"
+    rejected(
+        r#"
         fn discard(type T: Iterator, it: T) {}
         fn main() {
             let data = [1, 2]
             let it = data[0..2].iter()
             discard(it)
         }
-    "#, "borrow escape");
+    "#,
+        "borrow escape",
+    );
 }
 
 #[test]
 fn a4_1df_abi_unproved_exclusive_body_cannot_receive_iterator() {
-    rejected(r#"
+    rejected(
+        r#"
         fn observe(type T: Iterator, inout it: T) -> T.Item? {
             var copy = it
             copy.next()
@@ -2164,37 +2194,49 @@ fn a4_1df_abi_unproved_exclusive_body_cannot_receive_iterator() {
             var it = data[0..2].iter()
             return observe(inout it)
         }
-    "#, "verified transfer contract");
+    "#,
+        "verified transfer contract",
+    );
 }
 
 #[test]
 fn a4_1df_static_proof_no_implicit_literal_promotion() {
-    rejected(r#"
+    rejected(
+        r#"
         fn invalid() -> Slice(UInt8) {
             return "ABC".bytes()
         }
-    "#, "borrow escape");
+    "#,
+        "borrow escape",
+    );
 }
 
 #[test]
 fn a4_1df_static_proof_no_implicit_let_or_comptime_promotion() {
-    rejected(r#"
+    rejected(
+        r#"
         fn invalid() -> Slice(UInt8) {
             let text = "ABC"
             return text.bytes()
         }
-    "#, "borrow escape");
-    rejected(r#"
+    "#,
+        "borrow escape",
+    );
+    rejected(
+        r#"
         fn invalid() -> Slice(UInt8) {
             let text = comptime "ABC"
             return text.bytes()
         }
-    "#, "borrow escape");
+    "#,
+        "borrow escape",
+    );
 }
 
 #[test]
 fn a4_1df_abi_transitive_forwarding_retains_owner() {
-    rejected(r#"
+    rejected(
+        r#"
         fn outer(type T: Iterator, it: T) -> T.Item? { observe(it) }
         fn observe(type T: Iterator, it: T) -> T.Item? {
             var copy = it
@@ -2206,12 +2248,15 @@ fn a4_1df_abi_transitive_forwarding_retains_owner() {
             data = [3, 4]
             return outer(it)
         }
-    "#, "borrow conflict");
+    "#,
+        "borrow conflict",
+    );
 }
 
 #[test]
 fn a4_1df_abi_recursive_forwarding_is_not_certified() {
-    rejected(r#"
+    rejected(
+        r#"
         fn outer(type T: Iterator, it: T) -> T.Item? { inner(it) }
         fn inner(type T: Iterator, it: T) -> T.Item? { outer(it) }
         fn main() -> Int? {
@@ -2219,15 +2264,20 @@ fn a4_1df_abi_recursive_forwarding_is_not_certified() {
             let it = data[0..2].iter()
             return outer(it)
         }
-    "#, "borrow escape");
+    "#,
+        "borrow escape",
+    );
 }
 
 #[test]
 fn a4_1df_static_array_has_no_implicit_source_promotion() {
-    rejected(r#"
+    rejected(
+        r#"
         fn invalid() -> Slice(Int) {
             let data = [1, 2]
             return data[0..2]
         }
-    "#, "borrow escape");
+    "#,
+        "borrow escape",
+    );
 }

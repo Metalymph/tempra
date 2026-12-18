@@ -82,7 +82,10 @@ pub enum BytecodeReturnProvenance {
 
 impl BytecodeReturnProvenance {
     pub fn borrowed_parameter(self) -> Option<u32> {
-        match self { Self::Borrowed(index) => Some(index), _ => None }
+        match self {
+            Self::Borrowed(index) => Some(index),
+            _ => None,
+        }
     }
 }
 

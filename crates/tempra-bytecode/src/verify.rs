@@ -1,7 +1,8 @@
 use crate::bytecode::BytecodeModule;
 use crate::constant::ConstId;
 use crate::function::{
-    BytecodeFunction, BytecodeReturnProvenance, BytecodeSignature, BytecodeType, FunctionId, LocalId, SignatureId,
+    BytecodeFunction, BytecodeReturnProvenance, BytecodeSignature, BytecodeType, FunctionId,
+    LocalId, SignatureId,
 };
 use crate::opcode::{stack_effect, BytecodeInstr};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -163,24 +164,38 @@ pub fn verify_function_direct(
     verify_read_return_layout(func)?;
     for instr in &func.code {
         if let BytecodeInstr::ConstStaticBytes(id) = *instr {
-            if !matches!(module.constants.get(id.0 as usize), Some(crate::constant::BytecodeConstant::StaticBytes(_))) {
+            if !matches!(
+                module.constants.get(id.0 as usize),
+                Some(crate::constant::BytecodeConstant::StaticBytes(_))
+            ) {
                 return Err(BytecodeVerifyError::InvalidConstId(id));
             }
         }
         if let BytecodeInstr::ConstStaticArray(id) = *instr {
-            if !matches!(module.constants.get(id.0 as usize), Some(crate::constant::BytecodeConstant::StaticArray(_))) {
+            if !matches!(
+                module.constants.get(id.0 as usize),
+                Some(crate::constant::BytecodeConstant::StaticArray(_))
+            ) {
                 return Err(BytecodeVerifyError::InvalidConstId(id));
             }
         }
         if matches!(instr, BytecodeInstr::Bytes) {
-            return Err(BytecodeVerifyError::Unsupported("legacy owning Bytes is not permitted; use BorrowReadBytes".into()));
+            return Err(BytecodeVerifyError::Unsupported(
+                "legacy owning Bytes is not permitted; use BorrowReadBytes".into(),
+            ));
         }
-        if let BytecodeInstr::ProjectReadIndexArray(suffix) | BytecodeInstr::ProjectReadIndexBytes(suffix) = *instr {
+        if let BytecodeInstr::ProjectReadIndexArray(suffix)
+        | BytecodeInstr::ProjectReadIndexBytes(suffix) = *instr
+        {
             if module
                 .constants
                 .get(suffix.0 as usize)
                 .and_then(|c| {
-                    crate::owned_layout::indexed_read_projection_suffix(c, &module.owned_struct_layouts, matches!(instr, BytecodeInstr::ProjectReadIndexBytes(..)))
+                    crate::owned_layout::indexed_read_projection_suffix(
+                        c,
+                        &module.owned_struct_layouts,
+                        matches!(instr, BytecodeInstr::ProjectReadIndexBytes(..)),
+                    )
                 })
                 .is_none()
             {
@@ -189,7 +204,9 @@ pub fn verify_function_direct(
                 ));
             }
         }
-        if let BytecodeInstr::BorrowReadFieldArray(local, owner, field) | BytecodeInstr::BorrowReadFieldBytes(local, owner, field) = *instr {
+        if let BytecodeInstr::BorrowReadFieldArray(local, owner, field)
+        | BytecodeInstr::BorrowReadFieldBytes(local, owner, field) = *instr
+        {
             let bytes = matches!(instr, BytecodeInstr::BorrowReadFieldBytes(..));
             let string = |id: ConstId| match module.constants.get(id.0 as usize) {
                 Some(crate::constant::BytecodeConstant::String(value)) => Ok(value.as_str()),
@@ -203,11 +220,16 @@ pub fn verify_function_direct(
             if func.locals.get(local.0 as usize) != Some(&BytecodeType::Any)
                 || (local.0 as usize) < func.params.len()
                 || !matches!(
-                    (bytes, path.and_then(|path| crate::owned_layout::projected_field_shape(
-                        &module.owned_struct_layouts, owner, path,
-                    ))),
+                    (
+                        bytes,
+                        path.and_then(|path| crate::owned_layout::projected_field_shape(
+                            &module.owned_struct_layouts,
+                            owner,
+                            path,
+                        ))
+                    ),
                     (false, Some(crate::owned_layout::OwnedReadShape::Array(_)))
-                    | (true, Some(crate::owned_layout::OwnedReadShape::String))
+                        | (true, Some(crate::owned_layout::OwnedReadShape::String))
                 )
             {
                 return Err(BytecodeVerifyError::Unsupported(
@@ -293,7 +315,9 @@ pub fn verify_function_direct(
 
             // Perform instruction-specific checks and update stack types
             match *instr {
-                BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => state.stack.push(BytecodeType::ReadSlice),
+                BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => {
+                    state.stack.push(BytecodeType::ReadSlice)
+                }
                 BytecodeInstr::ConstUnit => state.stack.push(BytecodeType::Unit),
                 BytecodeInstr::ConstBool(_) => state.stack.push(BytecodeType::Bool),
                 BytecodeInstr::ConstI64(id)
@@ -842,7 +866,8 @@ pub fn verify_function_direct(
                     state.pop_ty()?; // pop object
                     state.stack.push(BytecodeType::Any);
                 }
-                BytecodeInstr::ProjectReadIndexArray(_) | BytecodeInstr::ProjectReadIndexBytes(_) => {
+                BytecodeInstr::ProjectReadIndexArray(_)
+                | BytecodeInstr::ProjectReadIndexBytes(_) => {
                     let found = state.pop_ty()?;
                     if !matches!(found, BytecodeType::Int64 | BytecodeType::Any) {
                         return Err(BytecodeVerifyError::StackTypeMismatch {
@@ -1125,12 +1150,20 @@ fn may_produce_static_storage(module: &BytecodeModule, target: FunctionId) -> bo
     let mut pending = vec![target];
     let mut visited = HashSet::new();
     while let Some(id) = pending.pop() {
-        if !visited.insert(id) { continue; }
-        let Some(function) = module.functions.get(id.0 as usize) else { continue; };
-        if function.return_provenance == BytecodeReturnProvenance::Static { return true; }
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(function) = module.functions.get(id.0 as usize) else {
+            continue;
+        };
+        if function.return_provenance == BytecodeReturnProvenance::Static {
+            return true;
+        }
         for instr in &function.code {
             match instr {
-                BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => return true,
+                BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => {
+                    return true
+                }
                 BytecodeInstr::Call(callee, _) => pending.push(*callee),
                 _ => {}
             }
@@ -1146,7 +1179,8 @@ fn verify_frame_read_loans(
     let returns_read = |target: &BytecodeFunction| target.ret == BytecodeType::ReadSlice;
     if !func.params.contains(&BytecodeType::ReadSlice)
         && !func.code.iter().any(|instr| match instr {
-            BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_)
+            BytecodeInstr::ConstStaticBytes(_)
+            | BytecodeInstr::ConstStaticArray(_)
             | BytecodeInstr::Slice
             | BytecodeInstr::ReadInoutSlice(_)
             | BytecodeInstr::BorrowReadArray(_)
@@ -1288,7 +1322,11 @@ fn verify_frame_read_loans(
                 result.exclusive.insert(source_of(id));
             }
             BytecodeInstr::BorrowProjectedSliceMut(id) => {
-                if args[0].may_be_immutable_terminal { return Err(BytecodeVerifyError::Unsupported("cannot promote immutable byte view or static storage".into())); }
+                if args[0].may_be_immutable_terminal {
+                    return Err(BytecodeVerifyError::Unsupported(
+                        "cannot promote immutable byte view or static storage".into(),
+                    ));
+                }
                 if args[0].may_have_element_contract {
                     return Err(BytecodeVerifyError::Unsupported(
                         "cannot promote a downgraded exclusive slice descriptor".into(),
@@ -1337,7 +1375,10 @@ fn verify_frame_read_loans(
                     return Err(conflict());
                 }
                 result.read.insert(owner);
-                result.may_be_immutable_terminal = matches!(instr, BytecodeInstr::BorrowReadBytes(..) | BytecodeInstr::BorrowReadFieldBytes(..));
+                result.may_be_immutable_terminal = matches!(
+                    instr,
+                    BytecodeInstr::BorrowReadBytes(..) | BytecodeInstr::BorrowReadFieldBytes(..)
+                );
             }
             BytecodeInstr::MakeClosureInout(_, _) => {
                 for arg in &args {
@@ -1355,7 +1396,11 @@ fn verify_frame_read_loans(
             }
             BytecodeInstr::ProjectReadIndexArray(_) | BytecodeInstr::ProjectReadIndexBytes(_) => {
                 let parent = &args[0];
-                if parent.may_be_immutable_terminal { return Err(BytecodeVerifyError::Unsupported("cannot reproject immutable byte view or static storage".into())); }
+                if parent.may_be_immutable_terminal {
+                    return Err(BytecodeVerifyError::Unsupported(
+                        "cannot reproject immutable byte view or static storage".into(),
+                    ));
+                }
                 if parent.may_have_element_contract {
                     return Err(BytecodeVerifyError::Unsupported(
                         "cannot project a downgraded exclusive slice descriptor".into(),
@@ -1370,13 +1415,19 @@ fn verify_frame_read_loans(
                     return Err(unsupported());
                 }
                 result.read = parent.read.clone();
-                result.may_be_immutable_terminal = matches!(instr, BytecodeInstr::ProjectReadIndexBytes(..));
+                result.may_be_immutable_terminal =
+                    matches!(instr, BytecodeInstr::ProjectReadIndexBytes(..));
             }
             BytecodeInstr::Slice => {
                 if args[0].read.is_empty() || !args[0].exclusive.is_empty() {
-                    return Err(BytecodeVerifyError::Unsupported("Slice requires certified read provenance".into()));
+                    return Err(BytecodeVerifyError::Unsupported(
+                        "Slice requires certified read provenance".into(),
+                    ));
                 }
-                if args[1..].iter().any(|arg| !arg.read.is_empty() || !arg.exclusive.is_empty()) {
+                if args[1..]
+                    .iter()
+                    .any(|arg| !arg.read.is_empty() || !arg.exclusive.is_empty())
+                {
                     return Err(unsupported());
                 }
                 result.read = args[0].read.clone();
@@ -1406,7 +1457,9 @@ fn verify_frame_read_loans(
                     result.may_have_element_contract = source.may_have_element_contract
                         || target.params.get(index as usize) == Some(&BytecodeType::ExclusiveSlice);
                 }
-                if target.ret == BytecodeType::ReadSlice && may_produce_static_storage(module, target_id) {
+                if target.ret == BytecodeType::ReadSlice
+                    && may_produce_static_storage(module, target_id)
+                {
                     result.read.insert(FrameReadSource::Static);
                     result.may_be_immutable_terminal = true;
                 }
@@ -1487,7 +1540,9 @@ fn read_return_error() -> BytecodeVerifyError {
 fn verify_read_return_layout(func: &BytecodeFunction) -> Result<(), BytecodeVerifyError> {
     match (func.ret, func.return_provenance) {
         (BytecodeType::ReadSlice, BytecodeReturnProvenance::Static) => {
-            if func.is_extern || func.code.is_empty() { return Err(read_return_error()); }
+            if func.is_extern || func.code.is_empty() {
+                return Err(read_return_error());
+            }
         }
         (BytecodeType::ReadSlice, BytecodeReturnProvenance::Borrowed(index)) => {
             let index = index as usize;
@@ -1504,7 +1559,10 @@ fn verify_read_return_layout(func: &BytecodeFunction) -> Result<(), BytecodeVeri
                 return Err(read_return_error());
             }
         }
-        (BytecodeType::ReadSlice, BytecodeReturnProvenance::Owned) | (_, BytecodeReturnProvenance::Borrowed(_) | BytecodeReturnProvenance::Static) => return Err(read_return_error()),
+        (BytecodeType::ReadSlice, BytecodeReturnProvenance::Owned)
+        | (_, BytecodeReturnProvenance::Borrowed(_) | BytecodeReturnProvenance::Static) => {
+            return Err(read_return_error())
+        }
         _ => {}
     }
     Ok(())
@@ -1517,7 +1575,9 @@ fn verify_read_return_provenance(
     module: &BytecodeModule,
     func: &BytecodeFunction,
 ) -> Result<(), BytecodeVerifyError> {
-    if func.return_provenance == BytecodeReturnProvenance::Owned { return Ok(()); }
+    if func.return_provenance == BytecodeReturnProvenance::Owned {
+        return Ok(());
+    }
     let parameter = func.return_provenance.borrowed_parameter();
     // The ordinary verifier has already checked all reachable stack effects,
     // argument counts, local IDs and jump targets before this pass runs.
@@ -1540,7 +1600,9 @@ fn verify_read_return_provenance(
         stack: vec![],
         locals: vec![false; func.locals.len()],
     };
-    if let Some(parameter) = parameter { initial.locals[parameter as usize] = !exposed.contains(&LocalId(parameter)); }
+    if let Some(parameter) = parameter {
+        initial.locals[parameter as usize] = !exposed.contains(&LocalId(parameter));
+    }
     let mut states = HashMap::from([(0usize, initial)]);
     let mut pending = VecDeque::from([0usize]);
     while let Some(pc) = pending.pop_front() {
@@ -1560,7 +1622,9 @@ fn verify_read_return_provenance(
                 state.locals[id.0 as usize] = args[0] && !exposed.contains(&id);
             }
             BytecodeInstr::Dup => state.stack.extend([args[0], args[0]]),
-            BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => state.stack.push(true),
+            BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => {
+                state.stack.push(true)
+            }
             BytecodeInstr::Slice => state.stack.push(args[0]),
             BytecodeInstr::ReadInoutSlice(id) | BytecodeInstr::BorrowSliceMut(id) => {
                 state.stack.push(
@@ -1570,22 +1634,26 @@ fn verify_read_return_provenance(
             }
             BytecodeInstr::Call(target, _) if effect.pushes == 1 => {
                 let target = &module.functions[target.0 as usize];
-                let origin = target.return_provenance.borrowed_parameter().filter(|index| {
-                    target.ret == BytecodeType::ReadSlice
-                        && matches!(
-                            target.params.get(*index as usize),
-                            Some(BytecodeType::ReadSlice | BytecodeType::ExclusiveSlice)
-                        )
-                });
+                let origin = target
+                    .return_provenance
+                    .borrowed_parameter()
+                    .filter(|index| {
+                        target.ret == BytecodeType::ReadSlice
+                            && matches!(
+                                target.params.get(*index as usize),
+                                Some(BytecodeType::ReadSlice | BytecodeType::ExclusiveSlice)
+                            )
+                    });
                 state.stack.push(
-                    target.return_provenance == BytecodeReturnProvenance::Static || origin
-                        .and_then(|index| args.get(index as usize))
-                        .copied()
-                        .unwrap_or(false),
+                    target.return_provenance == BytecodeReturnProvenance::Static
+                        || origin
+                            .and_then(|index| args.get(index as usize))
+                            .copied()
+                            .unwrap_or(false),
                 );
             }
             BytecodeInstr::Return => {
-                if args.as_slice() != &[true] {
+                if args.as_slice() != [true] {
                     return Err(read_return_error());
                 }
             }
@@ -2052,25 +2120,27 @@ fn verify_exclusive_slice_layout(
     if func.ret == BytecodeType::ExclusiveSlice {
         return Err(slice_error());
     }
-    if func.params.contains(&BytecodeType::ExclusiveSlice) {
-        if func.is_extern
+    if func.params.contains(&BytecodeType::ExclusiveSlice)
+        && (func.is_extern
             || func.code.is_empty()
             || (func.ret != BytecodeType::Unit
                 && !is_scalar(&func.ret)
                 && !matches!(func.ret, BytecodeType::String | BytecodeType::Any)
                 && !(func.ret == BytecodeType::ReadSlice
-                    && func.return_provenance.borrowed_parameter().is_some_and(|i| {
-                        func.params.get(i as usize) == Some(&BytecodeType::ExclusiveSlice)
-                    })))
+                    && func
+                        .return_provenance
+                        .borrowed_parameter()
+                        .is_some_and(|i| {
+                            func.params.get(i as usize) == Some(&BytecodeType::ExclusiveSlice)
+                        })))
             || func.params.iter().enumerate().any(|(index, ty)| {
                 *ty != BytecodeType::ExclusiveSlice
                     && !is_scalar(ty)
                     && !(matches!(ty, BytecodeType::String | BytecodeType::Any)
                         && !func.inout_params[index])
-            })
-        {
-            return Err(slice_error());
-        }
+            }))
+    {
+        return Err(slice_error());
     }
     for (index, ty) in func.params.iter().enumerate() {
         if *ty == BytecodeType::ExclusiveSlice
@@ -2108,14 +2178,13 @@ fn verify_exclusive_slice_layout(
             }
             BytecodeInstr::MakeClosure(target, _)
             | BytecodeInstr::MakeClosureRef(target, _)
-            | BytecodeInstr::MakeClosureInout(target, _) => {
+            | BytecodeInstr::MakeClosureInout(target, _)
                 if module
                     .functions
                     .get(target.0 as usize)
-                    .is_some_and(|f| f.params.contains(&BytecodeType::ExclusiveSlice))
-                {
-                    return Err(slice_error());
-                }
+                    .is_some_and(|f| f.params.contains(&BytecodeType::ExclusiveSlice)) =>
+            {
+                return Err(slice_error());
             }
             _ => {}
         }

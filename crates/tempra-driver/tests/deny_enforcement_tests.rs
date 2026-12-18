@@ -425,21 +425,31 @@ fn a4_1a2_struct_view_observation_does_not_allocate_but_copy_may() {
 
 #[test]
 fn a4_1df_direct_string_byte_view_has_no_alloc_effect() {
-    let compilation = compile(
-        "@deny(alloc) fn main(text: String) -> UInt8 { return text.bytes()[0] }",
-    ).unwrap();
+    let compilation =
+        compile("@deny(alloc) fn main(text: String) -> UInt8 { return text.bytes()[0] }").unwrap();
     let main = &compilation.tir().functions[0];
-    let required = compilation.capabilities().summary(main.id).unwrap().required;
+    let required = compilation
+        .capabilities()
+        .summary(main.id)
+        .unwrap()
+        .required;
     assert!(!required.contains(Capability::Alloc));
     assert!(required.contains(Capability::Panic));
-    assert_eq!(tempra_vm::run_function(
-        compilation.bytecode(), "main", vec![tempra_vm::VmValue::String("A".into())]
-    ).unwrap(), tempra_vm::VmValue::UInt8(65));
+    assert_eq!(
+        tempra_vm::run_function(
+            compilation.bytecode(),
+            "main",
+            vec![tempra_vm::VmValue::String("A".into())]
+        )
+        .unwrap(),
+        tempra_vm::VmValue::UInt8(65)
+    );
 }
 
 #[test]
 fn a4_1df_abi_transitive_forwarding_preserves_panic_contract() {
-    let errors = violations(r#"
+    let errors = violations(
+        r#"
         @deny(panic)
         fn outer(type T: Iterator, it: T) -> T.Item? { middle(it) }
         fn middle(type T: Iterator, it: T) -> T.Item? { observe(it) }
@@ -452,6 +462,9 @@ fn a4_1df_abi_transitive_forwarding_preserves_panic_contract() {
             let it = data[0..2].iter()
             return outer(it)
         }
-    "#);
-    assert!(errors.iter().any(|error| error.capability == Capability::Panic));
+    "#,
+    );
+    assert!(errors
+        .iter()
+        .any(|error| error.capability == Capability::Panic));
 }

@@ -149,7 +149,10 @@ fn check_function(ctx: &mut TypeContext, f: &mut HirFunction) {
     }
 
     if ctx.active_iterator_forward_target.take().is_some() {
-        ctx.error("borrowed iterator forwarding target was not resolved to its certified function", f.span);
+        ctx.error(
+            "borrowed iterator forwarding target was not resolved to its certified function",
+            f.span,
+        );
     }
     ctx.scopes.pop_scope();
     ctx.current_return_type = None;
@@ -300,7 +303,8 @@ pub fn register_items(ctx: &mut TypeContext, items: &[HirItem]) {
                 }
                 ctx.borrowed_iterator_observers.remove(&qual_name);
                 if let Some(index) = f.borrowed_iterator_observer() {
-                    ctx.borrowed_iterator_observers.insert(qual_name.clone(), index);
+                    ctx.borrowed_iterator_observers
+                        .insert(qual_name.clone(), index);
                 }
                 ctx.slice_observers.remove(&qual_name);
                 if let Some(candidate) = crate::borrow_summary::slice_observer_candidate(f) {
@@ -503,46 +507,102 @@ pub fn register_items(ctx: &mut TypeContext, items: &[HirItem]) {
     }
 }
 
-
 /// Infer only closed, acyclic, same-module edges. Every accepted edge ends in
 /// a direct observer; recursion and unrecognized bodies cannot seed a proof.
 /// Invoked by fresh file/module checking, not incremental REPL registration.
 pub(crate) fn register_borrowed_iterator_forwarders(ctx: &mut TypeContext, items: &[HirItem]) {
     let module_name = ctx.current_module.clone();
-    let qualify = |name: &str| if module_name.is_empty() { name.to_owned() } else { format!("{}.{}", module_name, name) };
+    let qualify = |name: &str| {
+        if module_name.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}.{}", module_name, name)
+        }
+    };
     let mut candidates = Vec::new();
     let mut names = std::collections::HashSet::new();
     let mut duplicates = std::collections::HashSet::new();
     for item in items {
         if let HirItem::Function(f) = item {
-            if !names.insert(f.name.as_str()) { duplicates.insert(f.name.as_str()); }
+            if !names.insert(f.name.as_str()) {
+                duplicates.insert(f.name.as_str());
+            }
         }
     }
     for item in items {
-        let HirItem::Function(f) = item else { continue; };
-        let Some(call) = f.borrowed_iterator_forward_call() else { continue; };
-        let tempra_hir::HirExpression::Name(_, target) = call.callee.as_ref() else { continue; };
-        if duplicates.contains(f.name.as_str()) || duplicates.contains(target.as_str()) || !names.contains(target.as_str()) { continue; }
+        let HirItem::Function(f) = item else {
+            continue;
+        };
+        let Some(call) = f.borrowed_iterator_forward_call() else {
+            continue;
+        };
+        let tempra_hir::HirExpression::Name(_, target) = call.callee.as_ref() else {
+            continue;
+        };
+        if duplicates.contains(f.name.as_str())
+            || duplicates.contains(target.as_str())
+            || !names.contains(target.as_str())
+        {
+            continue;
+        }
         let qualified = qualify(target);
         if ctx.is_module(target)
             || tempra_hir::types::resolve_named_type(target) != Type::Unknown
-            || matches!(target.as_str(), "print" | "println" | "fmt" | "dbg" | "crash" | "expect" | "exit" | "cmd" | "read_line" | "Some" | "None" | "Ok" | "Err" | "compile_error" | "fs" | "os" | "env")
-            || ctx.structs.contains_key(target) || ctx.structs.contains_key(&qualified)
-            || ctx.enums.contains_key(target) || ctx.enums.contains_key(&qualified)
-            || ctx.interfaces.contains_key(target) || ctx.interfaces.contains_key(&qualified)
-        { continue; }
+            || matches!(
+                target.as_str(),
+                "print"
+                    | "println"
+                    | "fmt"
+                    | "dbg"
+                    | "crash"
+                    | "expect"
+                    | "exit"
+                    | "cmd"
+                    | "read_line"
+                    | "Some"
+                    | "None"
+                    | "Ok"
+                    | "Err"
+                    | "compile_error"
+                    | "fs"
+                    | "os"
+                    | "env"
+            )
+            || ctx.structs.contains_key(target)
+            || ctx.structs.contains_key(&qualified)
+            || ctx.enums.contains_key(target)
+            || ctx.enums.contains_key(&qualified)
+            || ctx.interfaces.contains_key(target)
+            || ctx.interfaces.contains_key(&qualified)
+        {
+            continue;
+        }
         candidates.push((qualify(&f.name), qualified, f.parameters[1].is_inout));
     }
     loop {
         let mut changed = false;
         for (source, target, inout) in &candidates {
-            if ctx.borrowed_iterator_observers.contains_key(source) { continue; }
-            let Some(index) = ctx.borrowed_iterator_observers.get(target).copied() else { continue; };
-            if !ctx.functions.get(target).and_then(|signature| signature.params.get(index)).is_some_and(|parameter| parameter.is_inout == *inout) { continue; }
+            if ctx.borrowed_iterator_observers.contains_key(source) {
+                continue;
+            }
+            let Some(index) = ctx.borrowed_iterator_observers.get(target).copied() else {
+                continue;
+            };
+            if !ctx
+                .functions
+                .get(target)
+                .and_then(|signature| signature.params.get(index))
+                .is_some_and(|parameter| parameter.is_inout == *inout)
+            {
+                continue;
+            }
             ctx.borrowed_iterator_observers.insert(source.clone(), 1);
-            ctx.borrowed_iterator_forwarders.insert(source.clone(), target.clone());
+            ctx.borrowed_iterator_forwarders
+                .insert(source.clone(), target.clone());
             changed = true;
         }
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
 }

@@ -223,10 +223,10 @@ pub fn indexed_read_projection_suffix<'a>(
     if fields.is_empty()
         || fields.len() >= MAX_OWNED_LAYOUT_DEPTH
         || path.iter().any(|part| part.is_empty())
-        || !match (bytes, projected_field_shape(layouts, owner, fields)) {
-            (true, Some(OwnedReadShape::String)) | (false, Some(OwnedReadShape::Array(_))) => true,
-            _ => false,
-        }
+        || !matches!(
+            (bytes, projected_field_shape(layouts, owner, fields)),
+            (true, Some(OwnedReadShape::String)) | (false, Some(OwnedReadShape::Array(_)))
+        )
     {
         return None;
     }

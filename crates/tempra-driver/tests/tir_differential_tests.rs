@@ -652,8 +652,14 @@ fn a4_1df_tir_byte_view_forwarding_and_last_use() {
         }
     "#;
     assert_eq!(run_source_hir(source, &[]).unwrap(), Value::UInt8(0xa9));
-    assert_eq!(tempra_driver::pipeline::interpret_tir_source(source, "main", vec![]).unwrap(), TirRuntimeValue::UInt8(0xa9));
-    assert_eq!(tempra_driver::run_source_vm(source, &[]).unwrap(), tempra_vm::value::VmValue::UInt8(0xa9));
+    assert_eq!(
+        tempra_driver::pipeline::interpret_tir_source(source, "main", vec![]).unwrap(),
+        TirRuntimeValue::UInt8(0xa9)
+    );
+    assert_eq!(
+        tempra_driver::run_source_vm(source, &[]).unwrap(),
+        tempra_vm::value::VmValue::UInt8(0xa9)
+    );
 }
 
 #[test]

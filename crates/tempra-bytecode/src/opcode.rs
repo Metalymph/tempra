@@ -305,7 +305,8 @@ pub fn stack_effect(
         | BytecodeInstr::ConstU64(_)
         | BytecodeInstr::ConstF64(_)
         | BytecodeInstr::ConstString(_)
-        | BytecodeInstr::ConstStaticBytes(_) | BytecodeInstr::ConstStaticArray(_) => StackEffect { pops: 0, pushes: 1 },
+        | BytecodeInstr::ConstStaticBytes(_)
+        | BytecodeInstr::ConstStaticArray(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::LoadLocal(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::StoreLocal(_) => StackEffect { pops: 1, pushes: 0 },
         BytecodeInstr::Pop => StackEffect { pops: 1, pushes: 0 },
@@ -361,7 +362,9 @@ pub fn stack_effect(
         BytecodeInstr::InoutSliceSet(_) => StackEffect { pops: 2, pushes: 0 },
         BytecodeInstr::InoutSliceLen(_) => StackEffect { pops: 0, pushes: 1 },
         BytecodeInstr::ReadInoutSlice(_) => StackEffect { pops: 2, pushes: 1 },
-        BytecodeInstr::ProjectReadIndexArray(_) | BytecodeInstr::ProjectReadIndexBytes(_) => StackEffect { pops: 2, pushes: 1 },
+        BytecodeInstr::ProjectReadIndexArray(_) | BytecodeInstr::ProjectReadIndexBytes(_) => {
+            StackEffect { pops: 2, pushes: 1 }
+        }
         BytecodeInstr::BorrowProjectedSliceMut(_) => StackEffect { pops: 3, pushes: 1 },
         BytecodeInstr::BorrowReadArray(id)
         | BytecodeInstr::BorrowReadBytes(id)
@@ -455,7 +458,9 @@ pub fn stack_effect(
             pops: *count,
             pushes: 1,
         },
-        BytecodeInstr::GetIndex | BytecodeInstr::StringScalarAt => StackEffect { pops: 2, pushes: 1 },
+        BytecodeInstr::GetIndex | BytecodeInstr::StringScalarAt => {
+            StackEffect { pops: 2, pushes: 1 }
+        }
         BytecodeInstr::Slice => StackEffect { pops: 3, pushes: 1 },
         BytecodeInstr::Len => StackEffect { pops: 1, pushes: 1 },
         BytecodeInstr::Size => StackEffect { pops: 1, pushes: 1 },

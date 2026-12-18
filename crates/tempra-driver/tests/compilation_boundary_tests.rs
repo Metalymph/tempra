@@ -287,10 +287,11 @@ pub fn main() -> Int64 {
 }
 "#;
     let _guard = CacheGuard::for_source(source);
-    let mut options = VmOptions::default();
-    options.profiling = true;
-    options.hot_call_threshold = 10;
-    options.hot_backedge_threshold = 10;
+    let options = VmOptions {
+        profiling: true,
+        hot_call_threshold: 10,
+        hot_backedge_threshold: 10,
+    };
 
     let (value, profile) = run_source_vm_profiled(source, options).unwrap();
     assert_eq!(value, VmValue::Int64(0));
@@ -632,14 +633,20 @@ fn a3_2a_source_contract_survives_tir_bytecode_and_cache_encoding() {
             .iter()
             .find(|f| f.name == name)
             .unwrap();
-        assert_eq!(tir.return_provenance, tempra_tir::ir::TirReturnProvenance::Borrowed(origin));
+        assert_eq!(
+            tir.return_provenance,
+            tempra_tir::ir::TirReturnProvenance::Borrowed(origin)
+        );
         let bytecode = compilation
             .bytecode()
             .functions
             .iter()
             .find(|f| f.name == name)
             .unwrap();
-        assert_eq!(bytecode.return_provenance, tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(origin as u32));
+        assert_eq!(
+            bytecode.return_provenance,
+            tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(origin as u32)
+        );
         assert_eq!(bytecode.params[origin], BytecodeType::ReadSlice);
         assert_eq!(bytecode.ret, BytecodeType::ReadSlice);
     }
@@ -676,7 +683,10 @@ fn a3_2b1_source_downgrade_contract_survives_encoding() {
         .unwrap();
     assert_eq!(f.params, vec![BytecodeType::ExclusiveSlice]);
     assert_eq!(f.ret, BytecodeType::ReadSlice);
-    assert_eq!(f.return_provenance, tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(0));
+    assert_eq!(
+        f.return_provenance,
+        tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(0)
+    );
     assert!(f
         .code
         .iter()
@@ -942,9 +952,7 @@ fn a4_1a2c2_non_owned_variant_prevents_nominal_certification() {
             match window { Absent => 0, View(_) => 1 }
         }
     "#;
-    let err = compile_source(source)
-        .err()
-        .expect("borrowed variant must prevent certification");
+    let err = compile_source(source).expect_err("borrowed variant must prevent certification");
     assert!(
         matches!(err, DriverError::UnsupportedExperimentalVm(ref message)
         if message.contains("has no certified concrete owned layout")),
@@ -962,9 +970,7 @@ fn a4_1a2c2_source_enum_projection_respects_deny_alloc() {
         }
         fn main() -> Int { 0 }
     "#;
-    let err = compile_source(source)
-        .err()
-        .expect("nominal projection requires alloc");
+    let err = compile_source(source).expect_err("nominal projection requires alloc");
     assert!(
         matches!(err, DriverError::CapabilityContractViolations(ref violations)
         if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
@@ -1029,9 +1035,7 @@ fn a4_1a2c3_borrowed_specialization_prevents_certification_even_for_empty_varian
             match window { Absent => 0, View(_) => 1 }
         }
     "#;
-    let err = compile_source(source)
-        .err()
-        .expect("borrowed specialization must not certify");
+    let err = compile_source(source).expect_err("borrowed specialization must not certify");
     assert!(
         matches!(err, DriverError::UnsupportedExperimentalVm(ref message)
         if message.contains("has no certified concrete owned layout")),
@@ -1049,9 +1053,7 @@ fn a4_1a2c3_generic_enum_projection_respects_deny_alloc() {
         }
         fn main() -> Int { 0 }
     "#;
-    let err = compile_source(source)
-        .err()
-        .expect("nominal projection requires alloc");
+    let err = compile_source(source).expect_err("nominal projection requires alloc");
     assert!(
         matches!(err, DriverError::CapabilityContractViolations(ref violations)
         if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
@@ -1100,9 +1102,7 @@ fn a4_1b1_string_exclusive_read_is_alloc_but_scalar_read_is_not() {
         fn read(inout data: Slice(String)) -> String { return data[0] }
         fn main() -> Int { 0 }
     "#;
-    let error = compile_source(denied)
-        .err()
-        .expect("owned string read requires alloc");
+    let error = compile_source(denied).expect_err("owned string read requires alloc");
     assert!(
         matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
         "{error:?}"
@@ -1158,9 +1158,8 @@ fn a4_1b2_aggregate_extraction_retains_conservative_alloc_effect() {
         fn read(inout data: Slice(Array(Int))) -> Array(Int) { return data[0] }
         fn main() -> Int { 0 }
     "#;
-    let error = compile_source(source)
-        .err()
-        .expect("aggregate extraction must conservatively require alloc");
+    let error =
+        compile_source(source).expect_err("aggregate extraction must conservatively require alloc");
     assert!(
         matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
         "{error:?}"
@@ -1210,9 +1209,7 @@ fn a4_1b3_whole_string_extraction_has_alloc_effect() {
         fn read(inout data: String) -> String { return data }
         fn main() -> Int { 0 }
     "#;
-    let error = compile_source(denied)
-        .err()
-        .expect("whole String extraction may allocate");
+    let error = compile_source(denied).expect_err("whole String extraction may allocate");
     assert!(
         matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
         "{error:?}"
@@ -1284,7 +1281,7 @@ fn a4_1c2a_nested_projection_uses_static_path_without_value_getters() {
         .expect("nested static loan");
     assert!(matches!(&module.constants[path.0 as usize],
         tempra_bytecode::constant::BytecodeConstant::FieldList(fields)
-            if fields.as_slice() == &[String::from("inner"), String::from("items")]));
+            if fields.as_slice() == [String::from("inner"), String::from("items")]));
     assert!(!module
         .functions
         .iter()
@@ -1323,7 +1320,7 @@ fn a4_1c2b1_indexed_projection_uses_nonowning_opcode() {
         .expect("indexed nonowning projection");
     assert!(matches!(&module.constants[suffix.0 as usize],
         tempra_bytecode::constant::BytecodeConstant::FieldList(fields)
-            if fields.as_slice() == &[String::from("Group"), String::from("items")]));
+            if fields.as_slice() == [String::from("Group"), String::from("items")]));
     assert!(!module
         .functions
         .iter()
@@ -1392,9 +1389,7 @@ fn a4_1c_projection_arena_allocation_is_visible_to_effects() {
         }
         fn main() -> Int { 0 }
     "#;
-    let error = compile_source(denied)
-        .err()
-        .expect("dynamic projection may allocate arena storage");
+    let error = compile_source(denied).expect_err("dynamic projection may allocate arena storage");
     assert!(
         matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
         "{error:?}"
@@ -1408,8 +1403,11 @@ fn a4_1df_indexed_byte_view_projection_keeps_arena_alloc_effect() {
         fn read(data: Array(String)) -> UInt8 { return data[0].bytes()[0] }
         fn main() -> Int { 0 }
     "#;
-    let error = compile_source(source).err().expect("indexed byte view may allocate arena storage");
-    assert!(matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)), "{error:?}");
+    let error = compile_source(source).expect_err("indexed byte view may allocate arena storage");
+    assert!(
+        matches!(error, DriverError::CapabilityContractViolations(ref violations) if violations.iter().any(|v| v.capability == tempra_effects::Capability::Alloc)),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -1433,21 +1431,42 @@ fn a4_1df_abi_split_iterator_roundtrip_preserves_read_and_cursor_access() {
     "#;
     let compilation = compile_source(source).unwrap();
     for (name, inout) in [("observe$", false), ("advance$", true)] {
-        let tir = compilation.tir().functions.iter().find(|f| f.name.starts_with(name)).unwrap();
+        let tir = compilation
+            .tir()
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with(name))
+            .unwrap();
         assert_eq!(tir.params.len(), 2);
         assert_eq!(tir.params[0].1, TirType::Slice(Box::new(TirType::Int64)));
         assert_eq!(tir.params[1].1, TirType::Int64);
         assert_eq!(tir.inout_params, vec![false, inout]);
-        assert_eq!(tir.return_provenance, tempra_tir::ir::TirReturnProvenance::Owned);
-        let bytecode = compilation.bytecode().functions.iter().find(|f| f.name == tir.name).unwrap();
-        assert_eq!(bytecode.params, vec![BytecodeType::ReadSlice, BytecodeType::Int64]);
+        assert_eq!(
+            tir.return_provenance,
+            tempra_tir::ir::TirReturnProvenance::Owned
+        );
+        let bytecode = compilation
+            .bytecode()
+            .functions
+            .iter()
+            .find(|f| f.name == tir.name)
+            .unwrap();
+        assert_eq!(
+            bytecode.params,
+            vec![BytecodeType::ReadSlice, BytecodeType::Int64]
+        );
         assert_eq!(bytecode.inout_params, vec![false, inout]);
-        assert_eq!(bytecode.return_provenance, tempra_bytecode::function::BytecodeReturnProvenance::Owned);
+        assert_eq!(
+            bytecode.return_provenance,
+            tempra_bytecode::function::BytecodeReturnProvenance::Owned
+        );
     }
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
-    assert_eq!(tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
-        VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(42)]));
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(42)])
+    );
 }
 
 #[test]
@@ -1471,15 +1490,24 @@ fn a4_1df_abi_integer_aliases_keep_checked_specialization_identity() {
     let compilation = compile_source(source).unwrap();
     for item in [Type::Int, Type::Int64] {
         let name = specialized_function_name("observe", &[Type::SliceIter(Box::new(item))]);
-        let function = compilation.tir().functions.iter().find(|f| f.name == name)
+        let function = compilation
+            .tir()
+            .functions
+            .iter()
+            .find(|f| f.name == name)
             .expect("checked specialization must retain its source identity");
         assert_eq!(function.params.len(), 2);
-        assert_eq!(function.params[0].1, TirType::Slice(Box::new(TirType::Int64)));
+        assert_eq!(
+            function.params[0].1,
+            TirType::Slice(Box::new(TirType::Int64))
+        );
         assert_eq!(function.inout_params, vec![false, false]);
     }
     let bytes = tempra_bytecode::serialize::encode_module(compilation.bytecode()).unwrap();
     let decoded = tempra_bytecode::serialize::decode_and_verify_artifact(&bytes).unwrap();
     let some = |n| VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::Int64(n)]);
-    assert_eq!(tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
-        VmValue::Tuple(vec![some(11), some(22)]));
+    assert_eq!(
+        tempra_vm::run_function(&decoded.module, "main", vec![]).unwrap(),
+        VmValue::Tuple(vec![some(11), some(22)])
+    );
 }

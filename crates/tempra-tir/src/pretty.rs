@@ -38,7 +38,10 @@ pub fn format_tir_function(func: &TirFunction) -> String {
         format_type(&func.return_type)
     ));
 
-    if matches!(func.return_provenance, crate::ir::TirReturnProvenance::Static) {
+    if matches!(
+        func.return_provenance,
+        crate::ir::TirReturnProvenance::Static
+    ) {
         out.push_str("  // return provenance: static\n");
     }
     if let Some(parameter) = func.return_provenance.borrowed_parameter() {
@@ -181,10 +184,15 @@ pub fn format_instr(instr: &TirInstr) -> String {
             res.0, parent.0, index.0, suffix, element
         ),
         TirInstr::BorrowReadFieldBytes(res, slot, owner, field, _) => format!(
-            "%{} = borrow_read_field_bytes ${} {}.{}", res.0, slot.0, owner, field.join(".")
+            "%{} = borrow_read_field_bytes ${} {}.{}",
+            res.0,
+            slot.0,
+            owner,
+            field.join(".")
         ),
         TirInstr::ProjectReadIndexBytes(res, parent, index, suffix, _) => format!(
-            "%{} = project_read_index_bytes %{}[%{}] {:?}", res.0, parent.0, index.0, suffix
+            "%{} = project_read_index_bytes %{}[%{}] {:?}",
+            res.0, parent.0, index.0, suffix
         ),
         TirInstr::Store(slot, val) => format!("store ${}, %{}", slot.0, val.0),
         TirInstr::Call(res, func, args) => {

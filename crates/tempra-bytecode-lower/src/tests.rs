@@ -535,11 +535,7 @@ fn numeric_bytecode_opcodes_are_selected_from_verified_operand_types() {
             BytecodeInstr::DivF64,
         ),
     ] {
-        let arithmetic: [(
-            fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
-            BytecodeInstr,
-            BytecodeInstr,
-        ); 4] = [
+        let arithmetic: [BinaryInstructionCase; 4] = [
             (TirInstr::Add, add, BytecodeInstr::AddI64),
             (TirInstr::Sub, sub, BytecodeInstr::SubI64),
             (TirInstr::Mul, mul, BytecodeInstr::MulI64),
@@ -566,11 +562,7 @@ fn numeric_bytecode_opcodes_are_selected_from_verified_operand_types() {
         (TirType::UInt64, BytecodeInstr::LtU64, BytecodeInstr::GtU64),
         (TirType::Float64, BytecodeInstr::LtF64, BytecodeInstr::GtF64),
     ] {
-        let comparisons: [(
-            fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
-            BytecodeInstr,
-            BytecodeInstr,
-        ); 2] = [
+        let comparisons: [BinaryInstructionCase; 2] = [
             (TirInstr::Lt, lt, BytecodeInstr::LtI64),
             (TirInstr::Gt, gt, BytecodeInstr::GtI64),
         ];
@@ -970,3 +962,9 @@ fn a4_1a2c_lower_enum_preserves_nominal_identity() {
         .constants
         .contains(&BytecodeConstant::String("Enum".into())));
 }
+
+type BinaryInstructionCase = (
+    fn(TirValueId, TirValueId, TirValueId) -> TirInstr,
+    tempra_bytecode::BytecodeInstr,
+    tempra_bytecode::BytecodeInstr,
+);

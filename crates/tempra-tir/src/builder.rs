@@ -241,18 +241,36 @@ impl FunctionBuilder {
     }
 
     pub fn build_borrow_read_field_bytes(
-        &mut self, slot: TirSlotId, owner: String, path: Vec<String>,
+        &mut self,
+        slot: TirSlotId,
+        owner: String,
+        path: Vec<String>,
     ) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
-        self.push_instr(TirInstr::BorrowReadFieldBytes(id, slot, owner, path, TirType::UInt8))?;
+        self.push_instr(TirInstr::BorrowReadFieldBytes(
+            id,
+            slot,
+            owner,
+            path,
+            TirType::UInt8,
+        ))?;
         Ok(id)
     }
 
     pub fn build_project_read_index_bytes(
-        &mut self, parent: TirValueId, index: TirValueId, suffix: Vec<String>,
+        &mut self,
+        parent: TirValueId,
+        index: TirValueId,
+        suffix: Vec<String>,
     ) -> Result<TirValueId, TirBuildError> {
         let id = self.next_value();
-        self.push_instr(TirInstr::ProjectReadIndexBytes(id, parent, index, suffix, TirType::UInt8))?;
+        self.push_instr(TirInstr::ProjectReadIndexBytes(
+            id,
+            parent,
+            index,
+            suffix,
+            TirType::UInt8,
+        ))?;
         Ok(id)
     }
 

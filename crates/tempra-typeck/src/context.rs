@@ -334,7 +334,9 @@ fn substitute(
 impl TypeContext {
     /// The actual qualified target of a certified closed iterator forwarding edge.
     pub fn borrowed_iterator_forward_target(&self, source: &str) -> Option<&str> {
-        self.borrowed_iterator_forwarders.get(source).map(String::as_str)
+        self.borrowed_iterator_forwarders
+            .get(source)
+            .map(String::as_str)
     }
 
     /// Instantiate the entire enum declaration with concrete semantic arguments.

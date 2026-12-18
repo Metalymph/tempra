@@ -63,7 +63,10 @@ pub fn disassemble_function(
             "  whole-place contract: parameter {parameter}: {shape:?}\n"
         ));
     }
-    if matches!(func.return_provenance, crate::function::BytecodeReturnProvenance::Static) {
+    if matches!(
+        func.return_provenance,
+        crate::function::BytecodeReturnProvenance::Static
+    ) {
         out.push_str("  // return provenance: static\n");
     }
     if let Some(parameter) = func.return_provenance.borrowed_parameter() {
@@ -84,8 +87,12 @@ pub fn disassemble_function(
             BytecodeInstr::ConstU64(id) => out.push_str(&format!("ConstU64 #{}\n", id.0)),
             BytecodeInstr::ConstF64(id) => out.push_str(&format!("ConstF64 #{}\n", id.0)),
             BytecodeInstr::ConstString(id) => out.push_str(&format!("ConstString #{}\n", id.0)),
-            BytecodeInstr::ConstStaticBytes(id) => out.push_str(&format!("ConstStaticBytes #{}\n", id.0)),
-            BytecodeInstr::ConstStaticArray(id) => out.push_str(&format!("ConstStaticArray #{}\n", id.0)),
+            BytecodeInstr::ConstStaticBytes(id) => {
+                out.push_str(&format!("ConstStaticBytes #{}\n", id.0))
+            }
+            BytecodeInstr::ConstStaticArray(id) => {
+                out.push_str(&format!("ConstStaticArray #{}\n", id.0))
+            }
             BytecodeInstr::LoadLocal(id) => out.push_str(&format!("LoadLocal ${}\n", id.0)),
             BytecodeInstr::StoreLocal(id) => out.push_str(&format!("StoreLocal ${}\n", id.0)),
             BytecodeInstr::Pop => out.push_str("Pop\n"),
@@ -132,13 +139,18 @@ pub fn disassemble_function(
             | BytecodeInstr::BorrowReadBytes(id) => {
                 out.push_str(&format!("{} ${}\n", instr.opcode_name(), id.0));
             }
-            BytecodeInstr::BorrowReadFieldArray(id, owner, field) | BytecodeInstr::BorrowReadFieldBytes(id, owner, field) => {
+            BytecodeInstr::BorrowReadFieldArray(id, owner, field)
+            | BytecodeInstr::BorrowReadFieldBytes(id, owner, field) => {
                 out.push_str(&format!(
                     "{} ${} #{} #{}\n",
-                    instr.opcode_name(), id.0, owner.0, field.0
+                    instr.opcode_name(),
+                    id.0,
+                    owner.0,
+                    field.0
                 ));
             }
-            BytecodeInstr::ProjectReadIndexArray(suffix) | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
+            BytecodeInstr::ProjectReadIndexArray(suffix)
+            | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
                 out.push_str(&format!("{} #{}\n", instr.opcode_name(), suffix.0));
             }
             BytecodeInstr::BorrowLocalMut(id) => {

@@ -6,12 +6,20 @@ use tempra_bytecode::opcode::stack_effect;
 use tempra_bytecode::*;
 use tempra_tir::ir::*;
 
-fn map_return_provenance(provenance: TirReturnProvenance) -> Result<tempra_bytecode::function::BytecodeReturnProvenance, BytecodeLowerError> {
+fn map_return_provenance(
+    provenance: TirReturnProvenance,
+) -> Result<tempra_bytecode::function::BytecodeReturnProvenance, BytecodeLowerError> {
     use tempra_bytecode::function::BytecodeReturnProvenance as Wire;
     Ok(match provenance {
         TirReturnProvenance::Owned => Wire::Owned,
         TirReturnProvenance::Static => Wire::Static,
-        TirReturnProvenance::Borrowed(index) => Wire::Borrowed(u32::try_from(index).map_err(|_| BytecodeLowerError::UnsupportedType("return borrow parameter index exceeds u32".into()))?),
+        TirReturnProvenance::Borrowed(index) => {
+            Wire::Borrowed(u32::try_from(index).map_err(|_| {
+                BytecodeLowerError::UnsupportedType(
+                    "return borrow parameter index exceeds u32".into(),
+                )
+            })?)
+        }
     })
 }
 
@@ -389,11 +397,15 @@ impl<'a> FunctionLowerer<'a> {
                             TirStaticArray::UInt8(v) => BytecodeStaticArray::UInt8(v.clone()),
                             TirStaticArray::Float64(v) => BytecodeStaticArray::Float64(v.clone()),
                         };
-                        let id = self.bc_module.add_constant(BytecodeConstant::StaticArray(storage));
+                        let id = self
+                            .bc_module
+                            .add_constant(BytecodeConstant::StaticArray(storage));
                         self.emit(BytecodeInstr::ConstStaticArray(id));
                     }
                     TirConst::StaticBytes(s) => {
-                        let id = self.bc_module.add_constant(BytecodeConstant::StaticBytes(s.clone()));
+                        let id = self
+                            .bc_module
+                            .add_constant(BytecodeConstant::StaticBytes(s.clone()));
                         self.emit(BytecodeInstr::ConstStaticBytes(id));
                     }
                     TirConst::String(s) => {
@@ -432,7 +444,8 @@ impl<'a> FunctionLowerer<'a> {
                 });
                 self.store_res(*res)?;
             }
-            TirInstr::BorrowReadFieldArray(res, slot, owner, field, _) | TirInstr::BorrowReadFieldBytes(res, slot, owner, field, _) => {
+            TirInstr::BorrowReadFieldArray(res, slot, owner, field, _)
+            | TirInstr::BorrowReadFieldBytes(res, slot, owner, field, _) => {
                 let local = *self
                     .slot_to_local
                     .get(slot)
@@ -445,16 +458,25 @@ impl<'a> FunctionLowerer<'a> {
                     _ => BytecodeConstant::FieldList(field.clone()),
                 };
                 let field = self.bc_module.add_constant(path);
-                self.emit(if matches!(instr, TirInstr::BorrowReadFieldBytes(..)) { BytecodeInstr::BorrowReadFieldBytes(local, owner, field) } else { BytecodeInstr::BorrowReadFieldArray(local, owner, field) });
+                self.emit(if matches!(instr, TirInstr::BorrowReadFieldBytes(..)) {
+                    BytecodeInstr::BorrowReadFieldBytes(local, owner, field)
+                } else {
+                    BytecodeInstr::BorrowReadFieldArray(local, owner, field)
+                });
                 self.store_res(*res)?;
             }
-            TirInstr::ProjectReadIndexArray(res, parent, index, suffix, _) | TirInstr::ProjectReadIndexBytes(res, parent, index, suffix, _) => {
+            TirInstr::ProjectReadIndexArray(res, parent, index, suffix, _)
+            | TirInstr::ProjectReadIndexBytes(res, parent, index, suffix, _) => {
                 self.load_val(*parent)?;
                 self.load_val(*index)?;
                 let suffix = self
                     .bc_module
                     .add_constant(BytecodeConstant::FieldList(suffix.clone()));
-                self.emit(if matches!(instr, TirInstr::ProjectReadIndexBytes(..)) { BytecodeInstr::ProjectReadIndexBytes(suffix) } else { BytecodeInstr::ProjectReadIndexArray(suffix) });
+                self.emit(if matches!(instr, TirInstr::ProjectReadIndexBytes(..)) {
+                    BytecodeInstr::ProjectReadIndexBytes(suffix)
+                } else {
+                    BytecodeInstr::ProjectReadIndexArray(suffix)
+                });
                 self.store_res(*res)?;
             }
             TirInstr::ReadInoutSlice(res, parameter, start, end) => {
@@ -913,7 +935,11 @@ impl<'a> FunctionLowerer<'a> {
                     .get(&slot)
                     .ok_or_else(|| BytecodeLowerError::UnknownSlot(format!("${}", slot.0)))?,
                 TirSliceSource::Parameter(index) => LocalId(index as u32),
-                TirSliceSource::Static => return Err(BytecodeLowerError::UnsupportedInstr("static storage cannot be exclusively borrowed".into())),
+                TirSliceSource::Static => {
+                    return Err(BytecodeLowerError::UnsupportedInstr(
+                        "static storage cannot be exclusively borrowed".into(),
+                    ))
+                }
             };
             self.load_val(start)?;
             self.load_val(end)?;

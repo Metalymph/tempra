@@ -112,6 +112,12 @@ fn contains_explicit_enum(ty: &TirType) -> bool {
     }
 }
 
+#[derive(Default)]
+struct NominalLayoutTraversal {
+    active: std::collections::HashSet<String>,
+    checked: HashMap<String, usize>,
+}
+
 /// Collect concrete layouts keyed by their complete nominal identity.
 /// Failure leaves the caller's module unchanged.
 fn collect_owned_nominal_layouts(
@@ -119,8 +125,7 @@ fn collect_owned_nominal_layouts(
     ctx: &TypeContext,
     layouts: &mut OwnedStructLayouts,
     enums: &mut OwnedEnumLayouts,
-    active: &mut std::collections::HashSet<String>,
-    checked: &mut HashMap<String, usize>,
+    traversal: &mut NominalLayoutTraversal,
     budget: &mut TypeExpansionBudget,
     depth: usize,
 ) -> bool {
@@ -133,12 +138,16 @@ fn collect_owned_nominal_layouts(
                 || name.starts_with('$')
                 || (matches!(ty, TirType::Enum(_)) && layouts.contains_key(name))
                 || (matches!(ty, TirType::Struct(_)) && enums.contains_key(name))
-                || !active.insert(name.clone())
+                || !traversal.active.insert(name.clone())
             {
                 return false;
             }
-            if checked.get(name).is_some_and(|previous| *previous >= depth) {
-                active.remove(name);
+            if traversal
+                .checked
+                .get(name)
+                .is_some_and(|previous| *previous >= depth)
+            {
+                traversal.active.remove(name);
                 return true;
             }
             let valid = (|| {
@@ -158,8 +167,7 @@ fn collect_owned_nominal_layouts(
                                 ctx,
                                 layouts,
                                 enums,
-                                active,
-                                checked,
+                                traversal,
                                 budget,
                                 depth + 1,
                             ) {
@@ -184,8 +192,7 @@ fn collect_owned_nominal_layouts(
                             ctx,
                             layouts,
                             enums,
-                            active,
-                            checked,
+                            traversal,
                             budget,
                             depth + 1,
                         ) {
@@ -198,54 +205,29 @@ fn collect_owned_nominal_layouts(
                 Some(())
             })()
             .is_some();
-            active.remove(name);
+            traversal.active.remove(name);
             if valid {
-                checked.insert(name.clone(), depth);
+                traversal.checked.insert(name.clone(), depth);
             }
             valid
         }
-        TirType::Array(inner) | TirType::Option(inner) => collect_owned_nominal_layouts(
-            inner,
-            ctx,
-            layouts,
-            enums,
-            active,
-            checked,
-            budget,
-            depth + 1,
-        ),
+        TirType::Array(inner) | TirType::Option(inner) => {
+            collect_owned_nominal_layouts(inner, ctx, layouts, enums, traversal, budget, depth + 1)
+        }
         TirType::Tuple(elements) => elements.iter().all(|ty| {
-            collect_owned_nominal_layouts(
-                ty,
-                ctx,
-                layouts,
-                enums,
-                active,
-                checked,
-                budget,
-                depth + 1,
-            )
+            collect_owned_nominal_layouts(ty, ctx, layouts, enums, traversal, budget, depth + 1)
         }),
         TirType::Result(ok, err) => {
-            collect_owned_nominal_layouts(
-                ok,
-                ctx,
-                layouts,
-                enums,
-                active,
-                checked,
-                budget,
-                depth + 1,
-            ) && collect_owned_nominal_layouts(
-                err,
-                ctx,
-                layouts,
-                enums,
-                active,
-                checked,
-                budget,
-                depth + 1,
-            )
+            collect_owned_nominal_layouts(ok, ctx, layouts, enums, traversal, budget, depth + 1)
+                && collect_owned_nominal_layouts(
+                    err,
+                    ctx,
+                    layouts,
+                    enums,
+                    traversal,
+                    budget,
+                    depth + 1,
+                )
         }
         _ => ty.is_owned_read_element(),
     }
@@ -468,7 +450,9 @@ fn resolve_hir_type(
             let base = resolve_hir_type(base, _type_ctx, self_ty, generic_subs)?;
             match base {
                 Type::SliceIter(item) => Ok(*item),
-                _ => Err(TirLowerError::UnsupportedType("unresolved iterator Item projection".into())),
+                _ => Err(TirLowerError::UnsupportedType(
+                    "unresolved iterator Item projection".into(),
+                )),
             }
         }
         HirType::SelfType(_) => {
@@ -547,7 +531,11 @@ impl<'a> LowerContext<'a> {
     }
 
     fn lower_owned_view_projection(
-        &mut self, object: &HirExpression, element: &Type, exclusive: bool, bytes: bool,
+        &mut self,
+        object: &HirExpression,
+        element: &Type,
+        exclusive: bool,
+        bytes: bool,
     ) -> Result<Option<(TirValueId, TirSlotId)>, TirLowerError> {
         let mut current = object;
         let mut segments = Vec::new();
@@ -632,7 +620,13 @@ impl<'a> LowerContext<'a> {
             } else {
                 return Ok(None);
             }
-            plan.push((&indexed.index, selected, suffix, result_element, terminal_bytes));
+            plan.push((
+                &indexed.index,
+                selected,
+                suffix,
+                result_element,
+                terminal_bytes,
+            ));
         }
         let first = plan.first().map(|step| &step.1).unwrap_or(&final_element);
         if !matches!((&root_ty, prefix.is_empty()), (TirType::Array(inner), true) if inner.as_ref() == first)
@@ -652,7 +646,9 @@ impl<'a> LowerContext<'a> {
         };
         let mut parent = match &root_ty {
             TirType::Array(_) => self.builder.build_borrow_read_array(slot)?,
-            TirType::Struct(name) if bytes && plan.is_empty() => self.builder.build_borrow_read_field_bytes(slot, name.clone(), prefix)?,
+            TirType::Struct(name) if bytes && plan.is_empty() => self
+                .builder
+                .build_borrow_read_field_bytes(slot, name.clone(), prefix)?,
             TirType::Struct(name) => self.builder.build_borrow_read_field_path(
                 slot,
                 name.clone(),
@@ -663,12 +659,17 @@ impl<'a> LowerContext<'a> {
         };
         for (index, _, suffix, result_element, terminal_bytes) in plan {
             let index = self.lower_expression(index)?;
-            parent = if terminal_bytes { self.builder.build_project_read_index_bytes(parent, index, suffix)? } else { self.builder.build_project_read_index_array(
-                parent,
-                index,
-                suffix,
-                result_element,
-            )? };
+            parent = if terminal_bytes {
+                self.builder
+                    .build_project_read_index_bytes(parent, index, suffix)?
+            } else {
+                self.builder.build_project_read_index_array(
+                    parent,
+                    index,
+                    suffix,
+                    result_element,
+                )?
+            };
         }
         Ok(Some((parent, slot)))
     }
@@ -676,25 +677,47 @@ impl<'a> LowerContext<'a> {
     /// Lower an explicit String.bytes() without copying the backing UTF-8 buffer.
     /// Projected String places use the certified root path; incoming whole-place
     /// inout aliases remain rejected rather than borrowing a hidden copy.
-    fn lower_string_byte_view(&mut self, object: &HirExpression) -> Result<TirValueId, TirLowerError> {
+    fn lower_string_byte_view(
+        &mut self,
+        object: &HirExpression,
+    ) -> Result<TirValueId, TirLowerError> {
         let slot = if let HirExpression::Name(_, name) = object {
             let Some((slot, TirType::String, _)) = self.locals.get(name).cloned() else {
-                return Err(TirLowerError::UnsupportedExpr("byte view requires a local String owner".into(), object.span()));
+                return Err(TirLowerError::UnsupportedExpr(
+                    "byte view requires a local String owner".into(),
+                    object.span(),
+                ));
             };
-            if self.builder.func.blocks.iter().flat_map(|b| &b.instrs)
+            if self
+                .builder
+                .func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
                 .any(|i| matches!(i, TirInstr::BindInout(bound, _) if *bound == slot))
             {
-                return Err(TirLowerError::UnsupportedExpr("byte view of an incoming inout String requires a provenance contract".into(), object.span()));
+                return Err(TirLowerError::UnsupportedExpr(
+                    "byte view of an incoming inout String requires a provenance contract".into(),
+                    object.span(),
+                ));
             }
             slot
         } else {
             if matches!(object, HirExpression::Member(_) | HirExpression::Index(_)) {
-                return self.lower_owned_view_projection(object, &Type::UInt8, false, true)?
+                return self
+                    .lower_owned_view_projection(object, &Type::UInt8, false, true)?
                     .map(|(value, _)| value)
-                    .ok_or_else(|| TirLowerError::UnsupportedExpr("projected String byte views require a certified owner path".into(), object.span()));
+                    .ok_or_else(|| {
+                        TirLowerError::UnsupportedExpr(
+                            "projected String byte views require a certified owner path".into(),
+                            object.span(),
+                        )
+                    });
             }
             let value = self.lower_expression(object)?;
-            let slot = self.builder.build_slot(TirType::String, Some("$bytes_temporary"))?;
+            let slot = self
+                .builder
+                .build_slot(TirType::String, Some("$bytes_temporary"))?;
             self.builder.build_store(slot, value)?;
             slot
         };
@@ -869,8 +892,7 @@ impl<'a> LowerContext<'a> {
             self.type_ctx,
             &mut structs,
             &mut enums,
-            &mut Default::default(),
-            &mut Default::default(),
+            &mut NominalLayoutTraversal::default(),
             &mut TypeExpansionBudget::default(),
             0,
         ) || !ty.is_owned_read_element_with_nominal_layouts(&structs, &enums)
@@ -1099,7 +1121,10 @@ impl<'a> LowerContext<'a> {
                     if let Type::SliceIter(item) = &contract.iterator_type {
                         return Ok(Type::Option(item.clone()));
                     }
-                    return Err(TirLowerError::UnsupportedExpr("invalid borrowed iterator contract".into(), c.span));
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "invalid borrowed iterator contract".into(),
+                        c.span,
+                    ));
                 }
                 if let HirExpression::Member(m) = &*c.callee {
                     if m.field == "len" || m.field == "size" {
@@ -1339,54 +1364,97 @@ impl<'a> LowerContext<'a> {
     }
 
     fn lower_borrowed_iterator_call(
-        &mut self, call: &HirCall, contract: &BorrowedIteratorCall,
+        &mut self,
+        call: &HirCall,
+        contract: &BorrowedIteratorCall,
     ) -> Result<TirValueId, TirLowerError> {
-        let unsupported = || TirLowerError::UnsupportedExpr("invalid borrowed iterator call contract".into(), call.span);
-        let HirExpression::Name(_, name) = call.callee.as_ref() else { return Err(unsupported()); };
-        if self.locals.contains_key(name) { return Err(unsupported()); }
+        let unsupported = || {
+            TirLowerError::UnsupportedExpr(
+                "invalid borrowed iterator call contract".into(),
+                call.span,
+            )
+        };
+        let HirExpression::Name(_, name) = call.callee.as_ref() else {
+            return Err(unsupported());
+        };
+        if self.locals.contains_key(name) {
+            return Err(unsupported());
+        }
         let (target, sig) = self.lookup_function(name).ok_or_else(unsupported)?;
-        let param = sig.params.get(contract.parameter_index).ok_or_else(unsupported)?;
-        let [argument] = call.args.as_slice() else { return Err(unsupported()); };
+        let param = sig
+            .params
+            .get(contract.parameter_index)
+            .ok_or_else(unsupported)?;
+        let [argument] = call.args.as_slice() else {
+            return Err(unsupported());
+        };
         let expr = match argument {
             HirCallArgument::Positional(expr) => expr,
             HirCallArgument::Named(named) if named.name == param.name => &named.value,
             _ => return Err(unsupported()),
         };
-        if target != contract.target || param.is_inout != contract.inout
+        if target != contract.target
+            || param.is_inout != contract.inout
             || call.inout_arguments.first().copied().unwrap_or(false) != contract.inout
-        { return Err(unsupported()); }
+        {
+            return Err(unsupported());
+        }
         let lowered_type = self.infer_expr_type(expr)?;
         if !borrowed_iterator_types_agree(&contract.iterator_type, &lowered_type) {
             return Err(TirLowerError::UnsupportedExpr(
-                format!("invalid borrowed iterator item contract: checked {}, lowered {}", contract.iterator_type, lowered_type),
+                format!(
+                    "invalid borrowed iterator item contract: checked {}, lowered {}",
+                    contract.iterator_type, lowered_type
+                ),
                 expr.span(),
             ));
         }
         let (data, cursor) = if contract.inout {
-            let HirExpression::Name(_, binding) = expr else { return Err(unsupported()); };
-            let (data, _, true) = self.locals.get(binding).cloned().ok_or_else(unsupported)? else { return Err(unsupported()); };
-            let cursor = self.slice_iterator_cursors.get(&data).copied().ok_or_else(unsupported)?;
-            (self.builder.build_load(data)?, self.builder.build_borrow_inout(cursor)?)
+            let HirExpression::Name(_, binding) = expr else {
+                return Err(unsupported());
+            };
+            let (data, _, true) = self.locals.get(binding).cloned().ok_or_else(unsupported)? else {
+                return Err(unsupported());
+            };
+            let cursor = self
+                .slice_iterator_cursors
+                .get(&data)
+                .copied()
+                .ok_or_else(unsupported)?;
+            (
+                self.builder.build_load(data)?,
+                self.builder.build_borrow_inout(cursor)?,
+            )
         } else {
             self.lower_slice_iterator_value(expr)?
         };
         // The type checker owns specialization identity. The reconstructed
         // local type is used only for the compatibility check above.
-        let specialized = specialized_function_name(&target, std::slice::from_ref(&contract.iterator_type));
+        let specialized =
+            specialized_function_name(&target, std::slice::from_ref(&contract.iterator_type));
         let function = self.module_builder.declare_function(&specialized);
         Ok(self.builder.build_call(function, vec![data, cursor])?)
     }
 
     fn lower_slice_iterator_value(
-        &mut self, expr: &HirExpression,
+        &mut self,
+        expr: &HirExpression,
     ) -> Result<(TirValueId, TirValueId), TirLowerError> {
         let pair = match expr {
             HirExpression::Call(call) if call.args.is_empty() => {
                 let HirExpression::Member(member) = call.callee.as_ref() else {
-                    return Err(TirLowerError::UnsupportedExpr("slice iterator requires local construction or copy".into(), expr.span()));
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "slice iterator requires local construction or copy".into(),
+                        expr.span(),
+                    ));
                 };
-                if member.field != "iter" || !matches!(self.infer_expr_type(&member.object)?, Type::Slice(_)) {
-                    return Err(TirLowerError::UnsupportedExpr("slice iterator requires a read view".into(), expr.span()));
+                if member.field != "iter"
+                    || !matches!(self.infer_expr_type(&member.object)?, Type::Slice(_))
+                {
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "slice iterator requires a read view".into(),
+                        expr.span(),
+                    ));
                 }
                 let data = self.lower_expression(&member.object)?;
                 let cursor = self.builder.build_const(TirConst::Int64(0))?;
@@ -1397,26 +1465,45 @@ impl<'a> LowerContext<'a> {
                     return Err(TirLowerError::UnknownLocal(source.clone(), expr.span()));
                 };
                 let Some(cursor_slot) = self.slice_iterator_cursors.get(&data_slot).copied() else {
-                    return Err(TirLowerError::UnsupportedExpr("slice iterator copy requires a certified local cursor".into(), expr.span()));
+                    return Err(TirLowerError::UnsupportedExpr(
+                        "slice iterator copy requires a certified local cursor".into(),
+                        expr.span(),
+                    ));
                 };
-                (self.builder.build_load(data_slot)?, self.builder.build_load(cursor_slot)?)
+                (
+                    self.builder.build_load(data_slot)?,
+                    self.builder.build_load(cursor_slot)?,
+                )
             }
-            _ => return Err(TirLowerError::UnsupportedExpr("slice iterator requires local construction or copy".into(), expr.span())),
+            _ => {
+                return Err(TirLowerError::UnsupportedExpr(
+                    "slice iterator requires local construction or copy".into(),
+                    expr.span(),
+                ))
+            }
         };
         Ok(pair)
     }
 
     fn lower_local_slice_iterator(
-        &mut self, name: &str, inner: &Type, expr: &HirExpression, mutable: bool,
+        &mut self,
+        name: &str,
+        inner: &Type,
+        expr: &HirExpression,
+        mutable: bool,
     ) -> Result<(), TirLowerError> {
         let (data, cursor) = self.lower_slice_iterator_value(expr)?;
         let slice_ty = TirType::Slice(Box::new(map_type(inner)?));
         let data_slot = self.builder.build_slot(slice_ty.clone(), Some(name))?;
-        let cursor_slot = self.builder.build_slot(TirType::Int64, Some("$slice_cursor"))?;
+        let cursor_slot = self
+            .builder
+            .build_slot(TirType::Int64, Some("$slice_cursor"))?;
         self.builder.build_store(data_slot, data)?;
         self.builder.build_store(cursor_slot, cursor)?;
-        self.locals.insert(name.to_string(), (data_slot, slice_ty, mutable));
-        self.local_hir_types.insert(name.to_string(), Type::SliceIter(Box::new(inner.clone())));
+        self.locals
+            .insert(name.to_string(), (data_slot, slice_ty, mutable));
+        self.local_hir_types
+            .insert(name.to_string(), Type::SliceIter(Box::new(inner.clone())));
         self.slice_iterator_cursors.insert(data_slot, cursor_slot);
         Ok(())
     }
@@ -3314,7 +3401,11 @@ impl<'a> LowerContext<'a> {
                 }
                 if let Some((slot, _ty, _)) = self.locals.get(name) {
                     if self.slice_iterator_cursors.contains_key(slot) {
-                        return Err(TirLowerError::UnsupportedExpr("borrowed slice iterator cannot be materialized as an ordinary value".into(), *span));
+                        return Err(TirLowerError::UnsupportedExpr(
+                            "borrowed slice iterator cannot be materialized as an ordinary value"
+                                .into(),
+                            *span,
+                        ));
                     }
                     if self.exclusive_slice_slots.contains_key(slot) {
                         return Err(TirLowerError::UnsupportedExpr(
@@ -3670,7 +3761,10 @@ impl<'a> LowerContext<'a> {
                             }
                         } else if m.field == "iter" {
                             if matches!(obj_ty, Type::Slice(_)) {
-                                return Err(TirLowerError::UnsupportedExpr("borrowed slice iterator requires a local binding".into(), c.span));
+                                return Err(TirLowerError::UnsupportedExpr(
+                                    "borrowed slice iterator requires a local binding".into(),
+                                    c.span,
+                                ));
                             }
                             if matches!(obj_ty, Type::Array(_)) {
                                 let obj = self.lower_expression(&m.object)?;
@@ -3706,21 +3800,41 @@ impl<'a> LowerContext<'a> {
                             let slice_iteration = matches!(obj_ty, Type::SliceIter(_));
                             let local_slice_cursor = if slice_iteration {
                                 let HirExpression::Name(_, name) = m.object.as_ref() else {
-                                    return Err(TirLowerError::UnsupportedExpr("slice iterator next() requires a local receiver".into(), c.span));
+                                    return Err(TirLowerError::UnsupportedExpr(
+                                        "slice iterator next() requires a local receiver".into(),
+                                        c.span,
+                                    ));
                                 };
                                 let Some((data, _, true)) = self.locals.get(name).cloned() else {
-                                    return Err(TirLowerError::UnsupportedExpr("slice iterator next() requires a mutable local receiver".into(), c.span));
+                                    return Err(TirLowerError::UnsupportedExpr(
+                                        "slice iterator next() requires a mutable local receiver"
+                                            .into(),
+                                        c.span,
+                                    ));
                                 };
-                                let Some(cursor) = self.slice_iterator_cursors.get(&data).copied() else {
-                                    return Err(TirLowerError::UnsupportedExpr("slice iterator requires a certified local cursor".into(), c.span));
+                                let Some(cursor) = self.slice_iterator_cursors.get(&data).copied()
+                                else {
+                                    return Err(TirLowerError::UnsupportedExpr(
+                                        "slice iterator requires a certified local cursor".into(),
+                                        c.span,
+                                    ));
                                 };
                                 Some((data, cursor))
-                            } else { None };
-                            if string_iteration && !matches!(m.object.as_ref(), HirExpression::Name(_, _)) {
-                                return Err(TirLowerError::UnsupportedExpr("String iterator next() requires a local receiver".into(), c.span));
+                            } else {
+                                None
+                            };
+                            if string_iteration
+                                && !matches!(m.object.as_ref(), HirExpression::Name(_, _))
+                            {
+                                return Err(TirLowerError::UnsupportedExpr(
+                                    "String iterator next() requires a local receiver".into(),
+                                    c.span,
+                                ));
                             }
                             let item_ty = match &obj_ty {
-                                Type::ArrayIter(inner) | Type::SliceIter(inner) => Some(inner.as_ref().clone()),
+                                Type::ArrayIter(inner) | Type::SliceIter(inner) => {
+                                    Some(inner.as_ref().clone())
+                                }
                                 Type::StringIter => Some(Type::String),
                                 _ => None,
                             };
@@ -3728,14 +3842,25 @@ impl<'a> LowerContext<'a> {
                                 let opt_ty = TirType::Option(Box::new(map_type(&item_ty)?));
 
                                 // Borrowed iterators never become an opaque aggregate.
-                                let (obj, data_val, idx_val) = if let Some((data, cursor)) = local_slice_cursor {
-                                    (None, self.builder.build_load(data)?, self.builder.build_load(cursor)?)
-                                } else {
-                                    let obj = self.lower_expression(&m.object)?;
-                                    let data = self.builder.build_get(obj, tempra_tir::ir::TirKey::Field("data".to_string()))?;
-                                    let cursor = self.builder.build_get(obj, tempra_tir::ir::TirKey::Field("idx".to_string()))?;
-                                    (Some(obj), data, cursor)
-                                };
+                                let (obj, data_val, idx_val) =
+                                    if let Some((data, cursor)) = local_slice_cursor {
+                                        (
+                                            None,
+                                            self.builder.build_load(data)?,
+                                            self.builder.build_load(cursor)?,
+                                        )
+                                    } else {
+                                        let obj = self.lower_expression(&m.object)?;
+                                        let data = self.builder.build_get(
+                                            obj,
+                                            tempra_tir::ir::TirKey::Field("data".to_string()),
+                                        )?;
+                                        let cursor = self.builder.build_get(
+                                            obj,
+                                            tempra_tir::ir::TirKey::Field("idx".to_string()),
+                                        )?;
+                                        (Some(obj), data, cursor)
+                                    };
                                 let len_val = if string_iteration {
                                     self.builder.build_size(data_val)?
                                 } else {
@@ -3788,7 +3913,11 @@ impl<'a> LowerContext<'a> {
                                 if let Some((_, cursor)) = local_slice_cursor {
                                     self.builder.build_store(cursor, next_idx)?;
                                 } else if let Some(obj) = obj {
-                                    let new_obj = self.builder.build_set(obj, tempra_tir::ir::TirKey::Field("idx".to_string()), next_idx)?;
+                                    let new_obj = self.builder.build_set(
+                                        obj,
+                                        tempra_tir::ir::TirKey::Field("idx".to_string()),
+                                        next_idx,
+                                    )?;
                                     if let HirExpression::Name(_, ref name) = *m.object {
                                         if let Some((slot, _, _)) = self.locals.get(name) {
                                             self.builder.build_store(*slot, new_obj)?;
@@ -5029,10 +5158,14 @@ fn lower_function_inner(
     let forward_target = type_ctx.borrowed_iterator_forward_target(&source_name);
     let certified_iterator = func.borrowed_iterator_observer().is_some()
         || (forward_target.is_some() && func.borrowed_iterator_forward_call().is_some());
-    if generic_subs.values().any(|ty| matches!(ty, Type::SliceIter(_)))
+    if generic_subs
+        .values()
+        .any(|ty| matches!(ty, Type::SliceIter(_)))
         && !certified_iterator
     {
-        return Err(TirLowerError::UnsupportedType("borrowed iterator specialization requires a closed observer contract".into()));
+        return Err(TirLowerError::UnsupportedType(
+            "borrowed iterator specialization requires a closed observer contract".into(),
+        ));
     }
     let mut builder = module_builder.new_function(&qual_name, ret_ty);
     builder.func.is_extern = func.is_extern;
@@ -5117,7 +5250,9 @@ fn lower_function_inner(
         let ty = resolve_hir_type(&p.ty, type_ctx, self_ty.as_ref(), &generic_subs)?;
         if let Type::SliceIter(item) = &ty {
             if !certified_iterator || !BorrowedIteratorCall::supports_item(item) {
-                return Err(TirLowerError::UnsupportedType("uncertified borrowed iterator parameter".into()));
+                return Err(TirLowerError::UnsupportedType(
+                    "uncertified borrowed iterator parameter".into(),
+                ));
             }
             let slice_ty = TirType::Slice(Box::new(map_type(item)?));
             let data = ctx.builder.add_param(slice_ty.clone());
@@ -5129,13 +5264,17 @@ fn lower_function_inner(
             let cursor_parameter = ctx.builder.func.params.len() - 1;
             let data_slot = ctx.builder.build_slot(slice_ty.clone(), Some(&p.name))?;
             ctx.builder.build_store(data_slot, data)?;
-            let cursor_slot = ctx.builder.build_slot(TirType::Int64, Some("$slice_cursor"))?;
+            let cursor_slot = ctx
+                .builder
+                .build_slot(TirType::Int64, Some("$slice_cursor"))?;
             if p.is_inout {
-                ctx.builder.build_bind_inout(cursor_slot, cursor_parameter)?;
+                ctx.builder
+                    .build_bind_inout(cursor_slot, cursor_parameter)?;
             } else {
                 ctx.builder.build_store(cursor_slot, cursor)?;
             }
-            ctx.locals.insert(p.name.clone(), (data_slot, slice_ty, p.is_inout));
+            ctx.locals
+                .insert(p.name.clone(), (data_slot, slice_ty, p.is_inout));
             ctx.local_hir_types.insert(p.name.clone(), ty);
             ctx.slice_iterator_cursors.insert(data_slot, cursor_slot);
             continue;
@@ -5195,17 +5334,28 @@ fn lower_function_inner(
             }
         }
     }
-    if let (Some(target), Some(iterator_type)) = (forward_target, generic_subs.values().find(|ty| matches!(ty, Type::SliceIter(_)))) {
+    if let (Some(target), Some(iterator_type)) = (
+        forward_target,
+        generic_subs
+            .values()
+            .find(|ty| matches!(ty, Type::SliceIter(_))),
+    ) {
         // Recheck the exact syntax and concrete signature before lowering the
         // checked symbolic edge through the existing split ABI. Keep a real
         // direct call (and hence the target's effect/contract identity).
-        let call = func.borrowed_iterator_forward_call().ok_or_else(|| TirLowerError::UnsupportedType("invalid borrowed iterator forwarding body".into()))?;
+        let call = func.borrowed_iterator_forward_call().ok_or_else(|| {
+            TirLowerError::UnsupportedType("invalid borrowed iterator forwarding body".into())
+        })?;
         if call.borrowed_iterator_forward_target.as_deref() != Some(target) {
-            return Err(TirLowerError::UnsupportedType("missing checked borrowed iterator forwarding edge".into()));
+            return Err(TirLowerError::UnsupportedType(
+                "missing checked borrowed iterator forwarding edge".into(),
+            ));
         }
         let contract = BorrowedIteratorCall {
-            target: target.to_owned(), parameter_index: 1,
-            iterator_type: iterator_type.clone(), inout: func.parameters[1].is_inout,
+            target: target.to_owned(),
+            parameter_index: 1,
+            iterator_type: iterator_type.clone(),
+            inout: func.parameters[1].is_inout,
         };
         let result = ctx.lower_borrowed_iterator_call(call, &contract)?;
         ctx.builder.build_ret(Some(result))?;
@@ -5305,8 +5455,7 @@ mod generic_expansion_tests {
             &ctx,
             &mut layouts,
             &mut enums,
-            &mut Default::default(),
-            &mut Default::default(),
+            &mut NominalLayoutTraversal::default(),
             &mut TypeExpansionBudget::default(),
             0,
         ));
@@ -5335,8 +5484,7 @@ mod generic_expansion_tests {
             &ctx,
             &mut OwnedStructLayouts::new(),
             &mut OwnedEnumLayouts::new(),
-            &mut Default::default(),
-            &mut Default::default(),
+            &mut NominalLayoutTraversal::default(),
             &mut TypeExpansionBudget::default(),
             0,
         ));
@@ -5377,8 +5525,7 @@ mod generic_expansion_tests {
             &ctx,
             &mut structs,
             &mut enums,
-            &mut Default::default(),
-            &mut Default::default(),
+            &mut NominalLayoutTraversal::default(),
             &mut TypeExpansionBudget::default(),
             0,
         ));
@@ -5405,8 +5552,7 @@ mod generic_expansion_tests {
             &ctx,
             &mut layouts,
             &mut OwnedEnumLayouts::new(),
-            &mut Default::default(),
-            &mut Default::default(),
+            &mut NominalLayoutTraversal::default(),
             &mut budget,
             0
         ));
@@ -5425,8 +5571,7 @@ mod generic_expansion_tests {
             &ctx,
             &mut layouts,
             &mut OwnedEnumLayouts::new(),
-            &mut Default::default(),
-            &mut Default::default(),
+            &mut NominalLayoutTraversal::default(),
             &mut TypeExpansionBudget::default(),
             0
         ));
@@ -5442,23 +5587,54 @@ mod borrowed_iterator_contract_tests {
     #[test]
     fn a4_1df_abi_alias_compatibility_is_not_erased_type_equality() {
         let iter = |item| Type::SliceIter(Box::new(item));
-        let types = [Type::Int, Type::Int64, Type::Int8, Type::Int16, Type::Int32,
-            Type::UInt8, Type::UInt16, Type::UInt32, Type::UInt64, Type::Float32,
-            Type::Float64, Type::Bool, Type::String, Type::Unknown, Type::Never,
-            Type::Struct("Opaque".into(), vec![])];
+        let types = [
+            Type::Int,
+            Type::Int64,
+            Type::Int8,
+            Type::Int16,
+            Type::Int32,
+            Type::UInt8,
+            Type::UInt16,
+            Type::UInt32,
+            Type::UInt64,
+            Type::Float32,
+            Type::Float64,
+            Type::Bool,
+            Type::String,
+            Type::Unknown,
+            Type::Never,
+            Type::Struct("Opaque".into(), vec![]),
+        ];
         for checked in &types {
             for lowered in &types {
                 let expected = BorrowedIteratorCall::supports_item(checked)
-                    && (checked == lowered || matches!((checked, lowered),
-                        (Type::Int, Type::Int64) | (Type::Int64, Type::Int)));
-                assert_eq!(borrowed_iterator_types_agree(&iter(checked.clone()), &iter(lowered.clone())),
-                    expected, "checked {checked}, lowered {lowered}");
+                    && (checked == lowered
+                        || matches!(
+                            (checked, lowered),
+                            (Type::Int, Type::Int64) | (Type::Int64, Type::Int)
+                        ));
+                assert_eq!(
+                    borrowed_iterator_types_agree(&iter(checked.clone()), &iter(lowered.clone())),
+                    expected,
+                    "checked {checked}, lowered {lowered}"
+                );
             }
         }
-        assert!(!borrowed_iterator_types_agree(&iter(Type::Int), &Type::ArrayIter(Box::new(Type::Int))));
-        assert!(!borrowed_iterator_types_agree(&iter(Type::Int), &Type::Slice(Box::new(Type::Int64))));
-        assert!(!borrowed_iterator_types_agree(&iter(Type::Int), &Type::StringIter));
-        assert_ne!(specialized_function_name("observe", &[iter(Type::Int)]),
-            specialized_function_name("observe", &[iter(Type::Int64)]));
+        assert!(!borrowed_iterator_types_agree(
+            &iter(Type::Int),
+            &Type::ArrayIter(Box::new(Type::Int))
+        ));
+        assert!(!borrowed_iterator_types_agree(
+            &iter(Type::Int),
+            &Type::Slice(Box::new(Type::Int64))
+        ));
+        assert!(!borrowed_iterator_types_agree(
+            &iter(Type::Int),
+            &Type::StringIter
+        ));
+        assert_ne!(
+            specialized_function_name("observe", &[iter(Type::Int)]),
+            specialized_function_name("observe", &[iter(Type::Int64)])
+        );
     }
 }

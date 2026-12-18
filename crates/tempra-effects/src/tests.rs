@@ -3260,12 +3260,14 @@ fn a4_1df_static_byte_observation_does_not_materialize_owned_string() {
     use tempra_tir::ir::{TirConst, TirType};
     let mut m = ModuleBuilder::new();
     let mut f = m.new_function("observe", TirType::UInt8);
-    let entry = f.new_block(); f.set_current_block(entry);
+    let entry = f.new_block();
+    f.set_current_block(entry);
     let bytes = f.build_const(TirConst::StaticBytes("é".into())).unwrap();
     let zero = f.build_const(TirConst::Int64(0)).unwrap();
     let value = f.build_get_index(bytes, zero).unwrap();
     f.build_ret(Some(value)).unwrap();
-    let id = f.func.id; m.add_function(f.build());
+    let id = f.func.id;
+    m.add_function(f.build());
     let analysis = analyze(&m.module).unwrap();
     let summary = analysis.summary(id).unwrap();
     assert!(!summary.direct.contains(Capability::Alloc));
@@ -3278,12 +3280,16 @@ fn a4_1df_static_scalar_array_observation_keeps_panic_without_alloc() {
     use tempra_tir::ir::{TirConst, TirStaticArray, TirType};
     let mut m = ModuleBuilder::new();
     let mut f = m.new_function("observe", TirType::Int64);
-    let entry = f.new_block(); f.set_current_block(entry);
-    let array = f.build_const(TirConst::StaticArray(TirStaticArray::Int64(vec![42]))).unwrap();
+    let entry = f.new_block();
+    f.set_current_block(entry);
+    let array = f
+        .build_const(TirConst::StaticArray(TirStaticArray::Int64(vec![42])))
+        .unwrap();
     let zero = f.build_const(TirConst::Int64(0)).unwrap();
     let result = f.build_get_index(array, zero).unwrap();
     f.build_ret(Some(result)).unwrap();
-    let id = f.func.id; m.add_function(f.build());
+    let id = f.func.id;
+    m.add_function(f.build());
     let analysis = analyze(&m.module).unwrap();
     let summary = analysis.summary(id).unwrap();
     assert!(!summary.direct.contains(Capability::Alloc));

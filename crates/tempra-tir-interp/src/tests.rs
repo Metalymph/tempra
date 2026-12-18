@@ -445,7 +445,10 @@ fn a4_1df_tir_byte_view_checked_subrange_and_empty_length() {
         let byte = fb.build_get_index(sub, index).unwrap();
         fb.build_ret(Some(byte)).unwrap();
     });
-    assert_eq!(interpret_function(&module, "test", vec![]).unwrap(), TirRuntimeValue::UInt8(0xc3));
+    assert_eq!(
+        interpret_function(&module, "test", vec![]).unwrap(),
+        TirRuntimeValue::UInt8(0xc3)
+    );
 }
 
 #[test]
@@ -462,6 +465,9 @@ fn a4_1df_tir_byte_view_invalid_bounds_are_controlled() {
             let length = fb.build_len(sub).unwrap();
             fb.build_ret(Some(length)).unwrap();
         });
-        assert!(matches!(interpret_function(&module, "test", vec![]), Err(TirInterpError::InvalidByteView(_))));
+        assert!(matches!(
+            interpret_function(&module, "test", vec![]),
+            Err(TirInterpError::InvalidByteView(_))
+        ));
     }
 }

@@ -5,6 +5,7 @@ pub enum TirRuntimeValue {
     Bool(bool),
     Int64(i64),
     UInt64(u64),
+    UInt8(u8),
     Float64(f64),
     String(String),
 }
@@ -16,6 +17,7 @@ impl std::fmt::Display for TirRuntimeValue {
             TirRuntimeValue::Bool(b) => write!(f, "{}", b),
             TirRuntimeValue::Int64(i) => write!(f, "{}", i),
             TirRuntimeValue::UInt64(u) => write!(f, "{}", u),
+            TirRuntimeValue::UInt8(u) => write!(f, "{}", u),
             TirRuntimeValue::Float64(v) => write!(f, "{}", v),
             TirRuntimeValue::String(s) => write!(f, "{}", s),
         }

@@ -191,3 +191,15 @@ Bytecode cache trust revision and bytecode format version are independent. The h
 Required tests include bad TIR rejection; CFG joins/loops; deterministic function identities; arithmetic type correctness; error and early-return cleanup; copy and loan exclusivity; nonduplicable resources; borrowed aggregates; escape analysis; closure environments; async suspension; effect classification; stale-cache handling; VM/AOT agreement for the supported subset. A passing structural TIR verifier does **not** prove these v0.4 properties until they are implemented and tested.
 
 **Rule:** TIR is a verified carrier of Tempra semantics, never an alternative source of them.
+
+### Projected byte-view candidate (semantic revision 38)
+
+`BorrowReadFieldBytes(result, slot, nominal, path, UInt8)` and
+`ProjectReadIndexBytes(result, parent, index, suffix, UInt8)` require an
+exact String terminal and yield `Slice(UInt8)` with immutable byte-view
+provenance. Indexed projection may allocate descriptor arena storage.
+The byte-view fact is preserved through subviews and verified forwarding;
+it cannot authorize exclusive promotion. A local slice iterator uses
+a separate `Slice(T)` slot and `Int64` cursor slot, not an ordinary
+aggregate containing a frame loan. General iterator transfer and static
+provenance are outside this candidate's certified scope.

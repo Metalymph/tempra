@@ -1,6 +1,6 @@
 //! Entry point for type-checking a Tempra HIR file.
 
-use crate::check_item::{check_item, register_items};
+use crate::check_item::{check_item, register_items, register_borrowed_iterator_forwarders};
 use crate::context::TypeContext;
 use crate::error::TypeError;
 use std::collections::HashMap;
@@ -46,6 +46,7 @@ pub fn check_modules(
     for m in modules.iter_mut() {
         select_module(&mut ctx, m);
         register_items(&mut ctx, &m.file.items);
+        register_borrowed_iterator_forwarders(&mut ctx, &m.file.items);
     }
 
     // Pass 2: check item bodies in all modules
@@ -155,6 +156,7 @@ fn check_modules_always_impl(
             assert!(selected, "comptime interpreter is missing module identity");
         }
         register_items(&mut ctx, &m.file.items);
+        register_borrowed_iterator_forwarders(&mut ctx, &m.file.items);
     }
 
     // Pass 2: check items
@@ -239,6 +241,7 @@ fn check_file_internal(file: &mut HirFile, source: Option<String>) -> TypeContex
 
     // Pass 1: register top-level declarations.
     register_items(&mut ctx, &file.items);
+    register_borrowed_iterator_forwarders(&mut ctx, &file.items);
 
     // Pass 2: check item bodies.
     for item in &mut file.items {

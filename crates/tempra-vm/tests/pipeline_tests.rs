@@ -1948,3 +1948,102 @@ fn a4_1c_temporary_projected_root_is_owned_once_and_can_forward() {
     "#;
     assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(42));
 }
+
+#[test]
+fn a4_1df_utf8_byte_view_subrange_and_forwarding() {
+    let source = r#"
+        fn prefix(data: Slice(UInt8)) -> Slice(UInt8) {
+            return data[1..3]
+        }
+        fn main() -> UInt8 {
+            let text = "hé"
+            let bytes = text.bytes()
+            let view = prefix(bytes)
+            return view[0]
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::UInt8(0xc3));
+}
+
+#[test]
+fn a4_1df_utf8_byte_view_temporary_and_last_use() {
+    let temporary = r#"
+        fn main() -> UInt8 {
+            let bytes = "hé".bytes()
+            return bytes[2]
+        }
+    "#;
+    assert_eq!(run_source(temporary, "main", vec![]), VmValue::UInt8(0xa9));
+    let last_use = r#"
+        fn main() -> UInt8 {
+            var text = "A"
+            let bytes = text.bytes()
+            let first = bytes[0]
+            text = "B"
+            return first
+        }
+    "#;
+    assert_eq!(run_source(last_use, "main", vec![]), VmValue::UInt8(65));
+}
+
+#[test]
+fn a4_1df_utf8_byte_view_loop_and_empty_bounds() {
+    let source = r#"
+        fn main() -> Int64 {
+            let text = "hé"
+            var count = 0
+            for byte in text.bytes() {
+                count = count + 1
+            }
+            let empty = text.bytes()[3..3]
+            return count + empty.len()
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Int64(3));
+}
+
+#[test]
+fn a4_1df_unicode_scalar_for_and_for_expression() {
+    let source = r#"
+        fn main() -> (String, Int, Int) {
+            var last = ""
+            var count = 0
+            for ch in "Aé🔥" {
+                last = ch
+                count = count + 1
+            }
+            let scalars = for ch in "Aé🔥" { ch }
+            return (last, count, scalars[1].size())
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Tuple(vec![
+        VmValue::String("🔥".into()), VmValue::Int64(3), VmValue::Int64(2),
+    ]));
+}
+
+#[test]
+fn a4_1df_projected_utf8_terminal_paths() {
+    let source = r#"
+        struct Record { text: String }
+        struct Group { records: Array(Record) }
+        struct Root { groups: Array(Group) }
+        fn make() -> Root {
+            return Root { groups: [Group { records: [Record { text: "Aé" }] }] }
+        }
+        fn tail(view: Slice(UInt8)) -> Slice(UInt8) { return view[1..3] }
+        fn main() -> (UInt8, UInt8, UInt8, UInt8) {
+            let record = Record { text: "Aé" }
+            let field = record.text.bytes()
+            let root = make()
+            let nested = tail(root.groups[0].records[0].text.bytes())
+            let temporary = make().groups[0].records[0].text.bytes()
+            let texts = ["A", "é"]
+            let indexed = texts[1].bytes()
+            return (field[0], nested[0], temporary[2], indexed[1])
+        }
+    "#;
+    assert_eq!(run_source(source, "main", vec![]), VmValue::Tuple(vec![
+        VmValue::UInt8(65), VmValue::UInt8(0xc3),
+        VmValue::UInt8(0xa9), VmValue::UInt8(0xa9),
+    ]));
+}

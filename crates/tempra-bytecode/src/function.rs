@@ -71,6 +71,21 @@ impl fmt::Display for BytecodeType {
     }
 }
 
+/// Verified return contract. Static refers only to immutable module storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BytecodeReturnProvenance {
+    #[default]
+    Owned,
+    Borrowed(u32),
+    Static,
+}
+
+impl BytecodeReturnProvenance {
+    pub fn borrowed_parameter(self) -> Option<u32> {
+        match self { Self::Borrowed(index) => Some(index), _ => None }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BytecodeFunction {
     pub name: String,
@@ -83,8 +98,8 @@ pub struct BytecodeFunction {
     /// Exact owned type for each erased (Any) whole-place inout parameter.
     /// Leaf parameters retain their exact BytecodeType instead.
     pub whole_place_contracts: BTreeMap<u32, OwnedReadShape>,
-    /// Runtime parameter supplying a verified read-only slice return.
-    pub return_borrow: Option<u32>,
+    /// Verified owned, parameter-derived or immutable-module return.
+    pub return_provenance: BytecodeReturnProvenance,
     pub ret: BytecodeType,
     pub is_extern: bool,
     pub locals: Vec<BytecodeType>,
@@ -101,7 +116,7 @@ impl BytecodeFunction {
             inout_params,
             exclusive_slice_elements: BTreeMap::new(),
             whole_place_contracts: BTreeMap::new(),
-            return_borrow: None,
+            return_provenance: BytecodeReturnProvenance::Owned,
             ret,
             is_extern: false,
             locals: Vec::new(),

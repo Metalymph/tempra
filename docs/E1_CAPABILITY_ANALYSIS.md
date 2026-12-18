@@ -98,7 +98,7 @@ Current VM inspection establishes the following initial E1 mappings:
 - `TirConst::String`: `Alloc`, because `ConstString` clones the stored `String` into a runtime `VmValue`;
 - `Make` for arrays, tuples, enums, `Option`, and `Result`: `Alloc`, because the current VM materializes owned vectors and, for arrays, an `Rc` allocation;
 - `MakeStruct`: `Alloc`, because the current VM materializes an owned field vector and names;
-- `Bytes`: `Alloc`, because the current VM builds a new byte vector and `Rc` backing;
+- Legacy `Bytes` is rejected in the A4.1d–f candidate; `BorrowReadBytes` borrows the original String slot without allocating backing storage; `StringScalarAt` is classified as `Alloc` and `Panic`;
 - `ArrayPush`: `Alloc`, because the current VM clones and extends an array into new `Rc` storage.
 
 These are implementation mappings, not permanent language rules. Each must have a focused test or code comment pointing to the current lowering/runtime behavior. If runtime representation changes before E1 lands, update the table and tests rather than preserving a stale classification.
@@ -562,3 +562,11 @@ to authorize through `@unsafe`:
   primitives; the audit did not demonstrate memory corruption or an exploit.
   See [JIT wrappers](../crates/tempra-jit-cranelift/src/engine.rs) and
   [context helpers](../crates/tempra-jit-cranelift/src/helpers.rs).
+
+### Internal module bytes (revision 42 candidate)
+
+The explicit static byte producer does not materialize an owning String at
+function execution time. Storage construction/loading is outside this
+function effect; byte indexing retains Panic and does not copy an owning
+aggregate. This does not certify module loading as allocation-free or extend
+public source-level static storage.

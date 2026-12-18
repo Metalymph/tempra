@@ -239,6 +239,88 @@ impl Interpreter {
             .map(|function| (name.to_string(), function))
     }
 
+    /// Recheck the checked forwarding proof against the currently registered HIR.
+    /// Only a cloned wrapper receives the concrete contract for its next call;
+    /// the generic declaration stays unchanged for other specializations.
+    pub(crate) fn prepare_borrowed_iterator_target(
+        &self,
+        identity: &str,
+        function: &mut HirFunction,
+        contract: &BorrowedIteratorCall,
+    ) -> Result<(), InterpreterEvalError> {
+        let invalid = || InterpreterEvalError::from("invalid borrowed iterator call contract");
+        if identity != contract.target || contract.parameter_index != 1 {
+            return Err(invalid());
+        }
+        let agrees = |f: &HirFunction| {
+            f.parameters.get(1).is_some_and(|p| p.is_inout == contract.inout)
+        };
+        if !agrees(function) {
+            return Err(invalid());
+        }
+        if function.borrowed_iterator_observer() == Some(1) {
+            return Ok(());
+        }
+
+        let mut current = &*function;
+        let mut current_identity = identity;
+        let mut seen = HashSet::new();
+        let mut first_target = None;
+        loop {
+            if !seen.insert(current_identity.to_owned()) || !agrees(current) {
+                return Err(invalid());
+            }
+            if current.borrowed_iterator_observer() == Some(1) {
+                break;
+            }
+            let edge = current.borrowed_iterator_forward_call().ok_or_else(invalid)?;
+            let HirExpression::Name(_, name) = edge.callee.as_ref() else {
+                return Err(invalid());
+            };
+            let target = edge.borrowed_iterator_forward_target.as_deref().ok_or_else(invalid)?;
+            // No fallback lookup: an unqualified forwarding edge must resolve
+            // to a declaration in the same module as the wrapper.
+            if let Some(context) = &self.module_lookup {
+                let owner = context.function_owners.get(current_identity).ok_or_else(invalid)?;
+                if target != qualify_module_item(owner, name)
+                    || context.function_owners.get(target) != Some(owner)
+                {
+                    return Err(invalid());
+                }
+            } else if target != name.as_str() {
+                return Err(invalid());
+            }
+            let next = self.functions.get(target).ok_or_else(invalid)?;
+            if next.name.as_str() != name.as_str() {
+                return Err(invalid());
+            }
+            if first_target.is_none() {
+                first_target = Some(target.to_owned());
+            }
+            current = next;
+            current_identity = target;
+        }
+        let target = first_target.ok_or_else(invalid)?;
+        let body = function.body.as_mut().ok_or_else(invalid)?;
+        let [statement] = body.statements.as_mut_slice() else {
+            return Err(invalid());
+        };
+        let expression = match statement {
+            HirStatement::Expr(value) | HirStatement::Return(Some(value)) => value,
+            _ => return Err(invalid()),
+        };
+        let HirExpression::Call(edge) = expression else {
+            return Err(invalid());
+        };
+        edge.borrowed_iterator = Some(BorrowedIteratorCall {
+            target,
+            parameter_index: contract.parameter_index,
+            iterator_type: contract.iterator_type.clone(),
+            inout: contract.inout,
+        });
+        Ok(())
+    }
+
     pub(crate) fn resolve_module_function(
         &self,
         namespace: &str,
@@ -341,7 +423,10 @@ impl Interpreter {
             .call_resolved_function(&identity, &main_func, None, vec![])
             .map_err(crate::RuntimeError::Message)?;
         match flow {
-            ControlFlow::Value(v) | ControlFlow::Return(v) => Ok(v),
+            ControlFlow::Value(v) | ControlFlow::Return(v) => {
+                v.check_views(true).map_err(|message| crate::RuntimeError::Message(message.into()))?;
+                Ok(v)
+            },
             ControlFlow::Exit(code) => Err(crate::RuntimeError::Exit(code)),
             ControlFlow::Crash(msg) => Err(crate::RuntimeError::Crash(msg)),
             ControlFlow::Break | ControlFlow::Continue => Err(crate::RuntimeError::Message(
@@ -388,7 +473,10 @@ impl Interpreter {
         type_args: Option<Vec<Value>>,
         args: Vec<Value>,
     ) -> Result<ControlFlow, String> {
-        self.call_function_with_identity(&func.name, func, type_args, args)
+        Self::check_host_args(type_args.as_deref().unwrap_or(&[]), &args)?;
+        let flow = self.call_function_with_identity(&func.name, func, type_args, args)?;
+        Self::check_host_flow(&flow)?;
+        Ok(flow)
     }
 
     fn call_function_with_identity(
@@ -409,8 +497,9 @@ impl Interpreter {
         type_args: Option<Vec<Value>>,
         args: Vec<Value>,
     ) -> Result<ControlFlow, InterpreterEvalError> {
-        self.call_function_with_env_identity_internal(identity, func, type_args, args)
-            .map(|(cf, _)| cf)
+        let (flow, env) = self.call_function_with_env_identity_internal(identity, func, type_args, args)?;
+        drop(env);
+        Self::check_returned_view(flow)
     }
 
     pub fn call_function_with_env(
@@ -419,8 +508,11 @@ impl Interpreter {
         type_args: Option<Vec<Value>>,
         args: Vec<Value>,
     ) -> Result<(ControlFlow, RuntimeEnv), String> {
-        self.call_function_with_env_identity_internal(&func.name, func, type_args, args)
-            .map_err(|error| error.to_string())
+        Self::check_host_args(type_args.as_deref().unwrap_or(&[]), &args)?;
+        let (flow, env) = self.call_function_with_env_identity_internal(&func.name, func, type_args, args)
+            .map_err(|error| error.to_string())?;
+        Self::check_host_flow(&flow)?;
+        Ok((flow, env))
     }
 
     pub(crate) fn call_function_with_env_identity_internal(
@@ -509,8 +601,12 @@ impl Interpreter {
         closure: &std::rc::Rc<crate::value::ClosureValue>,
         args: Vec<Value>,
     ) -> Result<ControlFlow, String> {
-        self.call_closure_internal(closure, args)
-            .map_err(|error| error.to_string())
+        Self::check_host_args(&[], &args)?;
+        Value::Closure(closure.clone()).check_views(true).map_err(str::to_owned)?;
+        let flow = self.call_closure_internal(closure, args)
+            .map_err(|error| error.to_string())?;
+        Self::check_host_flow(&flow)?;
+        Ok(flow)
     }
 
     pub(crate) fn call_closure_internal(
@@ -566,7 +662,29 @@ impl Interpreter {
         }
 
         self.leave_comptime_call(entered_frame);
-        Ok(ControlFlow::Value(result_val))
+        drop(env);
+        Self::check_returned_view(ControlFlow::Value(result_val))
+    }
+
+    fn check_host_args(type_args: &[Value], args: &[Value]) -> Result<(), String> {
+        for value in type_args.iter().chain(args) {
+            value.check_views(true).map_err(str::to_owned)?;
+        }
+        Ok(())
+    }
+
+    fn check_host_flow(flow: &ControlFlow) -> Result<(), String> {
+        if let ControlFlow::Value(value) | ControlFlow::Return(value) = flow {
+            value.check_views(true).map_err(str::to_owned)?;
+        }
+        Ok(())
+    }
+
+    fn check_returned_view(flow: ControlFlow) -> Result<ControlFlow, InterpreterEvalError> {
+        if let ControlFlow::Value(value) | ControlFlow::Return(value) = &flow {
+            value.check_views(false).map_err(InterpreterEvalError::from)?;
+        }
+        Ok(flow)
     }
 
     fn enter_comptime_call(&mut self) -> Result<bool, InterpreterEvalError> {

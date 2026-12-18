@@ -754,6 +754,11 @@ fn check_assignment(ctx: &mut TypeContext, b: &mut HirBinary) -> Type {
         TargetKind::Name(span, name) => {
             let info = ctx.scopes.lookup(&name).cloned();
             if let Some(info) = info {
+                // The borrow-flow pass distinguishes local cursor assignment
+                // from reassignment of the underlying owner.
+                if matches!(&info.ty, Type::SliceIter(_)) {
+                    ctx.facts.expr_types.insert(span, info.ty.clone());
+                }
                 if matches!(&info.ty, Type::Slice(_)) && info.is_parameter && info.is_mutable {
                     ctx.error("cannot rebind an inout Slice parameter", span);
                 }
@@ -1607,8 +1612,7 @@ fn check_string_method(
             if !args.is_empty() {
                 ctx.error("'iter' method expects 0 arguments", span);
             }
-            // String.iter() returns SliceIter<UInt8> — byte-oriented iteration
-            Type::SliceIter(Box::new(Type::UInt8))
+            Type::StringIter
         }
         "trim" | "trim_start" | "trim_end" | "to_lower" | "to_upper" => {
             if !args.is_empty() {
@@ -2204,6 +2208,9 @@ fn check_call(ctx: &mut TypeContext, expr: &mut HirExpression, expected: Option<
         unreachable!()
     };
 
+    call.borrowed_iterator = None;
+    call.borrowed_iterator_forward_target = None;
+
     if let HirExpression::Name(span, ref name) = *call.callee {
         if name == "compile_error" {
             for arg in &mut call.args {
@@ -2509,6 +2516,9 @@ fn check_call(ctx: &mut TypeContext, expr: &mut HirExpression, expected: Option<
                         if receiver.is_inout {
                             if let HirExpression::Member(member) = &*c.callee {
                                 check_receiver_mutable(ctx, &member.object, member.span);
+                                if receiver_ty == Type::StringIter && !matches!(member.object.as_ref(), HirExpression::Name(_, _)) {
+                                    ctx.error("String iterator next() requires a local receiver", member.span);
+                                }
                                 if matches!(&receiver_ty, Type::Slice(_)) {
                                     check_exclusive_slice_write(ctx, &member.object, member.span);
                                 }
@@ -2684,6 +2694,8 @@ fn check_function_call(
     explicit_type_args: Option<Vec<Type>>,
     _expected: Option<&Type>,
 ) -> Type {
+    c.borrowed_iterator = None;
+    c.borrowed_iterator_forward_target = None;
     if c.inout_arguments.iter().any(|exclusive| *exclusive)
         && !ctx.functions.contains_key(func_name)
     {
@@ -3075,6 +3087,33 @@ fn check_function_call(
         }
     }
 
+    // A SliceIter is not a generally transferable aggregate. Admit only
+    // a closed observer body, concrete builtin dispatch and one runtime
+    // argument. The cursor may be copied or exclusively borrowed; the
+    // underlying storage remains a read loan in either case.
+    if let Some(index) = ctx.borrowed_iterator_observers.get(func_name).copied() {
+        if let Some(param) = sig.params.get(index) {
+            let concrete = substitute_generics(ctx, &param.ty, &inferred);
+            let result = substitute_generics(ctx, &sig.return_type, &inferred);
+            if let Type::SliceIter(item) = &concrete {
+                if tempra_hir::BorrowedIteratorCall::supports_item(item)
+                    && result == Type::Option(item.clone())
+                    && arg_types.get(index) == Some(&concrete)
+                    && c.args.len() == 1
+                    && ctx.lookup_direct_method_signature(&concrete, "next").is_none()
+                    && matches!(c.callee.as_ref(), HirExpression::Name(_, _))
+                {
+                    c.borrowed_iterator = Some(tempra_hir::BorrowedIteratorCall {
+                        target: func_name.to_owned(),
+                        parameter_index: index,
+                        iterator_type: concrete,
+                        inout: param.is_inout,
+                    });
+                }
+            }
+        }
+    }
+
     // Bookkeep specialization identity
     let mut type_args_list = Vec::new();
     for param in &sig.generic_params {
@@ -3088,7 +3127,30 @@ fn check_function_call(
         type_args: type_args_list,
         comptime_args,
     };
-    ctx.specialization_log.insert(spec_key);
+    // The closed wrapper's symbolic edge is not an executable specialization.
+    // Materialize the whole certified chain when its concrete caller is seen.
+    if ctx.active_iterator_forward_target.as_deref() == Some(func_name)
+        && matches!(spec_key.type_args.as_slice(), [Type::GenericParam { constraint: Some(constraint), .. }] if constraint == "Iterator")
+        && spec_key.comptime_args.is_empty()
+    {
+        c.borrowed_iterator_forward_target = Some(func_name.to_owned());
+        ctx.active_iterator_forward_target = None;
+    } else {
+        ctx.specialization_log.insert(spec_key.clone());
+        if matches!(spec_key.type_args.as_slice(), [Type::SliceIter(item)] if tempra_hir::BorrowedIteratorCall::supports_item(item) && !item.contains_generic_param()) && spec_key.comptime_args.is_empty() {
+            let mut target = spec_key.function_name.clone();
+            // Bounded by the inferred acyclic graph; no recursive request expansion.
+            for _ in 0..ctx.borrowed_iterator_forwarders.len() {
+                let Some(next) = ctx.borrowed_iterator_forwarders.get(&target).cloned() else { break; };
+                target = next;
+                ctx.specialization_log.insert(crate::context::SpecializationKey {
+                    function_name: target.clone(),
+                    type_args: spec_key.type_args.clone(),
+                    comptime_args: Vec::new(),
+                });
+            }
+        }
+    }
 
     substitute_generics(ctx, &sig.return_type, &inferred)
 }
@@ -4680,7 +4742,7 @@ pub(crate) fn satisfies_interface(ctx: &mut TypeContext, ty: &Type, interface_na
     if interface_name == "Collection" && matches!(ty, Type::Array(_) | Type::Slice(_)) {
         return true;
     }
-    if interface_name == "Iterator" && matches!(ty, Type::ArrayIter(_) | Type::SliceIter(_)) {
+    if interface_name == "Iterator" && matches!(ty, Type::ArrayIter(_) | Type::SliceIter(_) | Type::StringIter) {
         return true;
     }
     if interface_name == "Iterable" && matches!(ty, Type::Array(_) | Type::Slice(_) | Type::String)
@@ -4836,7 +4898,7 @@ pub fn satisfies_interface_no_errors(ctx: &TypeContext, ty: &Type, interface_nam
     if interface_name == "Collection" && matches!(ty, Type::Array(_) | Type::Slice(_)) {
         return true;
     }
-    if interface_name == "Iterator" && matches!(ty, Type::ArrayIter(_) | Type::SliceIter(_)) {
+    if interface_name == "Iterator" && matches!(ty, Type::ArrayIter(_) | Type::SliceIter(_) | Type::StringIter) {
         return true;
     }
     if interface_name == "Iterable" && matches!(ty, Type::Array(_) | Type::Slice(_) | Type::String)

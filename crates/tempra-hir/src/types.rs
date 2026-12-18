@@ -91,6 +91,8 @@ pub enum Type {
     Interface(String),
     ArrayIter(Box<Type>),
     SliceIter(Box<Type>),
+    /// Owned UTF-8 string and an independent scalar cursor.
+    StringIter,
 }
 
 impl Type {
@@ -299,6 +301,7 @@ impl fmt::Display for Type {
             Type::Interface(name) => write!(f, "{}", name),
             Type::ArrayIter(inner) => write!(f, "ArrayIter({})", inner),
             Type::SliceIter(inner) => write!(f, "SliceIter({})", inner),
+            Type::StringIter => write!(f, "StringIter"),
         }
     }
 }
@@ -414,6 +417,7 @@ impl Type {
             Type::Interface(name) => name.clone(),
             Type::ArrayIter(_) => "ArrayIter".to_string(),
             Type::SliceIter(_) => "SliceIter".to_string(),
+            Type::StringIter => "StringIter".to_string(),
             _ => "Unknown".to_string(),
         }
     }

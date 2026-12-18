@@ -137,6 +137,11 @@ fn resolve_get_type(
 ) -> Option<TirType> {
     let target = target?;
     match (target, key) {
+        (TirType::Struct(name), TirKey::Field(field)) if name == "$StringIter" => match field.as_str() {
+            "data" => Some(TirType::String),
+            "idx" => Some(TirType::Int64),
+            _ => None,
+        },
         (TirType::Struct(name), TirKey::Field(field))
             if name == "$ArrayIter" || name == "$SliceIter" =>
         {
@@ -224,7 +229,7 @@ fn verify_function_inner(
     }
     if func.blocks.is_empty() {
         // Declarations cannot certify executable borrowed return contracts.
-        if func.return_borrow.is_some() {
+        if func.return_provenance != TirReturnProvenance::Owned {
             return Err(vec![VerifierError::GenericError(
                 "read slice return requires an executable body".into(),
             )]);
@@ -265,6 +270,8 @@ fn verify_function_inner(
                         TirConst::UInt64(_) => TirType::UInt64,
                         TirConst::Float64(_) => TirType::Float64,
                         TirConst::String(_) => TirType::String,
+                        TirConst::StaticBytes(_) => TirType::Slice(Box::new(TirType::UInt8)),
+                        TirConst::StaticArray(a) => TirType::Slice(Box::new(a.item_type())),
                     };
                     value_types.insert(*res, Some(ty));
                 }
@@ -476,6 +483,7 @@ fn verify_function_inner(
                             _ => None,
                         },
                         TirSliceSource::Parameter(index) => exclusive_slice_element(func, *index),
+                        TirSliceSource::Static => None,
                     };
                     if element.is_none()
                         || [start, end]
@@ -543,7 +551,19 @@ fn verify_function_inner(
                     }
                     value_types.insert(*res, element.map(TirType::Slice));
                 }
-                TirInstr::BorrowReadFieldArray(res, slot, owner, field, element) => {
+                TirInstr::BorrowReadBytes(res, slot) => {
+                    let valid = slot_types.get(slot) == Some(&TirType::String)
+                        && !bound_inout_slots.contains(slot);
+                    if !valid {
+                        errors.push(VerifierError::GenericError(
+                            "byte view requires a frame-owned String place".into(),
+                        ));
+                    }
+                    value_types.insert(*res, valid.then(|| TirType::Slice(Box::new(TirType::UInt8))));
+                }
+                TirInstr::BorrowReadFieldArray(res, slot, owner, field, element)
+                | TirInstr::BorrowReadFieldBytes(res, slot, owner, field, element) => {
+                    let bytes = matches!(instr, TirInstr::BorrowReadFieldBytes(..));
                     let root = TirType::Struct(owner.clone());
                     let projected = if !field.is_empty() && field.len() < 64 {
                         field.iter().try_fold(&root, |ty, name| match ty {
@@ -557,7 +577,8 @@ fn verify_function_inner(
                     };
                     let valid = !bound_inout_slots.contains(slot)
                         && slot_types.get(slot) == Some(&root)
-                        && projected == Some(&TirType::Array(Box::new(element.clone())))
+                        && (if bytes { projected == Some(&TirType::String) && *element == TirType::UInt8 }
+                           else { projected == Some(&TirType::Array(Box::new(element.clone()))) })
                         && TirType::Struct(owner.clone())
                             .is_owned_read_element_with_nominal_layouts(
                                 owned_struct_layouts,
@@ -573,7 +594,9 @@ fn verify_function_inner(
                         valid.then(|| TirType::Slice(Box::new(element.clone()))),
                     );
                 }
-                TirInstr::ProjectReadIndexArray(res, parent, index, suffix, element) => {
+                TirInstr::ProjectReadIndexArray(res, parent, index, suffix, element)
+                | TirInstr::ProjectReadIndexBytes(res, parent, index, suffix, element) => {
+                    let bytes = matches!(instr, TirInstr::ProjectReadIndexBytes(..));
                     let selected = match value_types.get(parent) {
                         Some(Some(TirType::Slice(inner))) => Some(inner.as_ref()),
                         _ => None,
@@ -593,7 +616,8 @@ fn verify_function_inner(
                         _ => None,
                     };
                     let valid = value_types.get(index) == Some(&Some(TirType::Int64))
-                        && projected == Some(&TirType::Array(Box::new(element.clone())))
+                        && (if bytes { projected == Some(&TirType::String) && *element == TirType::UInt8 }
+                           else { projected == Some(&TirType::Array(Box::new(element.clone()))) })
                         && selected.is_some_and(|ty| {
                             ty.is_owned_read_element_with_nominal_layouts(
                                 owned_struct_layouts,
@@ -999,6 +1023,16 @@ fn verify_function_inner(
                     }
                     value_types.insert(*res, Some(TirType::Bool));
                 }
+                TirInstr::StringScalarAt(res, object, index) => {
+                    for (operand, expected) in [(object, TirType::String), (index, TirType::Int64)] {
+                        match value_types.get(operand) {
+                            Some(Some(actual)) if *actual == expected => {}
+                            Some(Some(actual)) => errors.push(VerifierError::TypeMismatch { expected, actual: actual.clone() }),
+                            _ => errors.push(VerifierError::UnresolvedValueType(*operand)),
+                        }
+                    }
+                    value_types.insert(*res, Some(TirType::String));
+                }
                 TirInstr::GetIndex(res, object, index) => {
                     if !value_types.contains_key(object) {
                         errors.push(VerifierError::UndeclaredValue(*object));
@@ -1031,11 +1065,11 @@ fn verify_function_inner(
                     }
                     let object_ty = value_types.get(object).cloned().flatten();
                     let result_ty = match object_ty {
-                        Some(TirType::Array(inner)) | Some(TirType::Slice(inner)) => {
-                            Some(TirType::Slice(inner))
+                        Some(TirType::Slice(inner)) => Some(TirType::Slice(inner)),
+                        _ => {
+                            errors.push(VerifierError::GenericError("Slice requires an existing certified read view".into()));
+                            None
                         }
-                        Some(TirType::String) => Some(TirType::Slice(Box::new(TirType::UInt8))),
-                        _ => None,
                     };
                     value_types.insert(*res, result_ty);
                 }
@@ -1051,10 +1085,8 @@ fn verify_function_inner(
                     }
                     value_types.insert(*res, Some(TirType::Int64));
                 }
-                TirInstr::Bytes(res, object) => {
-                    if !value_types.contains_key(object) {
-                        errors.push(VerifierError::UndeclaredValue(*object));
-                    }
+                TirInstr::Bytes(res, _) => {
+                    errors.push(VerifierError::GenericError("legacy owning Bytes is not permitted; use BorrowReadBytes".into()));
                     value_types.insert(*res, Some(TirType::Slice(Box::new(TirType::UInt8))));
                 }
                 TirInstr::ArrayPush(res, array, value) => {
@@ -1160,24 +1192,22 @@ fn verify_read_return_provenance(
             "read slice return must derive from its declared parameter on every path".into(),
         )
     };
-    let Some(parameter) = func.return_borrow else {
-        return if matches!(&func.return_type, TirType::Slice(_)) {
-            Err(error())
-        } else {
-            Ok(())
-        };
+    let parameter = func.return_provenance.borrowed_parameter();
+    let source = match func.return_provenance {
+        TirReturnProvenance::Owned => return if matches!(&func.return_type, TirType::Slice(_)) { Err(error()) } else { Ok(()) },
+        TirReturnProvenance::Static => {
+            if func.is_extern || !matches!(&func.return_type, TirType::Slice(item) if matches!(item.as_ref(), TirType::Bool | TirType::Int64 | TirType::UInt64 | TirType::UInt8 | TirType::Float64)) { return Err(error()); }
+            None
+        }
+        TirReturnProvenance::Borrowed(index) => {
+            let (source, ty) = func.params.get(index).ok_or_else(error)?;
+            if !matches!(ty, TirType::Slice(_)) || ty != &func.return_type || func.is_extern
+                || (func.inout_params.get(index).copied().unwrap_or(false) && exclusive_slice_element(func, index).is_none()) {
+                return Err(error());
+            }
+            Some(*source)
+        }
     };
-    let Some((source, ty)) = func.params.get(parameter) else {
-        return Err(error());
-    };
-    if !matches!(ty, TirType::Slice(_))
-        || ty != &func.return_type
-        || func.is_extern
-        || (func.inout_params.get(parameter).copied().unwrap_or(false)
-            && exclusive_slice_element(func, parameter).is_none())
-    {
-        return Err(error());
-    }
     let entry = func.blocks.first().ok_or_else(error)?.id;
 
     // Storage whose address can be exposed to a writer is not a reliable
@@ -1206,7 +1236,7 @@ fn verify_read_return_provenance(
     let mut states = HashMap::from([(
         entry,
         State {
-            values: HashSet::from([*source]),
+            values: source.into_iter().collect(),
             slots: HashSet::new(),
         },
     )]);
@@ -1232,25 +1262,21 @@ fn verify_read_return_provenance(
                 TirInstr::Slice(value, object, _, _) => {
                     Some((*value, state.values.contains(object)))
                 }
-                TirInstr::ReadInoutSlice(value, index, _, _) => Some((*value, *index == parameter)),
+                TirInstr::ReadInoutSlice(value, index, _, _) => Some((*value, Some(*index) == parameter)),
                 TirInstr::BorrowSliceInout(value, TirSliceSource::Parameter(index), _, _) => {
-                    Some((*value, *index == parameter))
+                    Some((*value, Some(*index) == parameter))
                 }
                 TirInstr::Call(value, target, args) => {
-                    let proven = functions
-                        .get(target)
-                        .and_then(|callee| {
-                            if !matches!(&callee.return_type, TirType::Slice(_)) {
-                                return None;
-                            }
-                            let parameter = callee.return_borrow?;
-                            args.get(parameter)
-                        })
-                        .is_some_and(|arg| state.values.contains(arg));
+                    let proven = functions.get(target).is_some_and(|callee| match callee.return_provenance {
+                        TirReturnProvenance::Static => true,
+                        TirReturnProvenance::Borrowed(index) => args.get(index).is_some_and(|arg| state.values.contains(arg)),
+                        TirReturnProvenance::Owned => false,
+                    });
                     Some((*value, proven))
                 }
                 // All other producers lose the proof, including aggregate
                 // projections, bytes(), and indirect calls without contracts.
+                TirInstr::Const(v, TirConst::StaticBytes(_) | TirConst::StaticArray(_)) => Some((*v, true)),
                 TirInstr::Const(v, _)
                 | TirInstr::Make(v, _, _, _)
                 | TirInstr::MakeStruct(v, _, _)
@@ -1260,8 +1286,11 @@ fn verify_read_return_provenance(
                 | TirInstr::Unwrap(v, _, _, _)
                 | TirInstr::BorrowInout(v, _)
                 | TirInstr::BorrowReadArray(v, _)
+                | TirInstr::BorrowReadBytes(v, _)
                 | TirInstr::BorrowReadFieldArray(v, _, _, _, _)
+                | TirInstr::BorrowReadFieldBytes(v, _, _, _, _)
                 | TirInstr::ProjectReadIndexArray(v, _, _, _, _)
+                | TirInstr::ProjectReadIndexBytes(v, _, _, _, _)
                 | TirInstr::BorrowSliceInout(v, _, _, _)
                 | TirInstr::BorrowProjectedSliceInout(v, _, _, _, _)
                 | TirInstr::InoutSliceGet(v, _, _)
@@ -1281,6 +1310,7 @@ fn verify_read_return_provenance(
                 | TirInstr::Or(v, _, _)
                 | TirInstr::Not(v, _)
                 | TirInstr::GetIndex(v, _, _)
+                | TirInstr::StringScalarAt(v, _, _)
                 | TirInstr::Len(v, _)
                 | TirInstr::Size(v, _)
                 | TirInstr::Bytes(v, _)
@@ -1329,6 +1359,8 @@ struct TirReadOrigin {
     // Read-only downgrades retain the VM's exact exclusive element contract.
     // This may-fact survives slicing, forwarding and control-flow joins.
     may_have_element_contract: bool,
+    // Byte views and static storage remain immutable terminals after forwarding.
+    may_be_immutable_terminal: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1352,8 +1384,11 @@ fn read_value_def(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::BorrowProjectedSliceInout(v, _, _, _, _)
         | TirInstr::ReadInoutSlice(v, _, _, _)
         | TirInstr::BorrowReadArray(v, _)
+        | TirInstr::BorrowReadBytes(v, _)
         | TirInstr::BorrowReadFieldArray(v, _, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(v, _, _, _, _)
         | TirInstr::ProjectReadIndexArray(v, _, _, _, _)
+        | TirInstr::ProjectReadIndexBytes(v, _, _, _, _)
         | TirInstr::InoutSliceGet(v, _, _)
         | TirInstr::InoutSliceLen(v, _)
         | TirInstr::Call(v, _, _)
@@ -1372,6 +1407,7 @@ fn read_value_def(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::Or(v, _, _)
         | TirInstr::Not(v, _)
         | TirInstr::GetIndex(v, _, _)
+        | TirInstr::StringScalarAt(v, _, _)
         | TirInstr::Slice(v, _, _, _)
         | TirInstr::Len(v, _)
         | TirInstr::Size(v, _)
@@ -1392,7 +1428,9 @@ fn read_value_used(instr: &TirInstr, value: TirValueId) -> bool {
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
         | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::BorrowReadBytes(_, _)
         | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(_, _, _, _, _)
         | TirInstr::MakeClosureRef(_, _, _)
         | TirInstr::MakeClosureInout(_, _, _)
         | TirInstr::InoutSliceLen(_, _) => false,
@@ -1421,7 +1459,9 @@ fn read_value_used(instr: &TirInstr, value: TirValueId) -> bool {
         | TirInstr::And(_, a, b)
         | TirInstr::Or(_, a, b)
         | TirInstr::GetIndex(_, a, b)
+        | TirInstr::StringScalarAt(_, a, b)
         | TirInstr::ProjectReadIndexArray(_, a, b, _, _)
+        | TirInstr::ProjectReadIndexBytes(_, a, b, _, _)
         | TirInstr::ArrayPush(_, a, b)
         | TirInstr::BorrowSliceInout(_, _, a, b)
         | TirInstr::ReadInoutSlice(_, _, a, b)
@@ -1437,7 +1477,9 @@ fn read_slot_used(instr: &TirInstr, slot: TirSlotId) -> bool {
         TirInstr::Load(_, id)
         | TirInstr::BorrowInout(_, id)
         | TirInstr::BorrowReadArray(_, id)
-        | TirInstr::BorrowReadFieldArray(_, id, _, _, _) => *id == slot,
+        | TirInstr::BorrowReadBytes(_, id)
+        | TirInstr::BorrowReadFieldArray(_, id, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(_, id, _, _, _) => *id == slot,
         TirInstr::BorrowSliceInout(_, TirSliceSource::Owner(id), _, _)
         | TirInstr::BorrowProjectedSliceInout(_, id, _, _, _) => *id == slot,
         TirInstr::MakeClosureRef(_, _, captures) | TirInstr::MakeClosureInout(_, _, captures) => {
@@ -1517,6 +1559,24 @@ fn tir_read_location_live(
 /// Verify frame read loans and incoming read parameters independently of
 /// bytecode lowering. The may-analysis detects any reachable conflicting live origin;
 /// the separate read-return must-analysis proves the declared return source.
+fn may_produce_static_storage(target: TirFunctionId, functions: &HashMap<TirFunctionId, &TirFunction>) -> bool {
+    let mut pending = vec![target];
+    let mut visited = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) { continue; }
+        let Some(function) = functions.get(&id) else { continue; };
+        if function.return_provenance == TirReturnProvenance::Static { return true; }
+        for instr in function.blocks.iter().flat_map(|block| &block.instrs) {
+            match instr {
+                TirInstr::Const(_, TirConst::StaticBytes(_) | TirConst::StaticArray(_)) => return true,
+                TirInstr::Call(_, callee, _) => pending.push(*callee),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn verify_tir_frame_read_loans(
     func: &TirFunction,
     functions: &HashMap<TirFunctionId, &TirFunction>,
@@ -1529,15 +1589,19 @@ fn verify_tir_frame_read_loans(
         .iter()
         .flat_map(|b| &b.instrs)
         .any(|instr| match instr {
-            TirInstr::ReadInoutSlice(_, _, _, _)
+            TirInstr::Const(_, TirConst::StaticBytes(_) | TirConst::StaticArray(_))
+            | TirInstr::Slice(_, _, _, _)
+            | TirInstr::ReadInoutSlice(_, _, _, _)
             | TirInstr::BorrowReadArray(_, _)
+            | TirInstr::BorrowReadBytes(_, _)
             | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+            | TirInstr::BorrowReadFieldBytes(_, _, _, _, _)
             | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexBytes(_, _, _, _, _)
             | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _) => true,
             TirInstr::Call(_, target, _) => functions.get(target).is_some_and(|target| {
                 target
-                    .return_borrow
-                    .is_some_and(|i| exclusive_slice_element(target, i).is_some())
+                    .return_provenance != TirReturnProvenance::Owned
             }),
             _ => false,
         })
@@ -1575,6 +1639,8 @@ fn verify_tir_frame_read_loans(
             changed |= before != entry.read.len() + entry.exclusive.len();
             changed |= value.may_have_element_contract && !entry.may_have_element_contract;
             entry.may_have_element_contract |= value.may_have_element_contract;
+            changed |= value.may_be_immutable_terminal && !entry.may_be_immutable_terminal;
+            entry.may_be_immutable_terminal |= value.may_be_immutable_terminal;
         }
         changed
     }
@@ -1600,6 +1666,7 @@ fn verify_tir_frame_read_loans(
                     // The caller tracks any certificate across return_borrow.
                     // Incoming read parameters cannot be locally projected.
                     may_have_element_contract: false,
+                    may_be_immutable_terminal: false,
                 },
             );
         }
@@ -1708,18 +1775,25 @@ fn verify_tir_frame_read_loans(
                     }
                     result.exclusive.insert(TirSliceSource::Owner(*slot));
                 }
+                TirInstr::Const(_, TirConst::StaticBytes(_) | TirConst::StaticArray(_)) => {
+                    result.read.insert(TirSliceSource::Static);
+                    result.may_be_immutable_terminal = true;
+                }
                 TirInstr::BorrowSliceInout(_, source, _, _) => {
+                    if *source == TirSliceSource::Static { return Err(unsupported()); }
                     result.exclusive.insert(*source);
                 }
                 TirInstr::BorrowProjectedSliceInout(_, slot, parent, start, end) => {
                     let owner = TirSliceSource::Owner(*slot);
                     let origin = state.values.get(parent).ok_or_else(unsupported)?;
+                    if origin.may_be_immutable_terminal { return Err(VerifierError::GenericError("cannot promote or reproject immutable byte view or static storage".into())); }
                     if origin.may_have_element_contract {
                         return Err(VerifierError::GenericError(
                             "cannot promote a downgraded exclusive slice descriptor".into(),
                         ));
                     }
                     if bound_slots.contains(slot)
+                        || slot_types.get(slot) == Some(&TirType::String)
                         || !state.initialized.contains(slot)
                         || origin.read != HashSet::from([owner])
                         || !origin.exclusive.is_empty()
@@ -1757,7 +1831,9 @@ fn verify_tir_frame_read_loans(
                     result.exclusive.insert(owner);
                 }
                 TirInstr::BorrowReadArray(_, slot)
-                | TirInstr::BorrowReadFieldArray(_, slot, _, _, _) => {
+                | TirInstr::BorrowReadBytes(_, slot)
+                | TirInstr::BorrowReadFieldArray(_, slot, _, _, _)
+                | TirInstr::BorrowReadFieldBytes(_, slot, _, _, _) => {
                     if !state.initialized.contains(slot) {
                         return Err(unsupported());
                     }
@@ -1781,13 +1857,16 @@ fn verify_tir_frame_read_loans(
                         return Err(conflict());
                     }
                     result.read.insert(owner);
+                    result.may_be_immutable_terminal = matches!(instr, TirInstr::BorrowReadBytes(..) | TirInstr::BorrowReadFieldBytes(..));
                 }
                 TirInstr::ReadInoutSlice(_, parameter, _, _) => {
                     result.read.insert(TirSliceSource::Parameter(*parameter));
                     result.may_have_element_contract = true;
                 }
-                TirInstr::ProjectReadIndexArray(_, parent, index, _, _) => {
+                TirInstr::ProjectReadIndexArray(_, parent, index, _, _)
+                | TirInstr::ProjectReadIndexBytes(_, parent, index, _, _) => {
                     let origin = state.values.get(parent).ok_or_else(unsupported)?;
+                    if origin.may_be_immutable_terminal { return Err(VerifierError::GenericError("cannot promote or reproject immutable byte view or static storage".into())); }
                     if origin.may_have_element_contract {
                         return Err(VerifierError::GenericError(
                             "cannot project a downgraded exclusive slice descriptor".into(),
@@ -1797,7 +1876,8 @@ fn verify_tir_frame_read_loans(
                         || !origin.exclusive.is_empty()
                         || origin.read.iter().any(|source| {
                             !matches!(source,
-                            TirSliceSource::Owner(slot) if !bound_slots.contains(slot))
+                            TirSliceSource::Owner(slot) if !bound_slots.contains(slot)
+                                && slot_types.get(slot) != Some(&TirType::String))
                         })
                         || state
                             .values
@@ -1807,6 +1887,7 @@ fn verify_tir_frame_read_loans(
                         return Err(unsupported());
                     }
                     result.read = origin.read.clone();
+                    result.may_be_immutable_terminal = matches!(instr, TirInstr::ProjectReadIndexBytes(..));
                 }
                 TirInstr::Slice(_, object, start, end) => {
                     if [start, end]
@@ -1815,10 +1896,11 @@ fn verify_tir_frame_read_loans(
                     {
                         return Err(unsupported());
                     }
-                    if let Some(origin) = state.values.get(object) {
-                        result.read = origin.read.clone();
-                        result.may_have_element_contract = origin.may_have_element_contract;
-                    }
+                    let origin = state.values.get(object).filter(|o| !o.read.is_empty() && o.exclusive.is_empty())
+                        .ok_or_else(|| VerifierError::GenericError("Slice requires certified read provenance".into()))?;
+                    result.read = origin.read.clone();
+                    result.may_have_element_contract = origin.may_have_element_contract;
+                    result.may_be_immutable_terminal = origin.may_be_immutable_terminal;
                 }
                 TirInstr::Call(_, target, args) => {
                     let target = functions.get(target).ok_or_else(unsupported)?;
@@ -1842,15 +1924,20 @@ fn verify_tir_frame_read_loans(
                             }
                         }
                     }
-                    if let Some((index, source)) = target.return_borrow.and_then(|index| {
+                    if let Some((index, source)) = target.return_provenance.borrowed_parameter().and_then(|index| {
                         args.get(index)
                             .and_then(|v| state.values.get(v))
                             .map(|source| (index, source))
                     }) {
                         result.read.extend(source.read.iter().copied());
                         result.read.extend(source.exclusive.iter().copied());
+                        result.may_be_immutable_terminal = source.may_be_immutable_terminal;
                         result.may_have_element_contract = source.may_have_element_contract
                             || exclusive_slice_element(target, index).is_some();
+                    }
+                    if target.return_provenance != TirReturnProvenance::Owned && may_produce_static_storage(target.id, functions) {
+                        result.read.insert(TirSliceSource::Static);
+                        result.may_be_immutable_terminal = true;
                     }
                 }
                 TirInstr::MakeClosureRef(_, _, slots) | TirInstr::MakeClosureInout(_, _, slots) => {
@@ -2074,7 +2161,7 @@ fn verify_exclusive_call_borrows(
         && !func
             .return_type
             .is_owned_read_element_with_nominal_layouts(layouts, enums)
-        && !func.return_borrow.is_some_and(|index| {
+        && !func.return_provenance.borrowed_parameter().is_some_and(|index| {
             exclusive_slice_element(func, index)
                 .is_some_and(|ty| func.return_type == TirType::Slice(Box::new(ty)))
         })
@@ -2091,7 +2178,9 @@ fn verify_exclusive_call_borrows(
                 | TirInstr::Load(_, _)
                 | TirInstr::BorrowInout(_, _)
                 | TirInstr::BorrowReadArray(_, _)
+                | TirInstr::BorrowReadBytes(_, _)
                 | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+                | TirInstr::BorrowReadFieldBytes(_, _, _, _, _)
                 | TirInstr::MakeClosureRef(_, _, _)
                 | TirInstr::MakeClosureInout(_, _, _)
                 | TirInstr::InoutSliceLen(_, _) => {}
@@ -2146,7 +2235,9 @@ fn verify_exclusive_call_borrows(
                 TirInstr::Set(_, obj, _, value)
                 | TirInstr::ArrayPush(_, obj, value)
                 | TirInstr::GetIndex(_, obj, value)
+                | TirInstr::StringScalarAt(_, obj, value)
                 | TirInstr::ProjectReadIndexArray(_, obj, value, _, _)
+                | TirInstr::ProjectReadIndexBytes(_, obj, value, _, _)
                 | TirInstr::Add(_, obj, value)
                 | TirInstr::Sub(_, obj, value)
                 | TirInstr::Mul(_, obj, value)
@@ -2463,7 +2554,9 @@ fn instruction_escapes_borrowed_closure(
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
         | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::BorrowReadBytes(_, _)
         | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(_, _, _, _, _)
         | TirInstr::Store(_, _)
         | TirInstr::MakeClosureRef(_, _, _)
         | TirInstr::MakeClosureInout(_, _, _)
@@ -2509,7 +2602,9 @@ fn instruction_escapes_borrowed_closure(
         TirInstr::Unwrap(_, object, _, _) => contains(object),
         TirInstr::Set(_, object, _, value)
         | TirInstr::GetIndex(_, object, value)
+        | TirInstr::StringScalarAt(_, object, value)
         | TirInstr::ProjectReadIndexArray(_, object, value, _, _)
+        | TirInstr::ProjectReadIndexBytes(_, object, value, _, _)
         | TirInstr::ArrayPush(_, object, value)
         | TirInstr::Add(_, object, value)
         | TirInstr::Sub(_, object, value)

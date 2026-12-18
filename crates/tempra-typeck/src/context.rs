@@ -163,6 +163,12 @@ pub struct TypeContext {
         std::collections::BTreeMap<String, crate::callback_contract::CallbackSummary>,
     /// Candidates for a concrete, non-escaping builtin Slice observation.
     pub(crate) slice_observers: std::collections::BTreeMap<String, (usize, String)>,
+    /// Closed builtin iterator observer templates; concrete calls are checked separately.
+    pub(crate) borrowed_iterator_observers: std::collections::BTreeMap<String, usize>,
+    /// Closed direct edges, certified in declaration order from concrete observer templates.
+    pub(crate) borrowed_iterator_forwarders: std::collections::BTreeMap<String, String>,
+    /// A candidate forwarding body must resolve its single symbolic call to this target.
+    pub(crate) active_iterator_forward_target: Option<String>,
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
     pub interfaces: HashMap<String, InterfaceInfo>,
@@ -326,6 +332,11 @@ fn substitute(
 }
 
 impl TypeContext {
+    /// The actual qualified target of a certified closed iterator forwarding edge.
+    pub fn borrowed_iterator_forward_target(&self, source: &str) -> Option<&str> {
+        self.borrowed_iterator_forwarders.get(source).map(String::as_str)
+    }
+
     /// Instantiate the entire enum declaration with concrete semantic arguments.
     /// Charge all substitutions under the caller's cumulative proof budget.
     pub fn concrete_enum_variants_with_budget(
@@ -427,6 +438,9 @@ impl TypeContext {
             borrow_summaries: std::collections::BTreeMap::new(),
             callback_summaries: std::collections::BTreeMap::new(),
             slice_observers: std::collections::BTreeMap::new(),
+            borrowed_iterator_observers: std::collections::BTreeMap::new(),
+            borrowed_iterator_forwarders: std::collections::BTreeMap::new(),
+            active_iterator_forward_target: None,
             structs: HashMap::new(),
             enums: HashMap::new(),
             interfaces: HashMap::new(),
@@ -1034,6 +1048,9 @@ impl TypeContext {
         }
         if interface_name == "Iterator" {
             match ty {
+                Type::StringIter => {
+                    return Some(HashMap::from([("Item".to_string(), Type::String)]));
+                }
                 Type::ArrayIter(inner) | Type::SliceIter(inner) => {
                     let mut mappings = HashMap::new();
                     mappings.insert("Item".to_string(), (**inner).clone());
@@ -1058,8 +1075,8 @@ impl TypeContext {
                 }
                 Type::String => {
                     let mut mappings = HashMap::new();
-                    mappings.insert("Item".to_string(), Type::UInt8);
-                    mappings.insert("Iter".to_string(), Type::SliceIter(Box::new(Type::UInt8)));
+                    mappings.insert("Item".to_string(), Type::String);
+                    mappings.insert("Iter".to_string(), Type::StringIter);
                     return Some(mappings);
                 }
                 _ => {}

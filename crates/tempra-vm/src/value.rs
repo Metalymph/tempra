@@ -10,7 +10,9 @@ pub struct VmBorrow {
     pub local_id: tempra_bytecode::function::LocalId,
     /// An exclusive handle permits writes through its captured alias only.
     pub mutable: bool,
-    /// Absolute half-open interval in the owning array; None for whole-place loans.
+    /// Immutable UTF-8 terminal, never eligible for exclusive promotion.
+    pub byte_view: bool,
+    /// Absolute half-open interval in the owning array or UTF-8 buffer; None for whole-place loans.
     pub range: Option<(usize, usize)>,
     /// Reference into the verified module's exclusive element contracts.
     /// Retained across reborrows and read downgrades; no owned shape is copied.
@@ -43,17 +45,14 @@ pub enum VmValue {
     Closure(VmClosure),
     /// Non-owning borrow of a local in another active frame.
     BorrowedLocal(VmBorrow),
-    /// Read-only view of a live owner slot. Unlike Slice, this descriptor owns
-    /// neither the buffer nor an allocation retaining the frame.
+    /// Read-only view of a live owner slot. This descriptor owns neither the
+    /// buffer nor an allocation retaining the frame.
     ReadLoan(VmBorrow),
+    /// Immutable module constant, not a frame loan. External boundaries reject this internal descriptor.
+    StaticView { constant: tempra_bytecode::ConstId, start: usize, end: usize },
     Enum(String, String, Vec<VmValue>), // enum_name, variant_name, payloads
     Tuple(Vec<VmValue>),
     Array(Rc<Vec<VmValue>>),
-    Slice {
-        parent: Rc<Vec<VmValue>>,
-        start: usize,
-        end: usize,
-    },
     Struct {
         name: String,
         fields: Vec<(String, VmValue)>,
@@ -75,7 +74,7 @@ impl VmValue {
             VmValue::Enum(_, _, _) => "Enum",
             VmValue::Tuple(_) => "Tuple",
             VmValue::Array(_) => "Array",
-            VmValue::Slice { .. } | VmValue::ReadLoan(_) => "Slice",
+            VmValue::ReadLoan(_) | VmValue::StaticView { .. } => "Slice",
             VmValue::Struct { .. } => "Struct", // We could return the actual name, but matching the signature is simpler for now
         }
     }
@@ -102,6 +101,7 @@ impl fmt::Display for VmValue {
                 "<read loan frame={} local=${} range={:?}>",
                 handle.owner_frame, handle.local_id.0, handle.range
             ),
+            VmValue::StaticView { constant, start, end } => write!(f, "<static view #{} {}..{}>", constant.0, start, end),
             VmValue::Enum(_e, v, payloads) => {
                 if payloads.is_empty() {
                     write!(f, "{}", v)
@@ -133,16 +133,6 @@ impl fmt::Display for VmValue {
                         write!(f, ", ")?;
                     }
                     write!(f, "{}", v)?;
-                }
-                write!(f, "]")
-            }
-            VmValue::Slice { parent, start, end } => {
-                write!(f, "[")?;
-                for i in *start..*end {
-                    if i > *start {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}", parent[i])?;
                 }
                 write!(f, "]")
             }

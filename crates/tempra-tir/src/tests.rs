@@ -1604,7 +1604,7 @@ fn a3_2a_tir_join_fixture(other_owner: bool) -> TirModule {
     let first = function.add_param(slice.clone());
     let second = function.add_param(slice.clone());
     let flag = function.add_param(TirType::Bool);
-    function.func.return_borrow = Some(0);
+    function.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
     let entry = function.new_block();
     let yes = function.new_block();
     let no = function.new_block();
@@ -1642,7 +1642,7 @@ fn a3_2a_tir_different_origin_at_join_is_rejected() {
 fn a3_2a_tir_missing_or_forged_origin_is_rejected() {
     let mut module = a3_2a_tir_join_fixture(false);
     for contract in [None, Some(1), Some(2), Some(usize::MAX)] {
-        module.functions[0].return_borrow = contract;
+        module.functions[0].return_provenance = contract.map_or(crate::ir::TirReturnProvenance::Owned, crate::ir::TirReturnProvenance::Borrowed);
         let errors = verify_module(&module).unwrap_err();
         assert!(format!("{errors:?}").contains("read slice return must derive"));
     }
@@ -1654,7 +1654,7 @@ fn a3_2a_tir_local_array_cannot_satisfy_return_contract() {
     let slice = TirType::Slice(Box::new(TirType::Int64));
     let mut function = module.new_function("escape", slice.clone());
     function.add_param(slice);
-    function.func.return_borrow = Some(0);
+    function.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
     let entry = function.new_block();
     function.set_current_block(entry);
     let item = function.build_const(TirConst::Int64(7)).unwrap();
@@ -1675,7 +1675,7 @@ fn a3_2b1_tir_downgrade_fixture(conflict: bool) -> TirModule {
     let mut module = ModuleBuilder::new();
     let mut function = module.new_function("normalize", slice.clone());
     function.add_inout_param(slice);
-    function.func.return_borrow = Some(0);
+    function.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
     let block = function.new_block();
     function.set_current_block(block);
     let zero = function.build_const(TirConst::Int64(0)).unwrap();
@@ -1834,7 +1834,7 @@ fn a3_2b2_f01_tir_rejects_whole_array_read_return_contract() {
     f.build_bind_inout(slot, 0).unwrap();
     let view = f.build_borrow_read_array(slot).unwrap();
     f.build_ret(Some(view)).unwrap();
-    f.func.return_borrow = Some(0);
+    f.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
     module.add_function(f.build());
     let errors = verify_module(&module.module).unwrap_err();
     assert!(format!("{errors:?}").contains("read slice return must derive"));
@@ -2353,7 +2353,7 @@ fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> T
     let slice = TirType::Slice(Box::new(array.clone()));
     let mut observe = module.new_function("observe", slice.clone());
     observe.add_inout_param(slice.clone());
-    observe.func.return_borrow = Some(0);
+    observe.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
     let entry = observe.new_block();
     observe.set_current_block(entry);
     let zero = observe.build_const(TirConst::Int64(0)).unwrap();
@@ -2365,7 +2365,7 @@ fn a4_1c_review_fixture(origin: ReviewReadOrigin, action: ReviewProjection) -> T
 
     let mut forward = module.new_function("forward", slice.clone());
     let input = forward.add_param(slice.clone());
-    forward.func.return_borrow = Some(0);
+    forward.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
     let entry = forward.new_block();
     forward.set_current_block(entry);
     forward.build_ret(Some(input)).unwrap();
@@ -2476,5 +2476,126 @@ fn a4_1c_review_preserves_supported_reads_and_fresh_promotion() {
     }
     for origin in [ReviewReadOrigin::Downgraded, ReviewReadOrigin::Forwarded, ReviewReadOrigin::Joined] {
         verify_module(&a4_1c_review_fixture(origin, ReviewProjection::Observe)).unwrap();
+    }
+}
+
+fn a4_1df_tir_byte_view_fixture(overwrite: bool, slot_type: TirType) -> TirModule {
+    let mut builder = ModuleBuilder::new();
+    let mut function = builder.new_function("main", TirType::Int64);
+    let entry = function.new_block();
+    function.set_current_block(entry);
+    let slot = function.build_slot(slot_type.clone(), Some("text")).unwrap();
+    let initial = match slot_type {
+        TirType::String => TirConst::String("hé".into()),
+        _ => TirConst::Int64(1),
+    };
+    let initial = function.build_const(initial).unwrap();
+    function.build_store(slot, initial).unwrap();
+    let view = function.build_borrow_read_bytes(slot).unwrap();
+    if overwrite {
+        function.build_store(slot, initial).unwrap();
+    }
+    let len = function.build_len(view).unwrap();
+    function.build_ret(Some(len)).unwrap();
+    builder.add_function(function.build());
+    builder.module
+}
+
+#[test]
+fn a4_1df_tir_byte_view_requires_a_live_string_slot() {
+    assert!(verify_module(&a4_1df_tir_byte_view_fixture(false, TirType::String)).is_ok());
+    let wrong = verify_module(&a4_1df_tir_byte_view_fixture(false, TirType::Int64)).unwrap_err();
+    assert!(wrong.iter().any(|e| format!("{e:?}").contains("frame-owned String")));
+    let conflict = verify_module(&a4_1df_tir_byte_view_fixture(true, TirType::String)).unwrap_err();
+    assert!(conflict.iter().any(|e| format!("{e:?}").contains("conflicting write")));
+}
+
+#[test]
+fn a4_1df_tir_rejects_legacy_owning_bytes_and_raw_array_slice() {
+    for bytes in [false, true] {
+        let mut module = ModuleBuilder::new();
+        let mut f = module.new_function("probe", TirType::Unit);
+        let block = f.new_block();
+        f.set_current_block(block);
+        if bytes {
+            let text = f.build_const(TirConst::String("é".into())).unwrap();
+            f.build_bytes(text).unwrap();
+        } else {
+            let array = f.build_make(TirType::Array(Box::new(TirType::Int64)), None, vec![]).unwrap();
+            let zero = f.build_const(TirConst::Int64(0)).unwrap();
+            f.build_slice(array, zero, zero).unwrap();
+        }
+        f.build_ret(None).unwrap();
+        module.add_function(f.build());
+        let errors = verify_module(&module.module).unwrap_err();
+        assert!(format!("{errors:?}").contains(if bytes { "legacy owning Bytes" } else { "existing certified read view" }));
+    }
+}
+
+#[test]
+fn a4_1df_tir_projected_byte_view_cannot_be_promoted_after_join_and_forward() {
+    for promote in [false, true] {
+        let mut module = ModuleBuilder::new();
+        module.module.owned_struct_layouts.insert("Record".into(), [
+            ("raw".into(), TirType::Array(Box::new(TirType::UInt8))),
+            ("text".into(), TirType::String),
+        ].into());
+        let slice = TirType::Slice(Box::new(TirType::UInt8));
+        let mut forward = module.new_function("forward", slice.clone());
+        let input = forward.add_param(slice.clone());
+        forward.func.return_provenance = crate::ir::TirReturnProvenance::Borrowed(0);
+        let entry = forward.new_block();
+        forward.set_current_block(entry);
+        forward.build_ret(Some(input)).unwrap();
+        let forward_id = forward.func.id;
+        module.add_function(forward.build());
+        let mut write = module.new_function("write", TirType::Unit);
+        write.add_inout_param(slice.clone());
+        let entry = write.new_block();
+        write.set_current_block(entry);
+        write.build_ret(None).unwrap();
+        let write_id = write.func.id;
+        module.add_function(write.build());
+        let root_ty = TirType::Struct("Record".into());
+        let mut main = module.new_function("main", TirType::Unit);
+        let input = main.add_param(root_ty.clone());
+        let flag = main.add_param(TirType::Bool);
+        let entry = main.new_block();
+        main.set_current_block(entry);
+        let root = main.build_slot(root_ty, Some("root")).unwrap();
+        let slot = main.build_slot(slice, Some("view")).unwrap();
+        main.build_store(root, input).unwrap();
+        let zero = main.build_const(TirConst::Int64(0)).unwrap();
+        let one = main.build_const(TirConst::Int64(1)).unwrap();
+        let yes = main.new_block();
+        let no = main.new_block();
+        let join = main.new_block();
+        main.build_condbr(flag, yes, no).unwrap();
+        main.set_current_block(yes);
+        let raw = main.build_borrow_read_field_array(root, "Record".into(), "raw".into(), TirType::UInt8).unwrap();
+        main.build_store(slot, raw).unwrap();
+        main.build_br(join).unwrap();
+        main.set_current_block(no);
+        let bytes = main.build_borrow_read_field_bytes(root, "Record".into(), vec!["text".into()]).unwrap();
+        main.build_store(slot, bytes).unwrap();
+        main.build_br(join).unwrap();
+        main.set_current_block(join);
+        let view = main.build_load(slot).unwrap();
+        let view = main.build_call(forward_id, vec![view]).unwrap();
+        let view = main.build_slice(view, zero, one).unwrap();
+        if promote {
+            let loan = main.build_borrow_projected_slice_inout(root, view, zero, one).unwrap();
+            main.build_call(write_id, vec![loan]).unwrap();
+        } else {
+            main.build_len(view).unwrap();
+        }
+        main.build_ret(None).unwrap();
+        module.add_function(main.build());
+        if promote {
+            let error = verify_module(&module.module).unwrap_err();
+            assert!(format!("{error:?}").contains("immutable byte view"), "{error:?}");
+        } else {
+            verify_module(&module.module).unwrap();
+        }
     }
 }

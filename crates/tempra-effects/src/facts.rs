@@ -311,8 +311,11 @@ fn defined_value(instruction: &TirInstr) -> Option<(TirValueId, Option<&TirConst
         | TirInstr::InoutSliceGet(value, _, _)
         | TirInstr::ReadInoutSlice(value, _, _, _)
         | TirInstr::BorrowReadArray(value, _)
+        | TirInstr::BorrowReadBytes(value, _)
         | TirInstr::BorrowReadFieldArray(value, _, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(value, _, _, _, _)
         | TirInstr::ProjectReadIndexArray(value, _, _, _, _)
+        | TirInstr::ProjectReadIndexBytes(value, _, _, _, _)
         | TirInstr::InoutSliceLen(value, _)
         | TirInstr::MakeClosureRef(value, _, _)
         | TirInstr::MakeClosureInout(value, _, _)
@@ -330,6 +333,7 @@ fn defined_value(instruction: &TirInstr) -> Option<(TirValueId, Option<&TirConst
         | TirInstr::Or(value, _, _)
         | TirInstr::Not(value, _)
         | TirInstr::GetIndex(value, _, _)
+        | TirInstr::StringScalarAt(value, _, _)
         | TirInstr::Slice(value, _, _, _)
         | TirInstr::Len(value, _)
         | TirInstr::Size(value, _)
@@ -347,6 +351,28 @@ fn exact_resource_value(constant: &TirConst) -> Option<ResourceValue> {
         TirConst::String(text) => Some(ResourceValue::Text(text.clone())),
         TirConst::Int64(port) => u16::try_from(*port).ok().map(ResourceValue::Port),
         TirConst::UInt64(port) => u16::try_from(*port).ok().map(ResourceValue::Port),
-        TirConst::Unit | TirConst::Bool(_) | TirConst::Float64(_) => None,
+        // A byte view is not a text resource, even when its backing bytes
+        // happen to be UTF-8. Never infer a native text/port binding from it.
+        TirConst::StaticBytes(_) | TirConst::StaticArray(_) | TirConst::Unit | TirConst::Bool(_) | TirConst::Float64(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod resource_constant_tests {
+    use super::*;
+
+    #[test]
+    fn a4_1df_static_bytes_are_not_exact_text_resources() {
+        for text in ["", "/tmp/resource", "hé", "443"] {
+            assert_eq!(exact_resource_value(&TirConst::StaticBytes(text.into())), None);
+            assert_eq!(
+                exact_resource_value(&TirConst::String(text.into())),
+                Some(ResourceValue::Text(text.into())),
+            );
+        }
+        assert_eq!(exact_resource_value(&TirConst::Int64(443)), Some(ResourceValue::Port(443)));
+        assert_eq!(exact_resource_value(&TirConst::UInt64(443)), Some(ResourceValue::Port(443)));
+        assert_eq!(exact_resource_value(&TirConst::Int64(-1)), None);
+        assert_eq!(exact_resource_value(&TirConst::UInt64(65536)), None);
     }
 }

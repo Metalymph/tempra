@@ -72,6 +72,100 @@ pub struct HirFunction {
     pub body: Option<HirBlock>,
 }
 
+impl HirFunction {
+    fn borrowed_iterator_parameter(&self) -> Option<&HirParameter> {
+        if self.is_extern || self.is_fallible { return None; }
+        let [generic] = self.generic_parameters.as_slice() else { return None; };
+        if generic.constraint.as_deref() != Some("Iterator") { return None; }
+        let [type_parameter, parameter] = self.parameters.as_slice() else { return None; };
+        if type_parameter.kind != ParameterKind::Type || type_parameter.name != generic.name
+            || type_parameter.is_inout || parameter.name == generic.name
+            || parameter.kind != ParameterKind::Runtime
+            || !matches!(&parameter.ty, HirType::Named(_, name) if name == &generic.name)
+        { return None; }
+        let HirType::Optional(_, result) = self.return_type.as_ref()? else { return None; };
+        if !matches!(result.as_ref(), HirType::Projection(_, base, item)
+            if item == "Item" && matches!(base.as_ref(), HirType::Named(_, name) if name == &generic.name))
+        { return None; }
+        Some(parameter)
+    }
+
+    /// A closed, non-escaping builtin iterator observer template. The caller
+    /// must additionally prove a concrete SliceIter specialization and a
+    /// certified owned item type. No indirect calls or aggregate transfer.
+    pub fn borrowed_iterator_observer(&self) -> Option<usize> {
+        let parameter = self.borrowed_iterator_parameter()?;
+        let generic = self.generic_parameters.first()?;
+        let statements = &self.body.as_ref()?.statements;
+        let (receiver, operations) = if parameter.is_inout {
+            (parameter.name.as_str(), statements.as_slice())
+        } else {
+            let (first, rest) = statements.split_first()?;
+            let HirStatement::Var(local) = first else { return None; };
+            if local.ty.is_some() || local.name == parameter.name || local.name == generic.name
+                || !matches!(&local.value, HirExpression::Name(_, name) if name == &parameter.name)
+            { return None; }
+            (local.name.as_str(), rest)
+        };
+        if operations.is_empty() { return None; }
+        for (index, statement) in operations.iter().enumerate() {
+            let expression = match statement {
+                HirStatement::Expr(value) => value,
+                HirStatement::Return(Some(value)) if index + 1 == operations.len() => value,
+                _ => return None,
+            };
+            let HirExpression::Call(call) = expression else { return None; };
+            if !call.args.is_empty() || call.type_args.is_some() || !call.inout_arguments.is_empty() {
+                return None;
+            }
+            let HirExpression::Member(member) = call.callee.as_ref() else { return None; };
+            if member.field != "next" || !matches!(member.object.as_ref(), HirExpression::Name(_, name) if name == receiver) {
+                return None;
+            }
+        }
+        Some(1)
+    }
+
+    /// Candidate single-edge forwarding body. This shape alone proves no
+    /// contract: the type checker must certify an acyclic chain to an observer
+    /// in the same module and verify the actual resolved call.
+    pub fn borrowed_iterator_forward_call(&self) -> Option<&HirCall> {
+        let parameter = self.borrowed_iterator_parameter()?;
+        let [statement] = self.body.as_ref()?.statements.as_slice() else { return None; };
+        let expression = match statement {
+            HirStatement::Expr(value) | HirStatement::Return(Some(value)) => value,
+            _ => return None,
+        };
+        let HirExpression::Call(call) = expression else { return None; };
+        let HirExpression::Name(_, target) = call.callee.as_ref() else { return None; };
+        if target == &parameter.name || target == &self.generic_parameters[0].name || call.type_args.is_some() {
+            return None;
+        }
+        let [HirCallArgument::Positional(HirExpression::Name(_, argument))] = call.args.as_slice() else { return None; };
+        if argument != &parameter.name || call.inout_arguments.first().copied().unwrap_or(false) != parameter.is_inout || call.inout_arguments.len() > 1 {
+            return None;
+        }
+        Some(call)
+    }
+}
+
+/// Checked call-site information for the split borrowed iterator ABI. This
+/// is compiler metadata, never a source-level lifetime or a runtime type.
+#[derive(Debug, Clone)]
+pub struct BorrowedIteratorCall {
+    pub target: String,
+    pub parameter_index: usize,
+    pub iterator_type: crate::Type,
+    pub inout: bool,
+}
+
+impl BorrowedIteratorCall {
+    /// Initially certify the scalar/owned String observation perimeter only.
+    pub fn supports_item(item: &crate::Type) -> bool {
+        item.is_numeric() || matches!(item, crate::Type::Bool | crate::Type::String)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HirParameter {
     pub span: Span,
@@ -357,6 +451,11 @@ pub struct HirCall {
     pub span: Span,
     pub callee: Box<HirExpression>,
     pub type_args: Option<Vec<HirType>>,
+    /// Populated only by checked direct-call specialization.
+    pub borrowed_iterator: Option<BorrowedIteratorCall>,
+    /// Qualified target of a checked symbolic iterator forwarding edge.
+    /// A concrete borrowed invocation must recheck the complete chain.
+    pub borrowed_iterator_forward_target: Option<String>,
     pub args: Vec<HirCallArgument>,
     /// Exclusive markers preserved from the source call, indexed by argument.
     pub inout_arguments: Vec<bool>,

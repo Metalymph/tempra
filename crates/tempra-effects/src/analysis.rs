@@ -1178,6 +1178,7 @@ fn classify_instruction(
         TirInstr::BorrowSliceInout(_, _, _, _)
             | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
             | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexBytes(_, _, _, _, _)
     ) {
         return Some((
             CapabilitySet::singleton(Capability::Panic)
@@ -1263,6 +1264,10 @@ fn classify_instruction(
             )
         }
         TirInstr::Div(_, _, _) => (Capability::Panic, DirectCapabilitySource::Division),
+        TirInstr::StringScalarAt(_, _, _) => {
+            return Some((CapabilitySet::singleton(Capability::Panic)
+                .union(CapabilitySet::singleton(Capability::Alloc)), DirectCapabilitySource::DynamicIndexGet));
+        }
         TirInstr::GetIndex(_, object, _) => {
             // GetIndex materializes a value. A String/tuple/enum/struct clone may
             // allocate; an array clone only retains its Rc. Missing type facts
@@ -1304,11 +1309,12 @@ fn classify_instruction(
         TirInstr::BorrowSliceInout(_, _, _, _)
         | TirInstr::BorrowProjectedSliceInout(_, _, _, _, _)
         | TirInstr::ReadInoutSlice(_, _, _, _)
-        | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => {
+        | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+        | TirInstr::ProjectReadIndexBytes(_, _, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::InoutSliceSet(_, _, _) | TirInstr::InoutSliceLen(_, _) => return None,
-        TirInstr::Slice(_, _, _, _) | TirInstr::BorrowReadFieldArray(_, _, _, _, _) => {
+        TirInstr::Slice(_, _, _, _) | TirInstr::BorrowReadFieldArray(_, _, _, _, _) | TirInstr::BorrowReadFieldBytes(_, _, _, _, _) => {
             (Capability::Panic, DirectCapabilitySource::Slice)
         }
         TirInstr::Bytes(_, _) => (Capability::Alloc, DirectCapabilitySource::Bytes),
@@ -1319,6 +1325,7 @@ fn classify_instruction(
         | TirInstr::Load(_, _)
         | TirInstr::BorrowInout(_, _)
         | TirInstr::BorrowReadArray(_, _)
+        | TirInstr::BorrowReadBytes(_, _)
         | TirInstr::Store(_, _)
         | TirInstr::Call(_, _, _)
         | TirInstr::Add(_, _, _)
@@ -1354,6 +1361,8 @@ fn record_instruction_type(
                 TirConst::UInt64(_) => TirType::UInt64,
                 TirConst::Float64(_) => TirType::Float64,
                 TirConst::String(_) => TirType::String,
+                TirConst::StaticBytes(_) => TirType::Slice(Box::new(TirType::UInt8)),
+                TirConst::StaticArray(a) => TirType::Slice(Box::new(a.item_type())),
             },
         )),
         TirInstr::Make(result, ty, _, _) => Some((*result, ty.clone())),
@@ -1407,6 +1416,7 @@ fn record_instruction_type(
             Some(TirType::String) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
             _ => None,
         },
+        TirInstr::StringScalarAt(result, _, _) => Some((*result, TirType::String)),
         TirInstr::GetIndex(result, object, _) => match value_types.get(object) {
             Some(TirType::Array(inner) | TirType::Slice(inner)) => {
                 Some((*result, (**inner).clone()))
@@ -1421,8 +1431,11 @@ fn record_instruction_type(
             Some(TirType::Array(inner)) => Some((*result, TirType::Slice(inner.clone()))),
             _ => None,
         },
-        TirInstr::BorrowReadFieldArray(result, _, _, _, element)
-        | TirInstr::ProjectReadIndexArray(result, _, _, _, element) => {
+        TirInstr::BorrowReadBytes(result, _) => Some((*result, TirType::Slice(Box::new(TirType::UInt8)))),
+        TirInstr::BorrowReadFieldBytes(result, _, _, _, element)
+        | TirInstr::BorrowReadFieldArray(result, _, _, _, element)
+        | TirInstr::ProjectReadIndexArray(result, _, _, _, element)
+        | TirInstr::ProjectReadIndexBytes(result, _, _, _, element) => {
             Some((*result, TirType::Slice(Box::new(element.clone()))))
         }
         TirInstr::ReadInoutSlice(result, parameter, _, _) => function

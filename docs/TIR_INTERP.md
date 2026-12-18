@@ -157,3 +157,16 @@ The specific active-branch state must be confirmed before claiming these tests p
 Full heap/object semantics, standard library and I/O execution, closure environments, actors/tasks, FFI, global heap lifetime management, complete v0.4 verifier, direct source execution and canonical comptime VM evaluation do not become micro-interpreter requirements by default.
 
 **Rule:** A useful small TIR interpreter is a testing tool; a safe Tempra Script runtime requires the VM's separate verified execution path.
+
+### Frame-bound UTF-8 byte views (A4.1d–f lifetime candidate)
+
+The micro-step interpreter supports `BorrowReadBytes`, byte `Slice`, `GetIndex`
+(returning `UInt8`), and `Len` for a certified byte view. A private weak slot
+reference plus a checked half-open range is propagated through local storage and
+direct calls. A slot replacement retires its previous runtime identity; no view
+owns the String or exposes a byte-vector copy. The verified module remains the
+semantic authority. Public interpreter arguments/results cannot carry frame
+loans. Unsupported array, projected and exclusive instructions remain explicit
+coverage limits rather than silently materializing an owned buffer. The HIR
+reference interpreter is separately migrated; neither interpreter is a complete
+ownership-aware execution backend yet. Pending executable validation.

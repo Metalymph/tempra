@@ -1586,3 +1586,77 @@ fn test_match_runtime_bool_wildcard() {
     "#;
     assert_eq!(assert_runs(source), Value::String("ok".to_string()));
 }
+
+#[test]
+fn a4_1df_hir_projected_and_temporary_byte_views() {
+    let source = r#"
+        struct Record { text: String }
+        struct Group { records: Array(Record) }
+        fn make() -> Group { Group { records: [Record { text: "hé" }] } }
+        fn narrow(data: Slice(UInt8)) -> Slice(UInt8) { data[1..3] }
+        fn main() -> UInt8 {
+            let group = make()
+            let first = narrow(group.records[0].text.bytes())
+            let second = narrow(make().records[0].text.bytes())
+            expect(first[0] == second[0])
+            return second[1]
+        }
+    "#;
+    assert_eq!(assert_runs(source), Value::UInt8(0xa9));
+}
+
+#[test]
+fn a4_1df_raw_hir_rejects_expired_direct_return() {
+    for source in [
+        "fn main() -> Slice(Int) { let data = [1, 2]; return data[0..1] }",
+        "fn main() -> Slice(UInt8) { return \"A\".bytes() }",
+    ] {
+        // Bypass the type checker deliberately. The runtime cannot materialize
+        // a view whose lexical owner was destroyed on return.
+        let hir = lower_file(source, &parse_source(source).unwrap());
+        let result = run(&hir);
+        assert!(matches!(result, Err(tempra_interpreter::RuntimeError::Message(message)) if message.contains("borrowed return owner expired")));
+    }
+}
+
+#[test]
+fn a4_1df_raw_hir_rejects_nested_expired_returns() {
+    for source in [
+        "fn main() -> (Slice(Int), Int) { let data = [1, 2]; return (data[0..1], 0) }",
+        "fn main() -> Slice(UInt8)? { return Some(\"A\".bytes()) }",
+    ] {
+        let hir = lower_file(source, &parse_source(source).unwrap());
+        assert!(matches!(run(&hir), Err(tempra_interpreter::RuntimeError::Message(message)) if message.contains("borrowed return owner expired")));
+    }
+}
+
+#[test]
+fn a4_1df_raw_hir_cannot_read_replaced_owner_through_old_view() {
+    let source = r#"
+        fn main() -> UInt8 {
+            var text = "A"
+            let view = text.bytes()
+            text = "B"
+            return view[0]
+        }
+    "#;
+    let hir = lower_file(source, &parse_source(source).unwrap());
+    assert!(run(&hir).is_err());
+}
+
+#[test]
+fn a4_1df_hir_array_owner_writes_preserve_value_snapshots() {
+    let source = r#"
+        fn main() -> Int {
+            var data = [1, 2, 3]
+            let snapshot = data
+            data[0] = 9
+            data[1..3] = [8, 7]
+            expect(snapshot[0] == 1)
+            expect(snapshot[1] == 2)
+            expect(snapshot[2] == 3)
+            return data[0] + data[1] + data[2]
+        }
+    "#;
+    assert_eq!(assert_runs(source), Value::Int64(24));
+}

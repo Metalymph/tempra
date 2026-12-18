@@ -204,6 +204,15 @@ pub fn indexed_projection_suffix<'a>(
     constant: &'a crate::constant::BytecodeConstant,
     layouts: &OwnedStructLayouts,
 ) -> Option<&'a [String]> {
+    indexed_read_projection_suffix(constant, layouts, false)
+}
+
+/// Decode a terminal array or immutable String path without changing its identity.
+pub fn indexed_read_projection_suffix<'a>(
+    constant: &'a crate::constant::BytecodeConstant,
+    layouts: &OwnedStructLayouts,
+    bytes: bool,
+) -> Option<&'a [String]> {
     let crate::constant::BytecodeConstant::FieldList(path) = constant else {
         return None;
     };
@@ -214,10 +223,10 @@ pub fn indexed_projection_suffix<'a>(
     if fields.is_empty()
         || fields.len() >= MAX_OWNED_LAYOUT_DEPTH
         || path.iter().any(|part| part.is_empty())
-        || !matches!(
-            projected_field_shape(layouts, owner, fields),
-            Some(OwnedReadShape::Array(_))
-        )
+        || !match (bytes, projected_field_shape(layouts, owner, fields)) {
+            (true, Some(OwnedReadShape::String)) | (false, Some(OwnedReadShape::Array(_))) => true,
+            _ => false,
+        }
     {
         return None;
     }

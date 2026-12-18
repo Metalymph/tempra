@@ -99,6 +99,7 @@ fn encode(ty: &Type, out: &mut String, depth: usize) -> Option<()> {
         Type::Option(_) => 'O',
         Type::ArrayIter(_) => 'I',
         Type::SliceIter(_) => 'J',
+        Type::StringIter => 'K',
         Type::Tuple(_) => 'T',
         Type::Result(_, _) => 'R',
         Type::Function(_, _) => 'F',
@@ -193,6 +194,7 @@ fn decode(input: &mut &str, depth: usize) -> Option<Type> {
         b'O' => Type::Option(Box::new(decode(input, depth + 1)?)),
         b'I' => Type::ArrayIter(Box::new(decode(input, depth + 1)?)),
         b'J' => Type::SliceIter(Box::new(decode(input, depth + 1)?)),
+        b'K' => Type::StringIter,
         b'T' => Type::Tuple(decode_list(input, depth + 1)?),
         b'R' => Type::Result(
             Box::new(decode(input, depth + 1)?),

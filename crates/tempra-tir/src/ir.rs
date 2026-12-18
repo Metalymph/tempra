@@ -180,6 +180,44 @@ pub enum TirConst {
     UInt64(u64),
     Float64(f64),
     String(String),
+    /// Explicit internal module-owned immutable bytes. Never emitted for ordinary source literals.
+    StaticBytes(String),
+    /// Immutable homogeneous scalar array, explicitly authored by an internal producer.
+    StaticArray(TirStaticArray),
+}
+
+/// The closed scalar storage family. No nested values, references or erased payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TirStaticArray {
+    Bool(Vec<bool>),
+    Int64(Vec<i64>),
+    UInt64(Vec<u64>),
+    UInt8(Vec<u8>),
+    Float64(Vec<f64>),
+}
+
+impl TirStaticArray {
+    pub fn item_type(&self) -> TirType {
+        match self {
+            Self::Bool(_) => TirType::Bool,
+            Self::Int64(_) => TirType::Int64,
+            Self::UInt64(_) => TirType::UInt64,
+            Self::UInt8(_) => TirType::UInt8,
+            Self::Float64(_) => TirType::Float64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bool(values) => values.len(),
+            Self::Int64(values) => values.len(),
+            Self::UInt64(values) => values.len(),
+            Self::UInt8(values) => values.len(),
+            Self::Float64(values) => values.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -194,6 +232,8 @@ pub enum TirKey {
 pub enum TirSliceSource {
     Owner(TirSlotId),
     Parameter(usize),
+    /// Immutable module storage; never a legal exclusive source.
+    Static,
 }
 
 #[derive(Debug, Clone)]
@@ -228,12 +268,18 @@ pub enum TirInstr {
     /// including a verified scalar-array BindInout alias. Bounds are applied
     /// separately with Slice, preserving operand evaluation order.
     BorrowReadArray(TirValueId, TirSlotId),
+    /// Non-owning UTF-8 byte view of a frame-owned String place.
+    BorrowReadBytes(TirValueId, TirSlotId),
     /// Read loan of an array reached through a nonempty static field path of a certified, frame-owned struct.
     /// The last operand is the claimed element type, independently verified.
     BorrowReadFieldArray(TirValueId, TirSlotId, String, Vec<String>, TirType),
+    /// Immutable UTF-8 bytes of a certified projected String place.
+    BorrowReadFieldBytes(TirValueId, TirSlotId, String, Vec<String>, TirType),
     /// Select an array inside a local frame read loan by one checked index.
     /// A nonempty suffix starts with the selected nominal type, then fields.
     ProjectReadIndexArray(TirValueId, TirValueId, TirValueId, Vec<String>, TirType),
+    /// Terminal indexed projection to immutable UTF-8 storage.
+    ProjectReadIndexBytes(TirValueId, TirValueId, TirValueId, Vec<String>, TirType),
     Store(TirSlotId, TirValueId),
 
     Call(TirValueId, TirFunctionId, Vec<TirValueId>),
@@ -263,9 +309,12 @@ pub enum TirInstr {
 
     // Array/Slice dynamic operations
     GetIndex(TirValueId, TirValueId, TirValueId), // dest, object, index
+    /// Owned one-scalar String at a checked UTF-8 byte boundary. Internal cursor operation.
+    StringScalarAt(TirValueId, TirValueId, TirValueId),
     Slice(TirValueId, TirValueId, TirValueId, TirValueId), // dest, object, start, end
     Len(TirValueId, TirValueId),                  // dest, object
     Size(TirValueId, TirValueId),                 // dest, object
+    /// Retired owning byte-view instruction. TIR verifier rejects it.
     Bytes(TirValueId, TirValueId),                // dest, object
     ArrayPush(TirValueId, TirValueId, TirValueId), // dest, array, value — produces new array with value appended
 }
@@ -285,6 +334,21 @@ pub struct TirBlock {
     pub terminator: Option<TirTerminator>,
 }
 
+/// Verified return contract. Static refers only to immutable module storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TirReturnProvenance {
+    #[default]
+    Owned,
+    Borrowed(usize),
+    Static,
+}
+
+impl TirReturnProvenance {
+    pub fn borrowed_parameter(self) -> Option<usize> {
+        match self { Self::Borrowed(index) => Some(index), _ => None }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TirFunction {
     pub id: TirFunctionId,
@@ -292,9 +356,9 @@ pub struct TirFunction {
     pub params: Vec<(TirValueId, TirType)>,
     /// Access modes, one per runtime parameter. Never a user-visible type.
     pub inout_params: Vec<bool>,
-    /// Runtime parameter supplying the read-only returned slice, if any.
+    /// Owned, parameter-derived or immutable-module read-only return.
     /// The verifier must prove this contract on every reachable return.
-    pub return_borrow: Option<usize>,
+    pub return_provenance: TirReturnProvenance,
     pub return_type: TirType,
     pub is_extern: bool,
     pub blocks: Vec<TirBlock>,

@@ -204,6 +204,8 @@ fn call_known_function_ok() {
     );
 
     let call = HirExpression::Call(HirCall {
+        borrowed_iterator: None,
+        borrowed_iterator_forward_target: None,
         span: empty_span(),
         callee: Box::new(HirExpression::Name(empty_span(), "other".to_string())),
         type_args: None,
@@ -486,6 +488,8 @@ fn lower_capture_free_closure_as_first_class_value() {
     });
 
     let call = HirExpression::Call(HirCall {
+        borrowed_iterator: None,
+        borrowed_iterator_forward_target: None,
         span,
         callee: Box::new(HirExpression::Name(span, "f".into())),
         type_args: None,
@@ -648,6 +652,8 @@ fn lower_immutable_ref_capture_preserves_hidden_parameter_order() {
                 value: closure,
             }),
             HirStatement::Return(Some(HirExpression::Call(HirCall {
+                borrowed_iterator: None,
+                borrowed_iterator_forward_target: None,
                 span,
                 callee: Box::new(HirExpression::Name(span, "f".into())),
                 type_args: None,

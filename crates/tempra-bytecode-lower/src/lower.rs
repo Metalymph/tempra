@@ -1,10 +1,19 @@
 use crate::error::BytecodeLowerError;
 use std::collections::HashMap;
-use tempra_bytecode::constant::BytecodeConstant;
+use tempra_bytecode::constant::{BytecodeConstant, BytecodeStaticArray};
 use tempra_bytecode::function::{BytecodeSignature, SignatureId};
 use tempra_bytecode::opcode::stack_effect;
 use tempra_bytecode::*;
 use tempra_tir::ir::*;
+
+fn map_return_provenance(provenance: TirReturnProvenance) -> Result<tempra_bytecode::function::BytecodeReturnProvenance, BytecodeLowerError> {
+    use tempra_bytecode::function::BytecodeReturnProvenance as Wire;
+    Ok(match provenance {
+        TirReturnProvenance::Owned => Wire::Owned,
+        TirReturnProvenance::Static => Wire::Static,
+        TirReturnProvenance::Borrowed(index) => Wire::Borrowed(u32::try_from(index).map_err(|_| BytecodeLowerError::UnsupportedType("return borrow parameter index exceeds u32".into()))?),
+    })
+}
 
 pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLowerError> {
     let verified = tempra_tir::verifier::verify_module_with_types(module)
@@ -76,15 +85,7 @@ pub fn lower_tir_module(module: &TirModule) -> Result<BytecodeModule, BytecodeLo
         bc_func.is_extern = tir_func.is_extern;
         bc_func.exclusive_slice_elements = map_exclusive_slice_elements(tir_func)?;
         bc_func.whole_place_contracts = map_whole_place_contracts(tir_func)?;
-        bc_func.return_borrow = tir_func
-            .return_borrow
-            .map(u32::try_from)
-            .transpose()
-            .map_err(|_| {
-                BytecodeLowerError::UnsupportedType(
-                    "return borrow parameter index exceeds u32".into(),
-                )
-            })?;
+        bc_func.return_provenance = map_return_provenance(tir_func.return_provenance)?;
         bc_func.inout_params = if tir_func.inout_params.is_empty() {
             vec![false; tir_func.params.len()]
         } else {
@@ -171,13 +172,7 @@ fn lower_function(
     bc_func.is_extern = tir_func.is_extern;
     bc_func.exclusive_slice_elements = map_exclusive_slice_elements(tir_func)?;
     bc_func.whole_place_contracts = map_whole_place_contracts(tir_func)?;
-    bc_func.return_borrow = tir_func
-        .return_borrow
-        .map(u32::try_from)
-        .transpose()
-        .map_err(|_| {
-            BytecodeLowerError::UnsupportedType("return borrow parameter index exceeds u32".into())
-        })?;
+    bc_func.return_provenance = map_return_provenance(tir_func.return_provenance)?;
     bc_func.inout_params = if tir_func.inout_params.is_empty() {
         vec![false; tir_func.params.len()]
     } else {
@@ -386,6 +381,21 @@ impl<'a> FunctionLowerer<'a> {
                         let id = self.bc_module.add_constant(BytecodeConstant::Float64(*f));
                         self.emit(BytecodeInstr::ConstF64(id));
                     }
+                    TirConst::StaticArray(a) => {
+                        let storage = match a {
+                            TirStaticArray::Bool(v) => BytecodeStaticArray::Bool(v.clone()),
+                            TirStaticArray::Int64(v) => BytecodeStaticArray::Int64(v.clone()),
+                            TirStaticArray::UInt64(v) => BytecodeStaticArray::UInt64(v.clone()),
+                            TirStaticArray::UInt8(v) => BytecodeStaticArray::UInt8(v.clone()),
+                            TirStaticArray::Float64(v) => BytecodeStaticArray::Float64(v.clone()),
+                        };
+                        let id = self.bc_module.add_constant(BytecodeConstant::StaticArray(storage));
+                        self.emit(BytecodeInstr::ConstStaticArray(id));
+                    }
+                    TirConst::StaticBytes(s) => {
+                        let id = self.bc_module.add_constant(BytecodeConstant::StaticBytes(s.clone()));
+                        self.emit(BytecodeInstr::ConstStaticBytes(id));
+                    }
                     TirConst::String(s) => {
                         let id = self
                             .bc_module
@@ -410,15 +420,19 @@ impl<'a> FunctionLowerer<'a> {
                 self.load_val(*value)?;
                 self.emit(BytecodeInstr::InoutSliceSet(LocalId(*parameter as u32)));
             }
-            TirInstr::BorrowReadArray(res, slot) => {
+            TirInstr::BorrowReadArray(res, slot) | TirInstr::BorrowReadBytes(res, slot) => {
                 let local = *self
                     .slot_to_local
                     .get(slot)
                     .ok_or_else(|| BytecodeLowerError::UnknownSlot(format!("${}", slot.0)))?;
-                self.emit(BytecodeInstr::BorrowReadArray(local));
+                self.emit(if matches!(instr, TirInstr::BorrowReadBytes(_, _)) {
+                    BytecodeInstr::BorrowReadBytes(local)
+                } else {
+                    BytecodeInstr::BorrowReadArray(local)
+                });
                 self.store_res(*res)?;
             }
-            TirInstr::BorrowReadFieldArray(res, slot, owner, field, _) => {
+            TirInstr::BorrowReadFieldArray(res, slot, owner, field, _) | TirInstr::BorrowReadFieldBytes(res, slot, owner, field, _) => {
                 let local = *self
                     .slot_to_local
                     .get(slot)
@@ -431,16 +445,16 @@ impl<'a> FunctionLowerer<'a> {
                     _ => BytecodeConstant::FieldList(field.clone()),
                 };
                 let field = self.bc_module.add_constant(path);
-                self.emit(BytecodeInstr::BorrowReadFieldArray(local, owner, field));
+                self.emit(if matches!(instr, TirInstr::BorrowReadFieldBytes(..)) { BytecodeInstr::BorrowReadFieldBytes(local, owner, field) } else { BytecodeInstr::BorrowReadFieldArray(local, owner, field) });
                 self.store_res(*res)?;
             }
-            TirInstr::ProjectReadIndexArray(res, parent, index, suffix, _) => {
+            TirInstr::ProjectReadIndexArray(res, parent, index, suffix, _) | TirInstr::ProjectReadIndexBytes(res, parent, index, suffix, _) => {
                 self.load_val(*parent)?;
                 self.load_val(*index)?;
                 let suffix = self
                     .bc_module
                     .add_constant(BytecodeConstant::FieldList(suffix.clone()));
-                self.emit(BytecodeInstr::ProjectReadIndexArray(suffix));
+                self.emit(if matches!(instr, TirInstr::ProjectReadIndexBytes(..)) { BytecodeInstr::ProjectReadIndexBytes(suffix) } else { BytecodeInstr::ProjectReadIndexArray(suffix) });
                 self.store_res(*res)?;
             }
             TirInstr::ReadInoutSlice(res, parameter, start, end) => {
@@ -805,6 +819,12 @@ impl<'a> FunctionLowerer<'a> {
                 self.emit(BytecodeInstr::Unwrap(variant_id, *idx));
                 self.store_res(*res)?;
             }
+            TirInstr::StringScalarAt(res, obj, idx) => {
+                self.load_val(*obj)?;
+                self.load_val(*idx)?;
+                self.emit(BytecodeInstr::StringScalarAt);
+                self.store_res(*res)?;
+            }
             TirInstr::GetIndex(res, obj, idx) => {
                 self.load_val(*obj)?;
                 self.load_val(*idx)?;
@@ -893,6 +913,7 @@ impl<'a> FunctionLowerer<'a> {
                     .get(&slot)
                     .ok_or_else(|| BytecodeLowerError::UnknownSlot(format!("${}", slot.0)))?,
                 TirSliceSource::Parameter(index) => LocalId(index as u32),
+                TirSliceSource::Static => return Err(BytecodeLowerError::UnsupportedInstr("static storage cannot be exclusively borrowed".into())),
             };
             self.load_val(start)?;
             self.load_val(end)?;
@@ -976,6 +997,7 @@ impl<'a> FunctionLowerer<'a> {
                 TirConst::UInt64(_) => Ok(BytecodeType::UInt64),
                 TirConst::Float64(_) => Ok(BytecodeType::Float64),
                 TirConst::String(_) => Ok(BytecodeType::String),
+                TirConst::StaticBytes(_) | TirConst::StaticArray(_) => Ok(BytecodeType::ReadSlice),
             },
             TirInstr::Load(_, slot_id) | TirInstr::BorrowInout(_, slot_id) => self
                 .slot_types
@@ -1016,11 +1038,15 @@ impl<'a> FunctionLowerer<'a> {
             TirInstr::Tag(_, _) => Ok(BytecodeType::String),
             TirInstr::Unwrap(_, _, _, _) => Ok(BytecodeType::Any),
             TirInstr::GetIndex(_, _, _) => Ok(BytecodeType::Any),
+            TirInstr::StringScalarAt(_, _, _) => Ok(BytecodeType::String),
             TirInstr::Slice(_, _, _, _)
             | TirInstr::ReadInoutSlice(_, _, _, _)
             | TirInstr::BorrowReadArray(_, _)
+            | TirInstr::BorrowReadBytes(_, _)
             | TirInstr::BorrowReadFieldArray(_, _, _, _, _)
-            | TirInstr::ProjectReadIndexArray(_, _, _, _, _) => Ok(BytecodeType::ReadSlice),
+            | TirInstr::BorrowReadFieldBytes(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexArray(_, _, _, _, _)
+            | TirInstr::ProjectReadIndexBytes(_, _, _, _, _) => Ok(BytecodeType::ReadSlice),
             TirInstr::Len(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Size(_, _) => Ok(BytecodeType::Int64),
             TirInstr::Bytes(_, _) => Ok(BytecodeType::ReadSlice),
@@ -1064,10 +1090,14 @@ fn get_instr_res_id(instr: &TirInstr) -> Option<TirValueId> {
         | TirInstr::Tag(id, _)
         | TirInstr::Unwrap(id, _, _, _)
         | TirInstr::GetIndex(id, _, _)
+        | TirInstr::StringScalarAt(id, _, _)
         | TirInstr::ReadInoutSlice(id, _, _, _)
         | TirInstr::BorrowReadArray(id, _)
+        | TirInstr::BorrowReadBytes(id, _)
         | TirInstr::BorrowReadFieldArray(id, _, _, _, _)
+        | TirInstr::BorrowReadFieldBytes(id, _, _, _, _)
         | TirInstr::ProjectReadIndexArray(id, _, _, _, _)
+        | TirInstr::ProjectReadIndexBytes(id, _, _, _, _)
         | TirInstr::Slice(id, _, _, _)
         | TirInstr::Len(id, _)
         | TirInstr::Size(id, _)

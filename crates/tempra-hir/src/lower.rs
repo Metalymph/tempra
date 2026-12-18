@@ -357,6 +357,8 @@ impl<'src> Lowerer<'src> {
                     .type_args
                     .as_ref()
                     .map(|args| args.iter().map(|a| self.lower_type(a)).collect()),
+                borrowed_iterator: None,
+                borrowed_iterator_forward_target: None,
                 inout_arguments: e.inout_arguments.clone(),
                 args: e
                     .arguments

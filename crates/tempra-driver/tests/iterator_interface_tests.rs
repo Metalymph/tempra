@@ -39,18 +39,22 @@ fn test_custom_iterator_success() {
 }
 
 #[test]
-fn test_string_iterator_is_byte_oriented() {
+fn test_string_iterator_yields_unicode_scalar_strings() {
     let source = r#"
+        fn take_scalar(ch: String) {}
         fn take_byte(b: UInt8) {}
 
         fn main() {
-            var it = "abc".iter();
-            let first: UInt8? = it.next();
-            let second: UInt8? = it.next();
-            let third: UInt8? = it.next();
-            let done: UInt8? = it.next();
+            var it = "Aé🔥".iter();
+            let first: String? = it.next();
+            let second: String? = it.next();
+            let third: String? = it.next();
+            let done: String? = it.next();
 
-            for b in "hello" {
+            for ch in "Aé🔥" {
+                take_scalar(ch);
+            }
+            for b in "Aé🔥".bytes() {
                 take_byte(b);
             }
         }

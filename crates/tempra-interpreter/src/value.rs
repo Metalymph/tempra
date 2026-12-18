@@ -1,6 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use tempra_hir::*;
 
 #[derive(Debug, Clone)]
@@ -28,11 +28,12 @@ pub enum Value {
     Regex(RegexValue),
     Enum(Box<EnumValue>),
     Closure(Rc<ClosureValue>),
-    Cell(Rc<RefCell<Value>>),
+    Cell(Rc<OwnerSlot>),
     Namespace(String),
     Type(Type),
     ArrayIter(ArrayIterValue),
     SliceIter(SliceIterValue),
+    StringIter { text: String, offset: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,57 +71,221 @@ pub struct CommandResultValue {
     pub success: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum SliceParent {
-    Values(Rc<RefCell<Vec<Value>>>),
-    Bytes(Rc<Vec<u8>>),
+/// Stable slot identity with a version for whole-value replacement. A stale
+/// descriptor must not resolve a new value merely because the slot survives.
+#[derive(Debug)]
+pub struct OwnerSlot {
+    value: RefCell<Value>,
+    generation: Cell<Option<u64>>,
+}
+
+impl OwnerSlot {
+    pub fn new(value: Value) -> Self {
+        Self { value: RefCell::new(value), generation: Cell::new(Some(0)) }
+    }
+
+    pub fn borrow(&self) -> Ref<'_, Value> { self.value.borrow() }
+
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, Value> { self.value.borrow_mut() }
+
+    pub(crate) fn replace(&self, value: Value) {
+        *self.value.borrow_mut() = value;
+        self.invalidate();
+    }
+
+    fn invalidate(&self) {
+        // Exhaustion fails closed, rather than wrapping and reviving a loan.
+        self.generation.set(self.generation.get().and_then(|n| n.checked_add(1)));
+    }
+}
+
+/// A read or exclusive view resolves a lexical owner slot at use time.
+/// The descriptor never retains the slot or its backing buffer.
+#[derive(Debug, Clone)]
+pub struct BorrowPlace {
+    root: Weak<OwnerSlot>,
+    generation: Option<u64>,
+    path: Vec<PlaceStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlaceStep {
+    Field(String),
+    Index(usize),
+}
+
+impl PartialEq for BorrowPlace {
+    fn eq(&self, other: &Self) -> bool {
+        self.root.ptr_eq(&other.root) && self.generation == other.generation && self.path == other.path
+    }
+}
+
+impl BorrowPlace {
+    pub(crate) fn new(root: &Rc<OwnerSlot>) -> Self {
+        Self { root: Rc::downgrade(root), generation: root.generation.get(), path: Vec::new() }
+    }
+
+    fn live_root(&self) -> Option<Rc<OwnerSlot>> {
+        let root = self.root.upgrade()?;
+        (self.generation.is_some() && self.generation == root.generation.get()).then_some(root)
+    }
+
+    pub(crate) fn field(mut self, field: String) -> Self {
+        self.path.push(PlaceStep::Field(field));
+        self
+    }
+
+    pub(crate) fn index(mut self, index: usize) -> Self {
+        self.path.push(PlaceStep::Index(index));
+        self
+    }
+
+    pub(crate) fn with_value<T>(&self, f: impl FnOnce(&Value) -> T) -> Option<T> {
+        fn visit<T, F: FnOnce(&Value) -> T>(value: &Value, path: &[PlaceStep], f: F) -> Option<T> {
+            match path.split_first() {
+                None => Some(f(value)),
+                Some((PlaceStep::Field(field), rest)) => match value {
+                    Value::Struct(record) => visit(record.fields.get(field)?, rest, f),
+                    _ => None,
+                },
+                Some((PlaceStep::Index(index), rest)) => match value {
+                    Value::Array(array) => {
+                        let values = array.try_borrow().ok()?;
+                        visit(values.get(*index)?, rest, f)
+                    }
+                    _ => None,
+                },
+            }
+        }
+        let root = self.live_root()?;
+        let value = root.value.try_borrow().ok()?;
+        visit(&value, &self.path, f)
+    }
+
+    /// Detach owning copies on every array edge of a mutable projection.
+    /// A mutation through an existing exclusive view keeps its descriptor
+    /// generation; an ordinary owner write invalidates prior views.
+    pub(crate) fn mutate_array(&self, invalidate: bool, f: impl FnOnce(&mut Vec<Value>) -> Option<()>) -> Option<()> {
+        fn visit<F: FnOnce(&mut Vec<Value>) -> Option<()>>(value: &mut Value, path: &[PlaceStep], f: F) -> Option<()> {
+            match path.split_first() {
+                None => match value {
+                    Value::Array(array) => {
+                        drop(array.try_borrow().ok()?);
+                        f(Rc::make_mut(array).get_mut())
+                    }
+                    _ => None,
+                },
+                Some((PlaceStep::Field(field), rest)) => match value {
+                    Value::Struct(record) => visit(record.fields.get_mut(field)?, rest, f),
+                    _ => None,
+                },
+                Some((PlaceStep::Index(index), rest)) => match value {
+                    Value::Array(array) => {
+                        drop(array.try_borrow().ok()?);
+                        visit(Rc::make_mut(array).get_mut().get_mut(*index)?, rest, f)
+                    }
+                    _ => None,
+                },
+            }
+        }
+        let root = self.live_root()?;
+        let mut value = root.value.try_borrow_mut().ok()?;
+        visit(&mut value, &self.path, f)?;
+        if invalidate { root.invalidate(); }
+        Some(())
+    }
+
+    pub(crate) fn array(&self) -> Option<Rc<RefCell<Vec<Value>>>> {
+        self.with_value(|value| match value {
+            Value::Array(array) => Some(array.clone()),
+            _ => None,
+        }).flatten()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum SliceParent {
+    Values(BorrowPlace),
+    Bytes(BorrowPlace),
+}
+
+#[derive(Debug, Clone)]
 pub struct SliceValue {
     pub parent: SliceParent,
     pub start: usize,
     pub end: usize,
 }
 
+impl PartialEq for SliceValue {
+    fn eq(&self, other: &Self) -> bool {
+        if self.start != other.start || self.end != other.end || !self.is_live() || !other.is_live() {
+            return false;
+        }
+        match (&self.parent, &other.parent) {
+            (SliceParent::Values(a), SliceParent::Values(b)) |
+            (SliceParent::Bytes(a), SliceParent::Bytes(b)) => {
+                a.with_value(|left| b.with_value(|right| left == right)).flatten().unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayIterValue {
     pub array: Rc<RefCell<Vec<Value>>>,
-    pub index: Rc<RefCell<usize>>,
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SliceIterValue {
     pub slice: SliceValue,
-    pub index: Rc<RefCell<usize>>,
+    pub index: usize,
 }
 
 impl SliceValue {
     pub fn len(&self) -> usize {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn get(&self, index: usize) -> Option<Value> {
-        if index < self.len() {
-            match &self.parent {
-                SliceParent::Values(v) => Some(v.borrow()[self.start + index].clone()),
-                SliceParent::Bytes(b) => Some(Value::UInt8(b[self.start + index])),
-            }
-        } else {
-            None
+    /// Check the entire descriptor, including empty ranges and expired owners.
+    pub fn is_live(&self) -> bool {
+        if self.start > self.end { return false; }
+        match &self.parent {
+            SliceParent::Values(place) => place.with_value(|value| match value {
+                Value::Array(array) => array.try_borrow().ok().is_some_and(|a| self.end <= a.len()),
+                _ => false,
+            }).unwrap_or(false),
+            SliceParent::Bytes(place) => place.with_value(|value| match value {
+                Value::String(text) => self.end <= text.len(),
+                _ => false,
+            }).unwrap_or(false),
         }
     }
 
-    pub fn to_vec(&self) -> Vec<Value> {
-        let mut v = Vec::with_capacity(self.len());
-        for i in 0..self.len() {
-            v.push(self.get(i).unwrap());
+    pub fn get(&self, index: usize) -> Option<Value> {
+        if index >= self.len() || !self.is_live() { return None; }
+        let absolute = self.start.checked_add(index)?;
+        match &self.parent {
+            SliceParent::Values(place) => place.with_value(|value| match value {
+                Value::Array(array) => array.try_borrow().ok()?.get(absolute).cloned(),
+                _ => None,
+            }).flatten(),
+            SliceParent::Bytes(place) => place.with_value(|value| match value {
+                Value::String(text) => text.as_bytes().get(absolute).copied().map(Value::UInt8),
+                _ => None,
+            }).flatten(),
         }
-        v
+    }
+
+    /// Explicit owned materialization; an expired view is not an empty slice.
+    pub fn to_vec(&self) -> Option<Vec<Value>> {
+        if !self.is_live() { return None; }
+        (0..self.len()).map(|i| self.get(i)).collect()
     }
 }
 
@@ -355,6 +520,59 @@ impl PartialEq for ClosureValue {
 }
 
 impl Value {
+    /// Reject expired descriptors hidden inside ordinary values. At a public
+    /// execution boundary no dynamic descriptor may escape, even if live.
+    /// Track identity on shared/cyclic host objects (including recursive self).
+    pub(crate) fn check_views(&self, external: bool) -> Result<(), &'static str> {
+        use std::collections::HashSet;
+        fn visit(value: &Value, external: bool, seen: &mut HashSet<(u8, *const ())>, depth: usize) -> Result<(), &'static str> {
+            if depth >= 128 { return Err("borrowed boundary value nesting exceeds limit"); }
+            let next = depth + 1;
+            let check_view = |view: &SliceValue| {
+                if !view.is_live() { Err("borrowed return owner expired") }
+                else if external { Err("dynamic view cannot cross public HIR boundary") }
+                else { Ok(()) }
+            };
+            match value {
+                Value::Slice(view) => check_view(view)?,
+                Value::SliceIter(iter) => check_view(&iter.slice)?,
+                Value::Array(array) | Value::ArrayIter(ArrayIterValue { array, .. }) => {
+                    if seen.insert((0, Rc::as_ptr(array).cast())) {
+                        let values = array.try_borrow().map_err(|_| "borrowed boundary array unavailable")?;
+                        for value in values.iter() { visit(value, external, seen, next)?; }
+                    }
+                }
+                Value::Tuple(values) => for value in values { visit(value, external, seen, next)?; },
+                Value::Struct(record) => {
+                    let mut fields: Vec<_> = record.fields.iter().collect();
+                    fields.sort_by(|(left, _), (right, _)| left.cmp(right));
+                    for (_, value) in fields { visit(value, external, seen, next)?; }
+                }
+                Value::Enum(record) => for value in &record.payloads { visit(value, external, seen, next)?; },
+                Value::Option(OptionValue::Some(value)) => visit(value, external, seen, next)?,
+                Value::Result(result) => match result.as_ref() {
+                    ValueResult::Ok(value) | ValueResult::Err(value) => visit(value, external, seen, next)?,
+                },
+                Value::Closure(closure) => {
+                    if seen.insert((1, Rc::as_ptr(closure).cast())) {
+                        let mut captures: Vec<_> = closure.captures.iter().collect();
+                        captures.sort_by(|(left, _), (right, _)| left.cmp(right));
+                        for (_, value) in captures { visit(value, external, seen, next)?; }
+                    }
+                }
+                Value::Cell(cell) => {
+                    if seen.insert((2, Rc::as_ptr(cell).cast())) {
+                        let value = cell.value.try_borrow().map_err(|_| "borrowed boundary cell unavailable")?;
+                        visit(&value, external, seen, next)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        visit(self, external, &mut HashSet::new(), 0)
+    }
+
     /// Returns a human-readable type name for use in runtime error messages.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -382,6 +600,7 @@ impl Value {
             Value::Type(_) => "Type",
             Value::ArrayIter(_) => "ArrayIter",
             Value::SliceIter(_) => "SliceIter",
+            Value::StringIter { .. } => "StringIter",
         }
     }
 
@@ -393,11 +612,10 @@ impl Value {
                 format!("[{}]", elems.join(", "))
             }
             Value::Slice(slice) => {
-                let mut elems = Vec::new();
-                for i in 0..slice.len() {
-                    elems.push(slice.get(i).unwrap().to_repr());
+                match slice.to_vec() {
+                    Some(values) => format!("[{}]", values.iter().map(Value::to_repr).collect::<Vec<_>>().join(", ")),
+                    None => "<expired slice>".to_string(),
                 }
-                format!("[{}]", elems.join(", "))
             }
             Value::Tuple(tup) => {
                 let elems: Vec<String> = tup.iter().map(|v| v.to_repr()).collect();
@@ -424,6 +642,7 @@ impl Value {
             Value::Namespace(n) => n.clone(),
             Value::ArrayIter(_) => "ArrayIter(...)".to_string(),
             Value::SliceIter(_) => "SliceIter(...)".to_string(),
+            Value::StringIter { .. } => "StringIter(...)".to_string(),
             _ => self.to_string(),
         }
     }
@@ -449,15 +668,8 @@ impl std::fmt::Display for Value {
                 }
                 write!(f, "]")
             }
-            Value::Slice(slice) => {
-                write!(f, "[")?;
-                for i in 0..slice.len() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}", slice.get(i).unwrap().to_repr())?;
-                }
-                write!(f, "]")
+            Value::Slice(_) => {
+                write!(f, "{}", self.to_repr())
             }
             Value::Tuple(tup) => {
                 write!(f, "(")?;
@@ -526,6 +738,7 @@ impl std::fmt::Display for Value {
             Value::Type(t) => write!(f, "{}", t),
             Value::ArrayIter(_) => write!(f, "ArrayIter(...)"),
             Value::SliceIter(_) => write!(f, "SliceIter(...)"),
+            Value::StringIter { .. } => write!(f, "StringIter(...)"),
         }
     }
 }
@@ -557,7 +770,37 @@ impl PartialEq for Value {
             (Value::Type(a), Value::Type(b)) => a == b,
             (Value::ArrayIter(a), Value::ArrayIter(b)) => a == b,
             (Value::SliceIter(a), Value::SliceIter(b)) => a == b,
+            (Value::StringIter { text: a, offset: i }, Value::StringIter { text: b, offset: j }) => a == b && i == j,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_generation_tests {
+    use super::*;
+
+    #[test]
+    fn a4_1df_hir_generation_exhaustion_does_not_revive_descriptors() {
+        let owner = Rc::new(OwnerSlot::new(Value::String("A".into())));
+        owner.generation.set(Some(u64::MAX));
+        let place = BorrowPlace::new(&owner);
+        assert_eq!(place.with_value(Clone::clone), Some(Value::String("A".into())));
+        owner.replace(Value::String("B".into()));
+        assert!(place.with_value(Clone::clone).is_none());
+        assert!(BorrowPlace::new(&owner).with_value(Clone::clone).is_none());
+        owner.replace(Value::String("A".into()));
+        assert!(place.with_value(Clone::clone).is_none());
+    }
+
+    #[test]
+    fn a4_1df_hir_external_boundary_rejects_live_nested_dynamic_view() {
+        let owner = Rc::new(OwnerSlot::new(Value::String("A".into())));
+        let view = SliceValue { parent: SliceParent::Bytes(BorrowPlace::new(&owner)), start: 0, end: 1 };
+        let nested = Value::Tuple(vec![Value::Option(OptionValue::Some(Box::new(Value::Slice(view))))]);
+        assert_eq!(nested.check_views(false), Ok(()));
+        assert_eq!(nested.check_views(true), Err("dynamic view cannot cross public HIR boundary"));
+        drop(owner);
+        assert_eq!(nested.check_views(false), Err("borrowed return owner expired"));
     }
 }

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use tempra_bytecode::bytecode::BytecodeModule;
 use tempra_bytecode::constant::{BytecodeConstant, ConstId};
-use tempra_bytecode::function::{BytecodeSignature, BytecodeType, FunctionId, SignatureId};
+use tempra_bytecode::function::{BytecodeReturnProvenance, BytecodeSignature, BytecodeType, FunctionId, SignatureId};
 use tempra_bytecode::opcode::BytecodeInstr;
 use tempra_bytecode::owned_layout::{
     OwnedEnumLayouts, OwnedReadShape, OwnedStructLayouts, MAX_OWNED_LAYOUT_DEPTH,
@@ -158,6 +158,9 @@ impl<'a> Interpreter<'a> {
             .get(function_id.0 as usize)
             .ok_or_else(|| VmError::UnknownFunction(function_id.to_string()))?;
 
+        if func.is_extern || func.code.is_empty() {
+            return Err(VmError::Message("VM entry requires an executable function body".into()));
+        }
         if func.inout_params.iter().any(|is_inout| *is_inout) {
             return Err(VmError::Message(
                 "inout entry arguments require a live caller frame".into(),
@@ -170,10 +173,11 @@ impl<'a> Interpreter<'a> {
             });
         }
 
-        if args.iter().any(contains_read_loan) {
-            return Err(VmError::Message(
-                "frame read loans cannot enter the VM from the host".into(),
-            ));
+        if !self.call_stack.is_empty() {
+            return Err(VmError::Message("VM entry requires an empty call stack".into()));
+        }
+        for arg in &args {
+            validate_external_value(arg, "frame borrow descriptors cannot enter the VM from the host")?;
         }
         // Initialize locals
         for (ty, arg) in func.params.iter().zip(&args) {
@@ -204,7 +208,17 @@ impl<'a> Interpreter<'a> {
             prof.stats[function_id.0 as usize].call_count += 1;
         }
 
-        self.execute()
+        let result = self.execute();
+        // A failed execution may leave frames and outstanding source loans.
+        // Never allow a later host invocation to reuse them. Frame tokens stay
+        // monotonic, even across a failed execution.
+        self.call_stack.clear();
+        self.borrowed_sources.clear();
+        self.exclusive_sources.clear();
+        self.has_read_loans = false;
+        let value = result?;
+        validate_external_value(&value, "frame borrow descriptors cannot leave the VM for the host")?;
+        Ok(value)
     }
 
     pub fn run_function_profiled(
@@ -355,6 +369,12 @@ impl<'a> Interpreter<'a> {
             65 => "BorrowReadFieldArray",
             66 => "ProjectReadIndexArray",
             67 => "BorrowProjectedSliceMut",
+            68 => "BorrowReadBytes",
+            69 => "StringScalarAt",
+            70 => "BorrowReadFieldBytes",
+            71 => "ProjectReadIndexBytes",
+            72 => "ConstStaticBytes",
+            73 => "ConstStaticArray",
             _ => "Unknown",
         }
     }
@@ -415,6 +435,22 @@ impl<'a> Interpreter<'a> {
                     };
                     self.push(val)?;
                 }
+                BytecodeInstr::ConstStaticArray(id) => {
+                    let end = match self.module.constants.get(id.0 as usize) {
+                        Some(BytecodeConstant::StaticArray(values)) => values.len(),
+                        _ => return Err(VmError::InvalidConstant(id.0)),
+                    };
+                    self.has_read_loans = true;
+                    self.push(VmValue::StaticView { constant: id, start: 0, end })?;
+                }
+                BytecodeInstr::ConstStaticBytes(id) => {
+                    let end = match self.module.constants.get(id.0 as usize) {
+                        Some(BytecodeConstant::StaticBytes(bytes)) => bytes.len(),
+                        _ => return Err(VmError::InvalidConstant(id.0)),
+                    };
+                    self.has_read_loans = true;
+                    self.push(VmValue::StaticView { constant: id, start: 0, end })?;
+                }
                 BytecodeInstr::ConstString(id) => {
                     let val = match self.module.constants.get(id.0 as usize) {
                         Some(BytecodeConstant::String(s)) => VmValue::String(s.clone()),
@@ -446,7 +482,7 @@ impl<'a> Interpreter<'a> {
                 }
                 BytecodeInstr::StoreLocal(id) => {
                     let val = self.pop_raw()?;
-                    if matches!(&val, VmValue::ReadLoan(_))
+                    if matches!(&val, VmValue::ReadLoan(_) | VmValue::StaticView { .. })
                         && self.module.functions[frame_func_id.0 as usize]
                             .locals
                             .get(id.0 as usize)
@@ -478,7 +514,7 @@ impl<'a> Interpreter<'a> {
                         ));
                     }
                     if let Some(VmValue::BorrowedLocal(handle)) = existing {
-                        if matches!(&val, VmValue::ReadLoan(_)) {
+                        if matches!(&val, VmValue::ReadLoan(_) | VmValue::StaticView { .. }) {
                             return Err(VmError::Message(
                                 "frame read loan cannot be stored through an exclusive alias"
                                     .into(),
@@ -618,7 +654,7 @@ impl<'a> Interpreter<'a> {
                 BytecodeInstr::Eq => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    if matches!(&a, VmValue::ReadLoan(_)) || matches!(&b, VmValue::ReadLoan(_)) {
+                    if matches!(&a, VmValue::ReadLoan(_) | VmValue::StaticView { .. }) || matches!(&b, VmValue::ReadLoan(_) | VmValue::StaticView { .. }) {
                         return Err(VmError::Message(
                             "read loan equality is not supported".into(),
                         ));
@@ -715,6 +751,7 @@ impl<'a> Interpreter<'a> {
                     if handle.owner_frame != frame.token
                         || handle.local_id != local
                         || handle.element.is_some()
+                        || handle.byte_view
                     {
                         return Err(VmError::Message(
                             "exclusive projection root mismatch".into(),
@@ -759,6 +796,7 @@ impl<'a> Interpreter<'a> {
                                     owner_frame: frame.token,
                                     local_id: local,
                                     mutable: false,
+                                    byte_view: false,
                                     range: None,
                                     element: None,
                                     field: None,
@@ -780,7 +818,32 @@ impl<'a> Interpreter<'a> {
                     self.has_read_loans = true;
                     self.push(VmValue::ReadLoan(handle))?;
                 }
-                BytecodeInstr::BorrowReadFieldArray(local, owner, field) => {
+                BytecodeInstr::BorrowReadBytes(local) => {
+                    let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
+                    let value = frame.locals.get(local.0 as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or(VmError::LocalNotInitialized(local.0))?;
+                    let VmValue::String(text) = value else {
+                        return Err(VmError::Message("byte view requires an owned String".into()));
+                    };
+                    if self.exclusive_sources.contains(&(frame.token, local.0)) {
+                        return Err(VmError::Message("cannot read bytes during exclusive access".into()));
+                    }
+                    let handle = VmBorrow {
+                        owner_frame: frame.token,
+                        local_id: local,
+                        mutable: false,
+                        byte_view: true,
+                        range: Some((0, text.len())),
+                        element: None,
+                        field: None,
+                        indexed: None,
+                    };
+                    self.has_read_loans = true;
+                    self.push(VmValue::ReadLoan(handle))?;
+                }
+                BytecodeInstr::BorrowReadFieldArray(local, owner, field) | BytecodeInstr::BorrowReadFieldBytes(local, owner, field) => {
+                    let bytes = matches!(instr, BytecodeInstr::BorrowReadFieldBytes(..));
                     let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
                     let value = frame
                         .locals
@@ -803,12 +866,18 @@ impl<'a> Interpreter<'a> {
                             "projected read owner violates nominal contract or exclusivity".into(),
                         ));
                     }
-                    let buffer = self.projected_array(value, field)?;
+                    let selected = self.projected_value(value, field)?;
+                    let len = match (bytes, selected) {
+                        (true, VmValue::String(text)) => text.len(),
+                        (false, VmValue::Array(buffer)) => buffer.len(),
+                        _ => return Err(VmError::ExpectedArrayOrSlice),
+                    };
                     let handle = VmBorrow {
                         owner_frame: frame.token,
                         local_id: local,
                         mutable: false,
-                        range: Some((0, buffer.len())),
+                        byte_view: bytes,
+                        range: Some((0, len)),
                         element: None,
                         field: Some(field),
                         indexed: None,
@@ -816,7 +885,8 @@ impl<'a> Interpreter<'a> {
                     self.has_read_loans = true;
                     self.push(VmValue::ReadLoan(handle))?;
                 }
-                BytecodeInstr::ProjectReadIndexArray(suffix) => {
+                BytecodeInstr::ProjectReadIndexArray(suffix) | BytecodeInstr::ProjectReadIndexBytes(suffix) => {
+                    let bytes = matches!(instr, BytecodeInstr::ProjectReadIndexBytes(..));
                     let index =
                         usize::try_from(self.pop_i64()?).map_err(|_| VmError::ExpectedIntIndex)?;
                     let VmValue::ReadLoan(mut handle) = self.pop_raw()? else {
@@ -825,7 +895,7 @@ impl<'a> Interpreter<'a> {
                         ));
                     };
                     let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
-                    if handle.owner_frame != frame.token || handle.element.is_some() {
+                    if handle.owner_frame != frame.token || handle.element.is_some() || handle.byte_view {
                         return Err(VmError::Message(
                             "indexed projection requires a local owned array loan".into(),
                         ));
@@ -845,7 +915,12 @@ impl<'a> Interpreter<'a> {
                             "indexed projection selected value is not certified owned".into(),
                         ));
                     }
-                    let len = self.indexed_projected_array(selected, suffix)?.len();
+                    let selected = self.indexed_projected_value(selected, suffix, bytes)?;
+                    let len = match (bytes, selected) {
+                        (true, VmValue::String(text)) => text.len(),
+                        (false, VmValue::Array(buffer)) => buffer.len(),
+                        _ => return Err(VmError::ExpectedArrayOrSlice),
+                    };
                     let frame = self.call_stack.last_mut().ok_or(VmError::MissingReturn)?;
                     handle.indexed = Some(Self::append_projection(
                         frame,
@@ -854,6 +929,7 @@ impl<'a> Interpreter<'a> {
                         suffix,
                     )?);
                     handle.range = Some((0, len));
+                    handle.byte_view = bytes;
                     self.push(VmValue::ReadLoan(handle))?;
                 }
                 BytecodeInstr::ReadInoutSlice(local) => {
@@ -938,7 +1014,7 @@ impl<'a> Interpreter<'a> {
                         .as_ref()
                         .ok_or(VmError::LocalNotInitialized(local.0))?;
                     let exclusive = matches!(instr, BytecodeInstr::BorrowLocalMut(_));
-                    if matches!(value, VmValue::ReadLoan(_)) {
+                    if matches!(value, VmValue::ReadLoan(_) | VmValue::StaticView { .. }) {
                         return Err(VmError::Message(
                             "capturing a frame read loan is not supported".into(),
                         ));
@@ -987,6 +1063,7 @@ impl<'a> Interpreter<'a> {
                         owner_frame: token,
                         local_id: local,
                         mutable: exclusive,
+                        byte_view: false,
                         range: None,
                         element: None,
                         field: None,
@@ -1218,10 +1295,8 @@ impl<'a> Interpreter<'a> {
                             args.push(self.pop()?);
                         }
                         args.reverse();
-                        if args.iter().any(contains_read_loan) {
-                            return Err(VmError::Message(
-                                "frame read loans cannot cross native ABI".into(),
-                            ));
+                        for arg in &args {
+                            validate_external_value(arg, "frame borrow descriptors cannot cross native ABI")?;
                         }
                         for (ty, arg) in target_func.params.iter().zip(&args) {
                             if *ty == BytecodeType::ReadSlice {
@@ -1248,11 +1323,7 @@ impl<'a> Interpreter<'a> {
                             ))
                         })?;
                         let res = func_ptr(&args).map_err(VmError::Native)?;
-                        if contains_read_loan(&res) {
-                            return Err(VmError::Message(
-                                "native ABI cannot manufacture frame read loans".into(),
-                            ));
-                        }
+                        validate_external_value(&res, "native ABI cannot manufacture frame borrow descriptors")?;
 
                         if target_func.ret != BytecodeType::Unit {
                             self.push(res)?;
@@ -1362,7 +1433,7 @@ impl<'a> Interpreter<'a> {
                         } else {
                             self.pop()?
                         };
-                        if matches!(&value, VmValue::ReadLoan(_))
+                        if matches!(&value, VmValue::ReadLoan(_) | VmValue::StaticView { .. })
                             && target_func.params[i as usize] != BytecodeType::ReadSlice
                         {
                             return Err(VmError::Message(
@@ -1418,6 +1489,13 @@ impl<'a> Interpreter<'a> {
                     if ret_type == BytecodeType::ReadSlice {
                         self.validate_read_slice(ret_val.as_ref().ok_or(VmError::MissingReturn)?)?;
                     }
+                    if let Some(VmValue::StaticView { .. }) = &ret_val {
+                        let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
+                        let func = &self.module.functions[frame.function_id.0 as usize];
+                        if ret_type != BytecodeType::ReadSlice || func.return_provenance == BytecodeReturnProvenance::Owned || self.call_stack.len() == 1 {
+                            return Err(VmError::Message("static view cannot cross the public VM boundary or an owned return".into()));
+                        }
+                    }
                     if let Some(VmValue::ReadLoan(handle)) = &ret_val {
                         let frame = self.call_stack.last().ok_or(VmError::MissingReturn)?;
                         let func = &self.module.functions[frame.function_id.0 as usize];
@@ -1433,7 +1511,7 @@ impl<'a> Interpreter<'a> {
                         // Verify the concrete returned interval is a subrange of
                         // the declared incoming descriptor, not just a matching type.
                         let source = func
-                            .return_borrow
+                            .return_provenance.borrowed_parameter()
                             .and_then(|i| frame.locals.get(i as usize))
                             .and_then(Option::as_ref);
                         let source = match source {
@@ -1454,6 +1532,7 @@ impl<'a> Interpreter<'a> {
                         if source.owner_frame != handle.owner_frame
                             || source.local_id != handle.local_id
                             || source.element != handle.element
+                            || source.byte_view != handle.byte_view
                             || source.field != handle.field
                             || source.indexed != handle.indexed
                             || start < source_start
@@ -1571,6 +1650,18 @@ impl<'a> Interpreter<'a> {
                     elements.reverse();
                     self.push(VmValue::Tuple(elements))?;
                 }
+                BytecodeInstr::StringScalarAt => {
+                    let offset = match self.pop()? {
+                        VmValue::Int64(index) => usize::try_from(index).map_err(|_| VmError::ExpectedIntIndex)?,
+                        _ => return Err(VmError::ExpectedIntIndex),
+                    };
+                    let VmValue::String(text) = self.pop()? else {
+                        return Err(VmError::Message("StringScalarAt requires String".into()));
+                    };
+                    let scalar = text.get(offset..).and_then(|tail| tail.chars().next())
+                        .ok_or(VmError::IndexOutOfBounds(offset))?;
+                    self.push(VmValue::String(scalar.to_string()))?;
+                }
                 BytecodeInstr::GetIndex => {
                     let index_val = self.pop()?;
                     let object = self.pop()?;
@@ -1586,14 +1677,19 @@ impl<'a> Interpreter<'a> {
                             }
                             self.push(arr[index].clone())?;
                         }
-                        VmValue::Slice { parent, start, end } => {
-                            let len = end - start;
-                            if index >= len {
-                                return Err(VmError::IndexOutOfBounds(index));
-                            }
-                            self.push(parent[start + index].clone())?;
+                        VmValue::StaticView { constant, start, end } => {
+                            let value = self.static_element(constant, start, end, index)?;
+                            self.push(value)?;
                         }
                         VmValue::ReadLoan(handle) => {
+                            if let Some((bytes, start, end)) = self.read_byte_loan_bounds(handle)? {
+                                if index >= end - start {
+                                    return Err(VmError::IndexOutOfBounds(index));
+                                }
+                                let byte = bytes[start + index];
+                                self.push(VmValue::UInt8(byte))?;
+                                continue;
+                            }
                             let (buffer, start, end) = self.read_loan_bounds(handle)?;
                             if index >= end - start {
                                 return Err(VmError::IndexOutOfBounds(index));
@@ -1648,47 +1744,19 @@ impl<'a> Interpreter<'a> {
                     };
 
                     match object {
-                        VmValue::Array(arr) => {
-                            if start > end || end > arr.len() {
-                                return Err(VmError::InvalidSliceRange {
-                                    start,
-                                    end,
-                                    len: arr.len(),
-                                });
-                            }
-                            self.push(VmValue::Slice {
-                                parent: arr,
-                                start,
-                                end,
-                            })?;
+                        VmValue::StaticView { constant, start: p_start, end: p_end } => {
+                            let len = self.static_length(constant, p_start, p_end)?;
+                            if start > end || end > len { return Err(VmError::InvalidSliceRange { start, end, len }); }
+                            self.push(VmValue::StaticView { constant, start: p_start + start, end: p_start + end })?;
                         }
                         VmValue::ReadLoan(mut handle) => {
-                            let (_, p_start, p_end) = self.read_loan_bounds(handle)?;
+                            let (p_start, p_end) = self.read_view_interval(handle)?;
                             let len = p_end - p_start;
                             if start > end || end > len {
                                 return Err(VmError::InvalidSliceRange { start, end, len });
                             }
                             handle.range = Some((p_start + start, p_start + end));
                             self.push(VmValue::ReadLoan(handle))?;
-                        }
-                        VmValue::Slice {
-                            parent,
-                            start: p_start,
-                            end: p_end,
-                        } => {
-                            let p_len = p_end - p_start;
-                            if start > end || end > p_len {
-                                return Err(VmError::InvalidSliceRange {
-                                    start,
-                                    end,
-                                    len: p_len,
-                                });
-                            }
-                            self.push(VmValue::Slice {
-                                parent,
-                                start: p_start + start,
-                                end: p_start + end,
-                            })?;
                         }
                         _ => return Err(VmError::ExpectedArrayOrSlice),
                     }
@@ -1699,11 +1767,12 @@ impl<'a> Interpreter<'a> {
                         VmValue::Array(arr) => {
                             self.push(VmValue::Int64(arr.len() as i64))?;
                         }
-                        VmValue::Slice { start, end, .. } => {
-                            self.push(VmValue::Int64((end - start) as i64))?;
+                        VmValue::StaticView { constant, start, end } => {
+                            let len = i64::try_from(self.static_length(constant, start, end)?).map_err(|_| VmError::Message("static view length overflow".into()))?;
+                            self.push(VmValue::Int64(len))?;
                         }
                         VmValue::ReadLoan(handle) => {
-                            let (_, start, end) = self.read_loan_bounds(handle)?;
+                            let (start, end) = self.read_view_interval(handle)?;
                             let len = i64::try_from(end - start).map_err(|_| {
                                 VmError::Message("read loan length overflow".into())
                             })?;
@@ -1725,19 +1794,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 BytecodeInstr::Bytes => {
-                    let object = self.pop()?;
-                    if let VmValue::String(s) = object {
-                        let bytes: Vec<VmValue> =
-                            s.as_bytes().iter().map(|&b| VmValue::UInt8(b)).collect();
-                        let len = bytes.len();
-                        self.push(VmValue::Slice {
-                            parent: Rc::new(bytes),
-                            start: 0,
-                            end: len,
-                        })?;
-                    } else {
-                        return Err(VmError::Message("Expected String for .bytes()".into()));
-                    }
+                    return Err(VmError::Message("legacy owning Bytes is not executable".into()));
                 }
                 BytecodeInstr::ArrayPush => {
                     let value = self.pop()?;
@@ -1928,7 +1985,7 @@ impl<'a> Interpreter<'a> {
     fn push(&mut self, val: VmValue) -> Result<(), VmError> {
         // This gate supports direct descriptors, not aggregate/closure ABI.
         // Reject rather than erase provenance inside an Any value.
-        if self.has_read_loans && !matches!(&val, VmValue::ReadLoan(_)) && contains_read_loan(&val)
+        if self.has_read_loans && !matches!(&val, VmValue::ReadLoan(_) | VmValue::StaticView { .. }) && contains_read_loan(&val)
         {
             return Err(VmError::Message(
                 "frame read loan aggregate or capture is not supported".into(),
@@ -1938,17 +1995,43 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    /// Validate a read slice at a typed boundary. Frame-derived read loans
-    /// must resolve their original owner; legacy slices retain their previous ABI.
+    /// Resolve the immutable module-relative range without copying storage.
+    fn static_length(&self, constant: ConstId, start: usize, end: usize) -> Result<usize, VmError> {
+        let len = match self.module.constants.get(constant.0 as usize) {
+            Some(BytecodeConstant::StaticBytes(bytes)) => bytes.len(),
+            Some(BytecodeConstant::StaticArray(array)) => array.len(),
+            _ => return Err(VmError::InvalidConstant(constant.0)),
+        };
+        if start > end || end > len {
+            return Err(VmError::InvalidSliceRange { start, end, len });
+        }
+        Ok(end - start)
+    }
+
+    fn static_element(&self, constant: ConstId, start: usize, end: usize, index: usize) -> Result<VmValue, VmError> {
+        use tempra_bytecode::constant::BytecodeStaticArray as A;
+        if index >= self.static_length(constant, start, end)? {
+            return Err(VmError::IndexOutOfBounds(index));
+        }
+        let index = start + index;
+        let value = match self.module.constants.get(constant.0 as usize) {
+            Some(BytecodeConstant::StaticBytes(bytes)) => bytes.as_bytes().get(index).copied().map(VmValue::UInt8),
+            Some(BytecodeConstant::StaticArray(array)) => match array {
+                A::Bool(v) => v.get(index).copied().map(VmValue::Bool),
+                A::Int64(v) => v.get(index).copied().map(VmValue::Int64),
+                A::UInt64(v) => v.get(index).copied().map(VmValue::UInt64),
+                A::UInt8(v) => v.get(index).copied().map(VmValue::UInt8),
+                A::Float64(v) => v.get(index).copied().map(VmValue::Float64),
+            },
+            _ => return Err(VmError::InvalidConstant(constant.0)),
+        };
+        value.ok_or(VmError::IndexOutOfBounds(index))
+    }
+
     fn validate_read_slice(&self, value: &VmValue) -> Result<(), VmError> {
         match value {
-            VmValue::ReadLoan(handle) => self.read_loan_bounds(*handle).map(|_| ()),
-            VmValue::Slice { parent, start, end } if start <= end && *end <= parent.len() => Ok(()),
-            VmValue::Slice { parent, start, end } => Err(VmError::InvalidSliceRange {
-                start: *start,
-                end: *end,
-                len: parent.len(),
-            }),
+            VmValue::ReadLoan(handle) => self.read_view_interval(*handle).map(|_| ()),
+            VmValue::StaticView { constant, start, end } => self.static_length(*constant, *start, *end).map(|_| ()) ,
             other => Err(VmError::TypeMismatch {
                 expected: "ReadSlice".into(),
                 found: other.type_name().into(),
@@ -1956,25 +2039,25 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn projected_array<'root>(
+    fn projected_value<'root>(
         &self,
         root: &'root VmValue,
         field: tempra_bytecode::constant::ConstId,
-    ) -> Result<&'root [VmValue], VmError> {
+    ) -> Result<&'root VmValue, VmError> {
         let path = self
             .module
             .constants
             .get(field.0 as usize)
             .and_then(tempra_bytecode::owned_layout::projected_field_path)
             .ok_or(VmError::InvalidConstant(field.0))?;
-        self.projected_array_path(root, path)
+        self.projected_value_path(root, path)
     }
 
-    fn projected_array_path<'root>(
+    fn projected_value_path<'root>(
         &self,
         root: &'root VmValue,
         path: &[String],
-    ) -> Result<&'root [VmValue], VmError> {
+    ) -> Result<&'root VmValue, VmError> {
         let VmValue::Struct { name, .. } = root else {
             return Err(VmError::ExpectedArrayOrSlice);
         };
@@ -2003,8 +2086,8 @@ impl<'a> Interpreter<'a> {
                 .map(|(_, value)| value)
                 .ok_or(VmError::ExpectedArrayOrSlice)?;
             if index + 1 == path.len() {
-                if let (OwnedReadShape::Array(_), VmValue::Array(buffer)) = (shape, current) {
-                    return Ok(buffer.as_slice());
+                if matches!((shape, current), (OwnedReadShape::Array(_), VmValue::Array(_)) | (OwnedReadShape::String, VmValue::String(_))) {
+                    return Ok(current);
                 }
                 return Err(VmError::ExpectedArrayOrSlice);
             }
@@ -2018,19 +2101,19 @@ impl<'a> Interpreter<'a> {
         Err(VmError::ExpectedArrayOrSlice)
     }
 
-    fn indexed_projected_array<'root>(
+    fn indexed_projected_value<'root>(
         &self,
         selected: &'root VmValue,
         suffix: tempra_bytecode::constant::ConstId,
-    ) -> Result<&'root [VmValue], VmError> {
+        bytes: bool,
+    ) -> Result<&'root VmValue, VmError> {
         let path = self
             .module
             .constants
             .get(suffix.0 as usize)
             .and_then(|c| {
-                tempra_bytecode::owned_layout::indexed_projection_suffix(
-                    c,
-                    &self.module.owned_struct_layouts,
+                tempra_bytecode::owned_layout::indexed_read_projection_suffix(
+                    c, &self.module.owned_struct_layouts, bytes,
                 )
             })
             .ok_or(VmError::InvalidConstant(suffix.0))?;
@@ -2040,9 +2123,9 @@ impl<'a> Interpreter<'a> {
                     "indexed projection nominal identity mismatch".into(),
                 ));
             }
-            self.projected_array_path(selected, fields)
-        } else if let VmValue::Array(buffer) = selected {
-            Ok(buffer.as_slice())
+            self.projected_value_path(selected, fields)
+        } else if matches!((bytes, selected), (true, VmValue::String(_)) | (false, VmValue::Array(_))) {
+            Ok(selected)
         } else {
             Err(VmError::ExpectedArrayOrSlice)
         }
@@ -2113,34 +2196,33 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Resolve the array selected by a descriptor, without owning any part of it.
-    fn projection_buffer<'root>(
-        &self,
-        owner: &'root Frame,
-        handle: VmBorrow,
-    ) -> Result<&'root [VmValue], VmError> {
-        let value = owner
-            .locals
-            .get(handle.local_id.0 as usize)
-            .and_then(Option::as_ref)
-            .ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
-        let mut buffer = if let Some(field) = handle.field {
-            self.projected_array(value, field)?
-        } else if let VmValue::Array(buffer) = value {
-            buffer.as_slice()
-        } else {
-            return Err(VmError::ExpectedArrayOrSlice);
-        };
+    fn projection_value<'root>(&self, owner: &'root Frame, handle: VmBorrow) -> Result<&'root VmValue, VmError> {
+        let root = owner.locals.get(handle.local_id.0 as usize)
+            .and_then(Option::as_ref).ok_or(VmError::LocalNotInitialized(handle.local_id.0))?;
+        let mut current = if let Some(field) = handle.field { self.projected_value(root, field)? } else { root };
         if handle.indexed.is_none() {
-            return Ok(buffer);
+            return Ok(current);
         }
         let (path, depth) = owner.projections.path(handle.indexed)?;
-        for step in path[..depth].iter().flatten() {
-            let selected = buffer
-                .get(step.index)
-                .ok_or(VmError::IndexOutOfBounds(step.index))?;
-            buffer = self.indexed_projected_array(selected, step.suffix)?;
+        for (position, step) in path[..depth].iter().flatten().enumerate() {
+            let VmValue::Array(buffer) = current else { return Err(VmError::ExpectedArrayOrSlice); };
+            let selected = buffer.get(step.index).ok_or(VmError::IndexOutOfBounds(step.index))?;
+            // Every intermediate projection selects an array. The immutable
+            // String terminal is explicit in the descriptor, never inferred
+            // from a failed array traversal.
+            current = self.indexed_projected_value(selected, step.suffix, handle.byte_view && position + 1 == depth)?;
         }
-        Ok(buffer)
+        Ok(current)
+    }
+
+    fn projection_buffer<'root>(&self, owner: &'root Frame, handle: VmBorrow) -> Result<&'root [VmValue], VmError> {
+        if handle.byte_view {
+            return Err(VmError::ExpectedArrayOrSlice);
+        }
+        match self.projection_value(owner, handle)? {
+            VmValue::Array(buffer) => Ok(buffer.as_slice()),
+            _ => Err(VmError::ExpectedArrayOrSlice),
+        }
     }
 
     /// The immutable traversal and exact element contract have already been
@@ -2151,6 +2233,9 @@ impl<'a> Interpreter<'a> {
         owner: &'root mut Frame,
         handle: VmBorrow,
     ) -> Result<&'root mut Rc<Vec<VmValue>>, VmError> {
+        if handle.byte_view {
+            return Err(VmError::Message("immutable byte view cannot authorize writes".into()));
+        }
         fn fields<'v>(
             mut value: &'v mut VmValue,
             path: &[String],
@@ -2206,6 +2291,37 @@ impl<'a> Interpreter<'a> {
             return Err(VmError::ExpectedArrayOrSlice);
         };
         Ok(buffer)
+    }
+
+    /// Byte views resolve the original immutable UTF-8 storage on each access.
+    /// They never allocate a parallel Vec<VmValue> or retain a String clone.
+    fn read_byte_loan_bounds(&self, handle: VmBorrow) -> Result<Option<(&[u8], usize, usize)>, VmError> {
+        if !handle.byte_view { return Ok(None); }
+        if handle.mutable {
+            return Err(VmError::Message("read loan cannot authorize writes".into()));
+        }
+        let owner = self.call_stack.iter()
+            .find(|frame| frame.token == handle.owner_frame)
+            .ok_or_else(|| VmError::Message("read loan owner frame is no longer alive".into()))?;
+        let value = self.projection_value(owner, handle)?;
+        let VmValue::String(text) = value else { return Err(VmError::Message("byte view terminal is not String".into())); };
+        if handle.element.is_some() {
+            return Err(VmError::Message("invalid byte view descriptor".into()));
+        }
+        let (start, end) = handle.range
+            .ok_or_else(|| VmError::Message("read loan requires bounds".into()))?;
+        if start > end || end > text.len() {
+            return Err(VmError::InvalidSliceRange { start, end, len: text.len() });
+        }
+        Ok(Some((text.as_bytes(), start, end)))
+    }
+
+    fn read_view_interval(&self, handle: VmBorrow) -> Result<(usize, usize), VmError> {
+        if let Some((_, start, end)) = self.read_byte_loan_bounds(handle)? {
+            return Ok((start, end));
+        }
+        let (_, start, end) = self.read_loan_bounds(handle)?;
+        Ok((start, end))
     }
 
     fn read_loan_bounds(&self, handle: VmBorrow) -> Result<(&[VmValue], usize, usize), VmError> {
@@ -2475,6 +2591,7 @@ impl<'a> Interpreter<'a> {
             owner_frame: token,
             local_id: local,
             mutable: true,
+            byte_view: false,
             range: Some((start, end)),
             element: None,
             field: None,
@@ -2537,8 +2654,8 @@ impl<'a> Interpreter<'a> {
                 "raw borrow handle used as an ordinary operand".into(),
             ));
         }
-        if let VmValue::ReadLoan(handle) = &value {
-            self.read_loan_bounds(*handle)?;
+        if matches!(&value, VmValue::ReadLoan(_) | VmValue::StaticView { .. }) {
+            self.validate_read_slice(&value)?;
         }
         Ok(value)
     }
@@ -2802,17 +2919,47 @@ fn matches_owned_shape(
     }
 }
 
-/// Detect a frame loan in a value at an ABI/aggregate boundary.
+/// External values have no authority over an active VM frame, regardless
+/// of descriptor kind, nesting, access mode, or coincidental token identity.
+/// Keep this distinct from the internal read-loan check: verified closures
+/// legitimately carry BorrowedLocal captures between interpreter frames.
+fn validate_external_value(value: &VmValue, message: &'static str) -> Result<(), VmError> {
+    fn visit(value: &VmValue, message: &'static str, seen: &mut HashSet<*const Vec<VmValue>>, depth: usize) -> Result<(), VmError> {
+        if depth >= 128 { return Err(VmError::Message("external VM value nesting exceeds limit".into())); }
+        let next = depth + 1;
+        match value {
+            VmValue::ReadLoan(_) | VmValue::StaticView { .. } | VmValue::BorrowedLocal(_) => return Err(VmError::Message(message.into())),
+            VmValue::Array(values) => {
+                if seen.insert(std::rc::Rc::as_ptr(values)) {
+                    for value in values.iter() { visit(value, message, seen, next)?; }
+                }
+            }
+            VmValue::Tuple(values) | VmValue::Enum(_, _, values) => {
+                for value in values { visit(value, message, seen, next)?; }
+            }
+            VmValue::Struct { fields, .. } => {
+                for (_, value) in fields { visit(value, message, seen, next)?; }
+            }
+            VmValue::Closure(closure) => {
+                for value in &closure.captures { visit(value, message, seen, next)?; }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    visit(value, message, &mut HashSet::new(), 0)
+}
+
+/// Detect a read loan at an internal aggregate boundary.
 fn contains_read_loan(value: &VmValue) -> bool {
     match value {
-        VmValue::ReadLoan(_) => true,
+        VmValue::ReadLoan(_) | VmValue::StaticView { .. } => true,
         VmValue::Array(values) => values.iter().any(contains_read_loan),
         VmValue::Tuple(values) | VmValue::Enum(_, _, values) => {
             values.iter().any(contains_read_loan)
         }
         VmValue::Struct { fields, .. } => fields.iter().any(|(_, value)| contains_read_loan(value)),
         VmValue::Closure(closure) => closure.captures.iter().any(contains_read_loan),
-        VmValue::Slice { parent, .. } => parent.iter().any(contains_read_loan),
         _ => false,
     }
 }
@@ -2840,6 +2987,7 @@ mod projection_arena_tests {
             owner_frame: 1,
             local_id: LocalId(0),
             mutable: false,
+            byte_view: false,
             range: Some((0, 1)),
             element: None,
             field: None,
@@ -2859,5 +3007,29 @@ mod projection_arena_tests {
         frame.locals.clear();
         let _ = Interpreter::append_projection(&mut frame, None, 99, ConstId(0)).unwrap();
         assert!(frame.projections.steps.len() <= 4);
+    }
+}
+
+#[cfg(test)]
+mod external_boundary_tests {
+    use super::*;
+    use tempra_bytecode::function::LocalId;
+
+    #[test]
+    fn a4_1df_internal_owned_certification_rejects_nested_descriptors() {
+        let handle = VmBorrow { owner_frame: 1, local_id: LocalId(0), mutable: false,
+            byte_view: false, range: Some((0, 1)), element: None, field: None, indexed: None };
+        let layouts = OwnedStructLayouts::from([("Point".into(), [("x".into(), OwnedReadShape::Int64)].into())]);
+        let enums = OwnedEnumLayouts::from([("Choice".into(), [("Value".into(), vec![OwnedReadShape::Struct("Point".into())])].into())]);
+        for loan in [VmValue::BorrowedLocal(handle), VmValue::ReadLoan(handle)] {
+            let point = VmValue::Struct { name: "Point".into(), fields: vec![("x".into(), loan.clone())] };
+            for value in [loan.clone(), VmValue::Array(std::rc::Rc::new(vec![loan.clone()])),
+                VmValue::Tuple(vec![loan.clone()]), VmValue::Enum("Option".into(), "Some".into(), vec![loan]),
+                point.clone(), VmValue::Enum("Choice".into(), "Value".into(), vec![point])] {
+                assert!(!is_owned_read_element(&value, &layouts, &enums));
+            }
+        }
+        let point = VmValue::Struct { name: "Point".into(), fields: vec![("x".into(), VmValue::Int64(7))] };
+        assert!(is_owned_read_element(&VmValue::Enum("Choice".into(), "Value".into(), vec![point]), &layouts, &enums));
     }
 }

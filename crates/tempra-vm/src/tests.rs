@@ -565,6 +565,7 @@ fn opcode_ids_are_unique_and_within_bounds() {
         BytecodeInstr::MakeArray(0),
         BytecodeInstr::MakeTuple(0),
         BytecodeInstr::GetIndex,
+        BytecodeInstr::StringScalarAt,
         BytecodeInstr::Slice,
         BytecodeInstr::Len,
         BytecodeInstr::Size,
@@ -587,7 +588,12 @@ fn opcode_ids_are_unique_and_within_bounds() {
         BytecodeInstr::InoutSliceLen(LocalId(0)),
         BytecodeInstr::ReadInoutSlice(LocalId(0)),
         BytecodeInstr::BorrowReadArray(LocalId(0)),
+        BytecodeInstr::BorrowReadBytes(LocalId(0)),
         BytecodeInstr::ProjectReadIndexArray(tempra_bytecode::constant::ConstId(0)),
+        BytecodeInstr::ProjectReadIndexBytes(tempra_bytecode::constant::ConstId(0)),
+        BytecodeInstr::ConstStaticBytes(tempra_bytecode::constant::ConstId(0)),
+        BytecodeInstr::ConstStaticArray(tempra_bytecode::constant::ConstId(0)),
+        BytecodeInstr::BorrowReadFieldBytes(LocalId(0), tempra_bytecode::constant::ConstId(0), tempra_bytecode::constant::ConstId(0)),
         BytecodeInstr::BorrowProjectedSliceMut(LocalId(0)),
         BytecodeInstr::BorrowReadFieldArray(
             LocalId(0),
@@ -1465,45 +1471,25 @@ fn a1_verifier_rejects_pending_exclusive_fused_local_reads() {
 
 #[test]
 fn a3_2a_read_slice_boundary_checks_descriptor() {
-    use std::rc::Rc;
     let mut module = BytecodeModule::new();
     let mut function = BytecodeFunction::new(
-        "observe".into(),
-        vec![BytecodeType::ReadSlice],
-        BytecodeType::Int64,
+        "observe".into(), vec![BytecodeType::ReadSlice], BytecodeType::Int64,
     );
     function.locals = function.params.clone();
     function.max_stack = 1;
-    function.code = vec![
-        BytecodeInstr::LoadLocal(LocalId(0)),
-        BytecodeInstr::Len,
-        BytecodeInstr::Return,
-    ];
+    function.code = vec![BytecodeInstr::LoadLocal(LocalId(0)), BytecodeInstr::Len, BytecodeInstr::Return];
     module.add_function(function);
-    let parent = Rc::new(vec![VmValue::Int64(7), VmValue::Int64(8)]);
-    let valid = VmValue::Slice {
-        parent: parent.clone(),
-        start: 1,
-        end: 2,
-    };
-    assert_eq!(
-        run_function(&module, "observe", vec![valid]).unwrap(),
-        VmValue::Int64(1)
-    );
-    let wrong_type = VmValue::Array(parent.clone());
-    assert!(matches!(
-        run_function(&module, "observe", vec![wrong_type]),
-        Err(VmError::TypeMismatch { .. })
-    ));
-    let wrong_bounds = VmValue::Slice {
-        parent,
-        start: 1,
-        end: 3,
-    };
-    assert!(matches!(
-        run_function(&module, "observe", vec![wrong_bounds]),
-        Err(VmError::InvalidSliceRange { .. })
-    ));
+    // Host values cannot fabricate a loan to a VM frame. Even a plausible
+    // range is insufficient without the original live owner.
+    let forged = VmValue::ReadLoan(crate::value::VmBorrow {
+        owner_frame: 99, local_id: LocalId(0), mutable: false,
+        byte_view: false,
+        range: Some((0, 1)), element: None, field: None, indexed: None,
+    });
+    assert!(matches!(run_function(&module, "observe", vec![forged]),
+        Err(VmError::Message(message)) if message.contains("cannot enter the VM from the host")));
+    let wrong_type = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(7)]));
+    assert!(matches!(run_function(&module, "observe", vec![wrong_type]), Err(VmError::TypeMismatch { .. })));
 }
 
 fn a3_2b1_vm_downgrade_module() -> BytecodeModule {
@@ -1526,7 +1512,7 @@ fn a3_2b1_vm_downgrade_module() -> BytecodeModule {
     normalize
         .exclusive_slice_elements
         .insert(0, tempra_bytecode::owned_layout::OwnedReadShape::Int64);
-    normalize.return_borrow = Some(0);
+    normalize.return_provenance = tempra_bytecode::function::BytecodeReturnProvenance::Borrowed(0);
     normalize.locals = normalize.params.clone();
     normalize.max_stack = 2;
     normalize.code = vec![
@@ -1667,6 +1653,7 @@ fn a3_2b1_vm_rejects_forged_host_read_loan() {
         owner_frame: 1,
         local_id: LocalId(0),
         mutable: false,
+        byte_view: false,
         range: Some((0, 1)),
         element: None,
         field: None,
@@ -1829,36 +1816,43 @@ fn a4_1a_vm_rejects_nested_uncertified_values_from_any() {
     use crate::value::VmBorrow;
     let mut module = a3_2b2_read_array_module();
     module.functions[0].ret = BytecodeType::Any;
-    let legacy_slice = VmValue::Slice {
-        parent: std::rc::Rc::new(vec![VmValue::Int64(7)]),
-        start: 0,
-        end: 1,
-    };
+    let foreign_loan = VmValue::BorrowedLocal(crate::value::VmBorrow {
+        owner_frame: 99,
+        local_id: LocalId(0),
+        mutable: false,
+        byte_view: false,
+        range: Some((0, 1)),
+        element: None,
+        field: None,
+        indexed: None,
+    });
     let handle = VmValue::BorrowedLocal(VmBorrow {
         owner_frame: 99,
         local_id: LocalId(0),
         mutable: false,
+        byte_view: false,
         range: None,
         element: None,
         field: None,
         indexed: None,
     });
-    for value in [
-        legacy_slice.clone(),
-        VmValue::Array(std::rc::Rc::new(vec![legacy_slice.clone()])),
-        VmValue::Tuple(vec![VmValue::Int64(7), legacy_slice.clone()]),
-        VmValue::Enum("Option".into(), "Some".into(), vec![legacy_slice]),
+    for (index, value) in [
+        foreign_loan.clone(),
+        VmValue::Array(std::rc::Rc::new(vec![foreign_loan.clone()])),
+        VmValue::Tuple(vec![VmValue::Int64(7), foreign_loan.clone()]),
+        VmValue::Enum("Option".into(), "Some".into(), vec![foreign_loan]),
         VmValue::Tuple(vec![handle]),
         VmValue::Struct {
             name: "Uncertified".into(),
             fields: vec![],
         },
         VmValue::Enum("Option".into(), "Some".into(), vec![]),
-    ] {
+    ].into_iter().enumerate() {
+        let expected = if index < 5 { "cannot enter the VM from the host" } else { "not an explicitly owned value" };
         let data = VmValue::Array(std::rc::Rc::new(vec![value]));
         assert!(matches!(
             run_function(&module, "observe", vec![data]),
-            Err(VmError::Message(message)) if message.contains("not an explicitly owned value")
+            Err(VmError::Message(message)) if message.contains(expected)
         ));
     }
 }
@@ -1900,15 +1894,20 @@ fn a4_1a2_vm_checks_concrete_struct_layout_before_copy() {
         value
     );
     assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
-    let legacy = VmValue::Slice {
-        parent: std::rc::Rc::new(vec![VmValue::Int64(1)]),
-        start: 0,
-        end: 1,
-    };
-    for value in [
+    let foreign_loan = VmValue::BorrowedLocal(crate::value::VmBorrow {
+        owner_frame: 99,
+        local_id: LocalId(0),
+        mutable: false,
+        byte_view: false,
+        range: Some((0, 1)),
+        element: None,
+        field: None,
+        indexed: None,
+    });
+    for (index, value) in [
         point("Unknown", VmValue::Int64(1)),
         point("Point", VmValue::String("wrong".into())),
-        record(vec![point("Point", legacy)]),
+        record(vec![point("Point", foreign_loan)]),
         record(vec![point("Unknown", VmValue::Int64(1))]),
         VmValue::Struct {
             name: "Point".into(),
@@ -1918,9 +1917,10 @@ fn a4_1a2_vm_checks_concrete_struct_layout_before_copy() {
             name: "Point".into(),
             fields: vec![("y".into(), VmValue::Int64(1))],
         },
-    ] {
+    ].into_iter().enumerate() {
+        let expected = if index == 2 { "cannot enter the VM from the host" } else { "not an explicitly owned value" };
         assert!(
-            matches!(run_function(&module, "observe", vec![VmValue::Array(std::rc::Rc::new(vec![value]))]), Err(VmError::Message(message)) if message.contains("not an explicitly owned value"))
+            matches!(run_function(&module, "observe", vec![VmValue::Array(std::rc::Rc::new(vec![value]))]), Err(VmError::Message(message)) if message.contains(expected))
         );
     }
 }
@@ -1959,20 +1959,26 @@ fn a4_1a2c_vm_enum_read_loan_checks_all_concrete_payloads() {
         owned
     );
     assert_eq!(std::rc::Rc::strong_count(&buffer), 1);
-    let legacy = VmValue::Slice {
-        parent: std::rc::Rc::new(vec![VmValue::Int64(1)]),
-        start: 0,
-        end: 1,
-    };
-    for value in [
+    let foreign_loan = VmValue::BorrowedLocal(crate::value::VmBorrow {
+        owner_frame: 99,
+        local_id: LocalId(0),
+        mutable: false,
+        byte_view: false,
+        range: Some((0, 1)),
+        element: None,
+        field: None,
+        indexed: None,
+    });
+    for (index, value) in [
         VmValue::Enum("Choice".into(), "Missing".into(), vec![]),
         VmValue::Enum("Choice".into(), "Value".into(), vec![point.clone()]),
-        VmValue::Enum("Choice".into(), "Value".into(), vec![point, legacy]),
+        VmValue::Enum("Choice".into(), "Value".into(), vec![point, foreign_loan]),
         VmValue::Enum("Unknown".into(), "Empty".into(), vec![]),
-    ] {
+    ].into_iter().enumerate() {
+        let expected = if index == 2 { "cannot enter the VM from the host" } else { "not an explicitly owned value" };
         let data = VmValue::Array(std::rc::Rc::new(vec![value]));
         assert!(
-            matches!(run_function(&module, "observe", vec![data]), Err(VmError::Message(message)) if message.contains("not an explicitly owned value"))
+            matches!(run_function(&module, "observe", vec![data]), Err(VmError::Message(message)) if message.contains(expected))
         );
     }
 }
@@ -2199,23 +2205,74 @@ fn a4_1b2_erased_nested_contract_checks_source_and_store() {
     );
 }
 
+fn a4_1df_foreign_slice_descriptor() -> VmValue {
+    VmValue::BorrowedLocal(crate::value::VmBorrow {
+        owner_frame: 99,
+        local_id: LocalId(0),
+        mutable: false,
+        byte_view: false,
+        range: Some((0, 1)),
+        element: None,
+        field: None,
+        indexed: None,
+    })
+}
+
 #[test]
-fn a4_1b2_erased_ordinary_parameter_cannot_carry_legacy_view() {
+fn a4_1b2_erased_ordinary_parameter_cannot_carry_foreign_loan() {
     let module = a4_1b2_nested_exclusive_fixture();
+    tempra_bytecode::verify::verify_module(&module).unwrap();
     let array = |values| VmValue::Array(std::rc::Rc::new(values));
     let original = array(vec![array(vec![VmValue::Int64(42)])]);
-    let legacy = VmValue::Slice {
-        parent: std::rc::Rc::new(vec![VmValue::Int64(9)]),
-        start: 0,
-        end: 1,
-    };
-    let error = run_function(&module, "main", vec![original, legacy]).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("requires owned aggregate arguments"),
-        "{error}"
+    let error = run_function(
+        &module,
+        "main",
+        vec![original, a4_1df_foreign_slice_descriptor()],
+    )
+    .unwrap_err();
+    // A raw descriptor is now rejected before any frame is created.
+    assert!(matches!(
+        error,
+        VmError::Message(ref message)
+            if message == "frame borrow descriptors cannot enter the VM from the host"
+    ), "{error}");
+}
+
+#[test]
+fn a4_1df_erased_ordinary_aggregate_cannot_hide_foreign_loan() {
+    let module = a4_1b2_nested_exclusive_fixture();
+    tempra_bytecode::verify::verify_module(&module).unwrap();
+    let array = |values| VmValue::Array(std::rc::Rc::new(values));
+    let old = array(vec![VmValue::Int64(42)]);
+    let original = array(vec![old.clone()]);
+
+    // Positive control: an ordinary owned replacement remains valid.
+    assert_eq!(
+        run_function(
+            &module,
+            "main",
+            vec![original.clone(), array(vec![VmValue::Int64(9)])],
+        )
+        .unwrap(),
+        old
     );
+
+    // A foreign descriptor must never reach LoadLocal or the exclusive call.
+    // The independent ownership-predicate tests retain internal contract coverage.
+    let foreign = a4_1df_foreign_slice_descriptor();
+    for value in [
+        array(vec![foreign.clone()]),
+        VmValue::Tuple(vec![foreign.clone()]),
+        VmValue::Enum("Option".into(), "Some".into(), vec![foreign]),
+    ] {
+        let error = run_function(&module, "main", vec![original.clone(), value])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            VmError::Message(ref message)
+                if message == "frame borrow descriptors cannot enter the VM from the host"
+        ), "{error}");
+    }
 }
 
 #[test]
@@ -2618,4 +2675,95 @@ fn a4_1c2b1_indexed_projection_checks_bounds_and_erased_selected_value() {
     ] {
         assert!(run_function(&module, "read", vec![invalid, VmValue::Int64(0)]).is_err());
     }
+}
+
+#[test]
+fn a4_1df_scalar_cursor_checks_utf8_boundary() {
+    let mut module = BytecodeModule::new();
+    let mut function = BytecodeFunction::new("scalar".into(), vec![BytecodeType::String, BytecodeType::Int64], BytecodeType::String);
+    function.locals = function.params.clone();
+    function.max_stack = 2;
+    function.code = vec![BytecodeInstr::LoadLocal(LocalId(0)), BytecodeInstr::LoadLocal(LocalId(1)), BytecodeInstr::StringScalarAt, BytecodeInstr::Return];
+    module.add_function(function);
+    for (offset, expected) in [(0, "A"), (1, "é"), (3, "🔥")] {
+        assert_eq!(run_function(&module, "scalar", vec![VmValue::String("Aé🔥".into()), VmValue::Int64(offset)]).unwrap(), VmValue::String(expected.into()));
+    }
+    for offset in [-1, 2, 4, 5, 6, 7, 8] {
+        assert!(run_function(&module, "scalar", vec![VmValue::String("Aé🔥".into()), VmValue::Int64(offset)]).is_err());
+    }
+}
+
+#[test]
+fn a4_1df_host_rejects_all_nested_frame_descriptors_before_execution() {
+    use crate::value::{VmBorrow, VmClosure};
+    use tempra_bytecode::function::SignatureId;
+    let mut module = BytecodeModule::new();
+    let mut ignored = BytecodeFunction::new("ignore".into(), vec![BytecodeType::Any], BytecodeType::Unit);
+    ignored.locals = ignored.params.clone();
+    ignored.code = vec![BytecodeInstr::Return];
+    module.add_function(ignored);
+    let handle = VmBorrow {
+        owner_frame: 1, local_id: LocalId(0), mutable: false, byte_view: false,
+        range: None, element: None, field: None, indexed: None,
+    };
+    let mut vm = Interpreter::new(&module);
+    for value in [VmValue::BorrowedLocal(handle), VmValue::BorrowedLocal(VmBorrow { mutable: true, ..handle }),
+        VmValue::ReadLoan(VmBorrow { range: Some((0, 0)), ..handle })] {
+        let nested = VmValue::Struct { name: "Hidden".into(), fields: vec![("v".into(), value.clone())] };
+        let array = VmValue::Array(std::rc::Rc::new(vec![nested.clone()]));
+        let closure = VmValue::Closure(VmClosure { function_id: FunctionId(0), signature_id: SignatureId(0), captures: vec![array.clone()] });
+        for arg in [value, nested, array, closure, VmValue::Tuple(vec![VmValue::Enum("Option".into(), "Some".into(), vec![VmValue::ReadLoan(handle)])])] {
+            assert!(matches!(vm.run_function_id(FunctionId(0), vec![arg]), Err(VmError::Message(message)) if message == "frame borrow descriptors cannot enter the VM from the host"));
+            assert!(vm.call_stack.is_empty());
+        }
+    }
+    assert_eq!(vm.run_function_id(FunctionId(0), vec![VmValue::Int64(17)]).unwrap(), VmValue::Unit);
+}
+
+#[test]
+fn a4_1df_native_cannot_manufacture_hidden_descriptors_even_for_unit() {
+    fn invalid(_: &[VmValue]) -> Result<VmValue, String> {
+        Ok(VmValue::Tuple(vec![a4_1df_foreign_slice_descriptor()]))
+    }
+    fn valid(_: &[VmValue]) -> Result<VmValue, String> { Ok(VmValue::Int64(42)) }
+    fn valid_unit(_: &[VmValue]) -> Result<VmValue, String> { Ok(VmValue::Unit) }
+    fn resolver(_: &str, name: &str) -> Option<fn(&[VmValue]) -> Result<VmValue, String>> {
+        match name { "valid" => Some(valid), "valid_unit" => Some(valid_unit), "invalid" => Some(invalid), _ => None }
+    }
+    for ret in [BytecodeType::Any, BytecodeType::Unit] {
+        let mut module = BytecodeModule::new();
+        let mut external = BytecodeFunction::new("host.invalid".into(), vec![], ret);
+        external.is_extern = true;
+        let external_id = module.add_function(external);
+        let mut main = BytecodeFunction::new("main".into(), vec![], ret);
+        main.max_stack = if ret == BytecodeType::Unit { 0 } else { 1 };
+        main.code = vec![BytecodeInstr::Call(external_id, 0), BytecodeInstr::Return];
+        module.add_function(main);
+        assert!(matches!(run_function_with_resolver(&module, "main", vec![], VmOptions::default(), Some(resolver)), Err(VmError::Message(message)) if message == "native ABI cannot manufacture frame borrow descriptors"));
+        module.functions[0].name = if ret == BytecodeType::Unit { "host.valid_unit" } else { "host.valid" }.into();
+        let expected = if ret == BytecodeType::Unit { VmValue::Unit } else { VmValue::Int64(42) };
+        assert_eq!(run_function_with_resolver(&module, "main", vec![], VmOptions::default(), Some(resolver)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a4_1df_vm_failed_execution_releases_frames_before_reentry() {
+    let module = a3_2b2_read_array_module();
+    let mut vm = Interpreter::new(&module);
+    assert!(vm.run_function_id(FunctionId(0), vec![VmValue::Array(std::rc::Rc::new(vec![]))]).is_err());
+    assert!(vm.call_stack.is_empty());
+    let data = VmValue::Array(std::rc::Rc::new(vec![VmValue::Int64(42)]));
+    assert_eq!(vm.run_function_id(FunctionId(0), vec![data]).unwrap(), VmValue::Int64(42));
+    assert!(vm.call_stack.is_empty());
+}
+
+#[test]
+fn a4_1df_vm_entry_rejects_bodyless_functions_without_accessing_locals() {
+    let mut module = BytecodeModule::new();
+    let mut external = BytecodeFunction::new("host.empty".into(), vec![BytecodeType::Int64], BytecodeType::Int64);
+    external.is_extern = true;
+    module.add_function(external);
+    let mut vm = Interpreter::new(&module);
+    assert!(matches!(vm.run_function_id(FunctionId(0), vec![VmValue::Int64(1)]), Err(VmError::Message(message)) if message == "VM entry requires an executable function body"));
+    assert!(vm.call_stack.is_empty());
 }

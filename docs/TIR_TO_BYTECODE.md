@@ -497,3 +497,30 @@ storage is not necessarily released at lexical scope exit. Repeated index
 projection can allocate arena metadata; the effect analysis conservatively
 records Alloc and Panic. Incoming whole-place aliases and general projected
 non-slice inout arguments remain outside the gate.
+
+
+### A4.1d–f candidate — explicit String.bytes() and scalar iteration
+
+`BorrowReadBytes(result, slot)` lowers to bytecode opcode 68 and acquires
+a non-owning byte view of the initialized String slot. The source borrow
+flow records the owner and lexical temporary lifetime. A non-place String
+expression is evaluated once into an anonymous frame-owned slot. This does
+not give a literal or comptime value static provenance. Projected String
+places and incoming whole-place inout aliases require further work.
+The legacy `Bytes` instruction is rejected. `StringScalarAt(result, string,
+offset)` lowers to opcode 69 and extracts a single owned Unicode scalar String
+from a checked byte offset. Direct String iteration advances by the scalar's
+UTF-8 size; the owned String iterator maintains an independent cursor.
+`StringScalarAt` has Alloc and Panic effects. General slice iterator and
+static provenance conformance remain open.
+The new primitive has no semantic Alloc effect; acquisition itself creates
+only a descriptor, and checked indexing/slicing retain their normal Panic
+classification. This cumulative candidate is pending compilation and validation.
+
+### Internal static byte candidate (semantic 42, format 25)
+
+`TirConst::StaticBytes` lowers to a distinct constant-pool entry and
+`ConstStaticBytes`. The earlier `return_borrow` field is superseded by
+`return_provenance` (Owned, Borrowed(parameter), Static). Borrowed indices are
+checked when converting to u32. Both verifiers independently check return
+origins. Source lowering still emits dynamic slice contracts only.
